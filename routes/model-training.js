@@ -355,29 +355,39 @@ const BASH_EXE = (function () {
 function localExec(command, timeoutMs) {
   timeoutMs = timeoutMs || 60000;
   return new Promise(function (resolve, reject) {
+    // 命令经 stdin 喂给 `bash -s`：绕开 Windows 命令行引号转义的所有坑。
+    // execSync + JSON.stringify 在命令含 "$( )" 双引号结构时会被 Windows
+    // 参数解析拆散（实测 pidRes 命令输出变成乱码）；spawn 参数数组在
+    // WMI DETACHED 环境下 stdout 静默为空。stdin 方式两者皆无。
+    // 必须用异步 spawn 而非 execSync：后者同步阻塞事件循环，本地评估
+    // 最长 30 分钟，期间整个服务（HTTP/任务轮询）全部冻结。
+    let child;
     try {
-      // 命令经 stdin 喂给 `bash -s`：绕开 Windows 命令行引号转义的所有坑。
-      // execSync + JSON.stringify 在命令含 "$( )" 双引号结构时会被 Windows
-      // 参数解析拆散（实测 pidRes 命令输出变成乱码）；spawn 参数数组在
-      // WMI DETACHED 环境下 stdout 静默为空。stdin 方式两者皆无。
-      const stdout = cp.execSync('"' + BASH_EXE + '" -s', {
-        encoding: 'utf8',
-        timeout: timeoutMs,
-        windowsHide: true,
-        maxBuffer: 16 * 1024 * 1024,
-        input: command + '\n',
-      });
-      resolve({ code: 0, stdout: stdout || '', stderr: '' });
-    } catch (e) {
-      // execSync 非零退出码会 throw：从 e.stdout/e.stderr 恢复输出（与原语义一致）
-      if (e.stdout != null || e.stderr != null) {
-        resolve({ code: e.status == null ? 1 : e.status, stdout: e.stdout || '', stderr: e.stderr || '' });
-      } else if (/ETIMEDOUT|timed?\s?out/i.test(String(e.message))) {
-        reject(new Error('本地命令超时（' + Math.round(timeoutMs / 1000) + 's）：' + command.slice(0, 80)));
-      } else {
-        reject(e);
-      }
-    }
+      child = cp.spawn(BASH_EXE, ['-s'], { windowsHide: true });
+    } catch (e) { return reject(e); }
+    let stdout = '', stderr = '';
+    const MAXBUF = 16 * 1024 * 1024;
+    let done = false;
+    const t = setTimeout(function () {
+      if (done) return;
+      done = true;
+      try { child.kill(); } catch (e) { /* ignore */ }
+      reject(new Error('本地命令超时（' + Math.round(timeoutMs / 1000) + 's）：' + command.slice(0, 80)));
+    }, timeoutMs);
+    child.stdout.on('data', function (d) { if (stdout.length < MAXBUF) stdout += d; });
+    child.stderr.on('data', function (d) { if (stderr.length < MAXBUF) stderr += d; });
+    child.stdin.on('error', function () { /* bash 早退触发 EPIPE，忽略 */ });
+    child.on('error', function (e) {
+      if (done) return;
+      done = true; clearTimeout(t); reject(e);
+    });
+    child.on('close', function (code) {
+      if (done) return;
+      done = true; clearTimeout(t);
+      // 与原 execSync 语义一致：非零退出码也从已捕获输出恢复（不 reject）
+      resolve({ code: code == null ? 1 : code, stdout: stdout || '', stderr: stderr || '' });
+    });
+    child.stdin.end(command + '\n');
   });
 }
 
@@ -549,7 +559,7 @@ function yamlScalar(v) {
   if (typeof v === 'boolean') return v ? 'true' : 'false';
   const s = String(v);
   // 含特殊字符的字符串加引号
-  if (/[:#{}[\],&*?|>'"%@`]/.test(s) || /^\s|\s$/.test(s) || s === '') return JSON.stringify(s);
+  if (/[:#{}[\],&*?|>'"%@`\n\r]/.test(s) || /^\s|\s$/.test(s) || s === '') return JSON.stringify(s);  // 含换行也必须加引号（多行值不转义会注入任意 YAML 键）
   return s;
 }
 
@@ -721,7 +731,6 @@ async function refreshJobStatus(job, server) {
       rlcdProbe +
       `ls -1 saves/${job.id}/adapter_model.sfin 2>/dev/null; ls -1 saves/${job.id}/adapter_model.safetensors 2>/dev/null; ls -1 saves/${job.id}/head.pt 2>/dev/null; ls -d saves/${job.id}/checkpoint-* 2>/dev/null | tail -3; ls -d saves/${job.id}/snapshots/step-* 2>/dev/null | tail -3`,
       20000);
-    console.log('[refresh-debug]', job.id, 'trainMode=', job.trainMode, '| logOut bytes=', (logRes.stdout || '').length, '| rlcdProbe len=', rlcdProbe.length);
     const logOut = logRes.stdout || '';
 
     const firstLineEnd = logOut.indexOf('\n');
@@ -731,7 +740,6 @@ async function refreshJobStatus(job, server) {
     let status = job.status;
     // 产物探测同时覆盖 LLaMA-Factory（adapter / checkpoint）与 kev（head.pt / snapshots/step-）
     const hasArtifact = /adapter_model\.safetensors|head\.pt|checkpoint-|snapshots\/step-|RLCD_ADAPTER_EXISTS/.test(logOut);
-    console.log('[refresh-debug]', job.id, '| pidOut=', JSON.stringify(pidOut), '| exitCode=', exitCode, '| hasArtifact=', hasArtifact);
     if (pidOut.startsWith('RUNNING')) status = 'running';
     else if (pidOut.startsWith('DEAD') || pidOut === 'NORECORD') {
       if (job.status === 'stopped') status = 'stopped';                       // 用户主动停止最高优先
@@ -1093,7 +1101,8 @@ function loadPreviewData(ds) {
     warnings, total: samples.length, bytes: st.size, mtime: st.mtimeMs,
   };
   PREVIEW_CACHE.set(name, entry);
-  if (PREVIEW_CACHE.size > 4) PREVIEW_CACHE.delete(PREVIEW_CACHE.keys().next().value);
+  // 最多缓存 2 条：单条 120MB 文件解析成 JS 对象后内存放大 3-5 倍，缓存 5 条可达数 GB 甚至 OOM
+  if (PREVIEW_CACHE.size > 1) PREVIEW_CACHE.delete(PREVIEW_CACHE.keys().next().value);
   return entry;
 }
 
@@ -1298,8 +1307,14 @@ function createEvalIo(server, job, opts) {
           plan.samples.map(function (s) { return JSON.stringify(s); }).join('\n') + '\n');
         // rlcd 任务的 checkpoint 是 rlcd-lite adapter（不是 kev head.pt），
         // 走 train_rlcd.py eval 子命令；kev 任务走原生 kev.benchmark。
+        // RLCD 脚本根与训练分支（:1944-1946）同口径：本地用 RLCD_ROOT，SSH 用 server.rlcdRoot
+        // （历史缺陷：直接用 RLCD_ROOT 常量，SSH 远端评估指向容器路径必失败）
+        const rlcdRoot = isLocal(server) ? RLCD_ROOT : (server.rlcdRoot || '');
+        if (job.trainMode === 'rlcd' && !isLocal(server) && !rlcdRoot) {
+          throw new Error('RLCD 远端评估需要服务器配置 rlcdRoot（脚本根目录），请先在训练服务器配置中填写');
+        }
         const cmd = job.trainMode === 'rlcd'
-          ? 'cd ' + wq(bashPath('')) + ' && ' + shq(pyBin) + ' ' + shq(RLCD_ROOT + '/train_rlcd.py') + ' eval' +
+          ? 'cd ' + wq(bashPath('')) + ' && ' + shq(pyBin) + ' ' + shq(rlcdRoot + '/train_rlcd.py') + ' eval' +
             ' --run ' + shq('saves/' + job.id) +
             ' --eval-data ' + shq(evalFile) +
             ' --out ' + shq(outDir) + ' --device cuda --dtype bf16'
@@ -1349,10 +1364,10 @@ function createEvalIo(server, job, opts) {
           'trust_remote_code: true',
           '', '### method',
           'stage: sft', 'do_predict: true',
-          'finetuning_type: ' + (cfg.finetuningType || 'lora'),
+          'finetuning_type: ' + yamlScalar(cfg.finetuningType || 'lora'),
           '', '### dataset',
           'eval_dataset: ' + evalName,
-          'template: ' + (cfg.template || 'qwen'),
+          'template: ' + yamlScalar(cfg.template || 'qwen'),
           'cutoff_len: ' + (cfg.cutoffLen || 1024),
           'max_samples: ' + plan.maxSamples,
           'overwrite_cache: true',
@@ -2236,7 +2251,7 @@ async function handleModelTrainingRequest(req, res) {
       const workdir0 = server.remoteWorkdir || '~/ai-harbor-training';
       try {
         const full = await sshExec(server,
-          `cd ${workdir0} && cat logs/${jobId}.log 2>/dev/null`, 30000);
+          `cd ${wq(workdir0)} && cat logs/${jobId}.log 2>/dev/null`, 30000);  // workdir 可能含空格/引号，必须 wq（同函数 metrics 探测分支一致）
         const log = (full.stdout || '');
         const rebuilt = [];
         const lf = [...log.matchAll(/\{'loss': '?([\d.]+)'?[^}]*?'epoch': '?([\d.]+)'?\}/g)];
@@ -2374,8 +2389,8 @@ async function handleModelTrainingRequest(req, res) {
         '### model',
         'model_name_or_path: ' + JSON.stringify(cfg.modelName || ''),
         'adapter_name_or_path: saves/' + jobId,
-        'template: ' + (cfg.template || 'qwen'),
-        'finetuning_type: ' + (cfg.finetuningType || 'lora'),
+        'template: ' + yamlScalar(cfg.template || 'qwen'),
+        'finetuning_type: ' + yamlScalar(cfg.finetuningType || 'lora'),
         '',
         '### export',
         'export_dir: exports/' + exportName,

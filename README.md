@@ -159,4 +159,4 @@ training/                  训练环境：2 个 Python 运行时脚本 + 依赖/
 
 ## License
 
-MIT（Plotly.js 以 MIT 随仓库分发；LLaMA-Factory / kev / rlcd-lite 为外部训练环境，需另行安装）
+Apache-2.0（见 [LICENSE](LICENSE)；Plotly.js 以 MIT 随仓库分发；LLaMA-Factory / kev / rlcd-lite 为外部训练环境，需另行安装）

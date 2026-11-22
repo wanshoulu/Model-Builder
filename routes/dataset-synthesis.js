@@ -30,7 +30,9 @@ const backends = {
     available: () => {
       try {
         const { API_ROUTES } = require('../config/api-keys');
-        return Object.values(API_ROUTES).some(r => r && r.getKey && r.getKey() && r.host !== 'http://localhost:3000');
+        // host 是裸主机名，原 !== 'http://localhost:3000' 恒真（过滤从未生效）
+        return Object.values(API_ROUTES).some(r => r && r.getKey && r.getKey()
+          && String(r.host || '').indexOf('localhost') < 0 && String(r.host || '').indexOf('127.0.0.1') < 0);
       } catch (e) { return false; }
     },
     generate: async (messages, opts) => {
@@ -456,8 +458,9 @@ async function synthesize(p) {
   // 25% 真实数据铁律检查（返回给前端警告，不阻断）
   let mixWarning = null;
   const realCount = p.realCount || 0;
-  if (funnel.passed > 0 && funnel.passed / (funnel.passed + realCount) > 0.75 && realCount === 0) {
-    mixWarning = '本次全部为合成数据。Nature 2024 实证：纯合成数据训练会导致模型坍缩，建议混入 ≥25% 真实数据（当前合成 ' + funnel.passed + ' 条，建议再准备至少 ' + Math.ceil(funnel.passed / 3) + ' 条真实数据）。';
+  const synthShare = funnel.passed / (funnel.passed + realCount);
+  if (funnel.passed > 0 && synthShare > 0.75) {   // 原多加的 realCount === 0 让 25% 铁律在混入少量真实数据时失效
+    mixWarning = '合成数据占比 ' + Math.round(synthShare * 100) + '%（超过 75%）。Nature 2024 实证：纯合成数据训练会导致模型坍缩，建议混入 ≥25% 真实数据（当前合成 ' + funnel.passed + ' 条、真实 ' + realCount + ' 条，共需至少 ' + Math.ceil(funnel.passed / 3) + ' 条真实数据）。';
   }
 
   return {
@@ -706,5 +709,5 @@ function listSynthTasks(limit) {
 
 module.exports = {
   synthesize, listEngines, backends, PROMPTS, createLlmJudge, extractJSONArray,
-  startSynthTask, getSynthTask, stopSynthTask, listSynthTasks,
+  startSynthTask, getSynthTask, stopSynthTask, listSynthTasks, sanitizeErr,
 };

@@ -84,10 +84,12 @@ async function handleDatasetToolsRequest(req, res) {
       if (files.length > 100) files = files.slice(0, 100);
       const parts = [];
       const names = [];
+      let totalLen = 0;
       for (const f of files) {
+        if (fsp.statSync(f).size > 20 * 1024 * 1024) continue;  // 单文件超 20MB 跳过（防大文件整读占满内存）
         const c = fsp.readFileSync(f, 'utf8');
-        if (c.trim()) { parts.push(c); names.push(pathMod.basename(f)); }
-        if (parts.join('').length > 20 * 1024 * 1024) break;  // 20MB 上限
+        if (c.trim()) { parts.push(c); names.push(pathMod.basename(f)); totalLen += c.length; }
+        if (totalLen > 20 * 1024 * 1024) break;  // 合计 20MB 上限
       }
       const text = parts.join('\n\n');
       if (!text.trim()) return sendJson(res, 400, { ok: false, error: '文档内容为空' });
@@ -126,7 +128,7 @@ async function handleDatasetToolsRequest(req, res) {
         try {
           const content = fsp.readFileSync(f.filepath, 'utf8');
           const parsed = parseFile(content, name);
-          samples.push(...parsed);
+          for (const s of parsed) samples.push(s);  // spread 展开超 10 万元素会 RangeError
           fileReports.push({ file: name, count: parsed.length, error: null });
         } catch (e) {
           fileReports.push({ file: name, count: 0, error: e.message.slice(0, 100) });
@@ -188,9 +190,10 @@ async function handleDatasetToolsRequest(req, res) {
       const fileReports = [];
       for (const f of files) {
         try {
+          if (fsp.statSync(f).size > 200 * 1024 * 1024) throw new Error('单文件超过 200MB 上限');
           const content = fsp.readFileSync(f, 'utf8');
           const parsed = parseFile(content, pathMod.basename(f));
-          samples.push(...parsed);
+          for (const s of parsed) samples.push(s);  // spread 展开超 10 万元素会 RangeError
           fileReports.push({ file: pathMod.relative(abs, f) || pathMod.basename(f), count: parsed.length, error: null });
         } catch (e) {
           fileReports.push({ file: pathMod.basename(f), count: 0, error: e.message.slice(0, 100) });
@@ -259,6 +262,7 @@ async function handleDatasetToolsRequest(req, res) {
       let samples = p.samples;
       if (!samples && p.rawContent) samples = parseFile(p.rawContent, p.fileName || 'data.json');
       if (!Array.isArray(samples) || !samples.length) return sendJson(res, 400, { ok: false, error: 'samples 或 rawContent 必填' });
+      if (samples.length > 200000) return sendJson(res, 400, { ok: false, error: '样本数超过 20 万上限（与 analyze 一致，防单请求拖死进程）' });
 
       const sniff = sniffLayout(samples);
       const targetKind = p.targetKind || (LAYOUTS[sniff.layout] ? LAYOUTS[sniff.layout].kind : 'sft');

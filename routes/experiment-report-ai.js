@@ -36,6 +36,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const STORE = require('./json-store');
+const { sanitizeErr } = require('./dataset-synthesis');  // 云 API 错误原文可能带密钥/内网地址，回显前统一脱敏
 
 const STORE_DIR = path.join(__dirname, '..', 'data', 'model-training');
 const AI_DIR = path.join(STORE_DIR, 'ai-reports');
@@ -265,9 +266,17 @@ function sanitizeSections(sec, built) {
     });
   }
   ['headline', 'executive_summary', 'scope_and_method'].forEach(function (k) { sec[k] = clean(sec[k]); });
+  // 模型把数组章节输出成非数组、或 findings/figure_notes 的元素是字符串时
+  // （3 次重试仍不合规才会走到降级），置空/剔除——否则对字符串原始值赋属性
+  // 会抛 TypeError，降级路径自身失败，违背「报告一定能产出」
+  ['findings', 'figure_notes'].forEach(function (k) {
+    if (!Array.isArray(sec[k])) sec[k] = [];
+    sec[k] = sec[k].filter(function (x) { return x && typeof x === 'object'; });
+  });
+  ['limitations', 'next_steps'].forEach(function (k) { if (!Array.isArray(sec[k])) sec[k] = []; });
   // 没有有效证据引用的发现：保留已净化的叙述，但清空引用并显式标注降级。
   // 绝不硬塞 meta.run_count 之类的无关引用来「凑」出看似有出处的结论。
-  (sec.findings || []).forEach(function (f) {
+  sec.findings.forEach(function (f) {
     f.title = clean(f.title); f.text = clean(f.text);
     f.evidence_refs = (f.evidence_refs || []).filter(function (r) { return built.refs.has(String(r)); });
     if (!f.evidence_refs.length) {
@@ -275,7 +284,7 @@ function sanitizeSections(sec, built) {
       removed.push('findings: 缺少有效证据引用，已标记为未引用');
     }
   });
-  (sec.figure_notes || []).forEach(function (f) { f.text = clean(f.text); });
+  sec.figure_notes.forEach(function (f) { f.text = clean(f.text); });
   sec.limitations = (sec.limitations || []).map(clean);
   sec.next_steps = (sec.next_steps || []).map(clean);
   return { sections: sec, removed: Array.from(new Set(removed)) };
@@ -555,7 +564,7 @@ function startAiTask(result, opts) {
       } catch (e) { /* 落盘失败不影响本次结果 */ }
     } catch (e) {
       t.status = 'failed';
-      t.error = e.message;
+      t.error = sanitizeErr(e.message);
       t.progress = '失败';
       t.elapsedMs = Date.now() - t0;
       t.finishedAt = Date.now();

@@ -36,9 +36,12 @@ function guardImportPath(rawPath) {
   // 拒绝明显穿越意图（即使 resolve 能消掉 ..，也先挡一层，日志更清晰）
   if (/(^|[\\\/])\.\.($|[\\\/])/.test(s)) return { ok: false, error: '路径不允许包含 ..' };
 
+  // 仅大小写不敏感文件系统（Windows）做 lowercase 比较；Linux 等区分大小写的
+  // 文件系统上 lowercase 会把 /Data/secret 误判进 /data 白名单（沙箱弱化）
+  const ci = process.platform === 'win32';
   const roots = configuredRoots().map(function (r) {
     const rp = realpathSafe(r) || path.resolve(r);
-    return path.resolve(rp).toLowerCase();
+    return ci ? path.resolve(rp).toLowerCase() : path.resolve(rp);
   });
   if (!roots.length) return { ok: false, error: '路径导入已禁用（未配置 DATASET_IMPORT_ROOTS）' };
 
@@ -46,9 +49,9 @@ function guardImportPath(rawPath) {
   const real = realpathSafe(abs);
   if (!real) return { ok: false, error: '路径不存在：' + abs };
 
-  const realLc = path.resolve(real).toLowerCase();
+  const realN = ci ? path.resolve(real).toLowerCase() : path.resolve(real);
   const inside = roots.some(function (root) {
-    return realLc === root || realLc.startsWith(root + path.sep);
+    return realN === root || realN.startsWith(root + path.sep);
   });
   if (!inside) {
     return {

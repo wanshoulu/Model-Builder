@@ -5,6 +5,26 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+// ---------- .env 加载（零依赖：文件存在才读，不覆盖已有环境变量） ----------
+try {
+  for (const raw of fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let value = line.slice(eq + 1).trim();
+    const q = value[0];
+    if ((q === '"' || q === "'") && value.length >= 2 && value.endsWith(q)) {
+      value = value.slice(1, -1);
+    } else {
+      const hash = value.indexOf(' #');   // 未加引号时去掉行内注释
+      if (hash !== -1) value = value.slice(0, hash).trim();
+    }
+    if (key && !(key in process.env)) process.env[key] = value;
+  }
+} catch (e) { /* 无 .env 则跳过 */ }
+
 const { handleModelTrainingRequest } = require('./routes/model-training');
 const { handleDatasetToolsRequest } = require('./routes/dataset-tools-router');
 const { handleExperimentReportRequest } = require('./routes/experiment-report');
@@ -94,7 +114,11 @@ function handleLogin(req, res, url) {
       username = String(j.username || '');
       password = String(j.password || '');
     } catch (e) { /* fallthrough */ }
-    const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '?').split(',')[0].trim();
+    // XFF 可伪造（每次换一个值即绕过限流）：默认用 TCP 对端地址限流；
+    // 仅在 .env 设 MT_TRUST_PROXY=1（挂了可信反向代理）才信任 XFF
+    const ip = (process.env.MT_TRUST_PROXY === '1' && req.headers['x-forwarded-for']
+      ? String(req.headers['x-forwarded-for']).split(',')[0].trim()
+      : req.socket.remoteAddress || '?').split(',')[0].trim();
     if (tooManyAttempts(ip)) {
       res.writeHead(429, { 'Content-Type': 'application/json;charset=utf-8' });
       res.end(JSON.stringify({ ok: false, error: '失败次数过多，请 5 分钟后重试' }));
@@ -221,21 +245,29 @@ const server = http.createServer((req, res) => {
     }
   }
 
+  // 三个路由处理器都是 async：必须兜住 rejection（Node ≥15 默认
+  // unhandledRejection 直接退出进程），统一转 500
+  const guard = h => Promise.resolve(h(req, res)).catch(e => {
+    console.error('[ai-harbor] 路由处理异常:', e);
+    if (!res.headersSent) sendJSON(res, 500, { ok: false, error: '服务器内部错误: ' + (e && e.message || String(e)) });
+    else try { res.end(); } catch (_) { /* 已发送响应则仅结束 */ }
+  });
+
   // 数据集工具
   if (req.pathname === '/api/dataset-tools' || req.pathname.startsWith('/api/dataset-tools/')) {
-    handleDatasetToolsRequest(req, res);
+    guard(handleDatasetToolsRequest);
     return;
   }
 
   // 模型训练工作台
   if (req.pathname === '/api/model-training' || req.pathname.startsWith('/api/model-training/')) {
-    handleModelTrainingRequest(req, res);
+    guard(handleModelTrainingRequest);
     return;
   }
 
   // 实验报告
   if (req.pathname === '/api/experiment-report' || req.pathname.startsWith('/api/experiment-report/')) {
-    handleExperimentReportRequest(req, res);
+    guard(handleExperimentReportRequest);
     return;
   }
 
@@ -243,7 +275,12 @@ const server = http.createServer((req, res) => {
   serveStatic(req, res);
 });
 
-const PORT = process.env.PORT || 3000;
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[ai-harbor] 模型训练工作台已启动: http://0.0.0.0:${PORT}（已启用令牌鉴权）`);
+// 默认 127.0.0.1:3011（与 README / .env.example 口径一致）；公网部署在 .env 设 HOST=0.0.0.0
+const PORT = Number(process.env.PORT) || 3011;
+const HOST = process.env.HOST || '127.0.0.1';
+server.listen(PORT, HOST, () => {
+  console.log(`[ai-harbor] 模型训练工作台已启动: http://${HOST}:${PORT}（已启用令牌鉴权）`);
+  if (!['127.0.0.1', '::1', 'localhost'].includes(HOST)) {
+    console.warn(`[ai-harbor] 警告：监听全部网卡（${HOST}），服务暴露于公网——请确保已在 .env 设置 MT_USERNAME/MT_PASSWORD 强口令；传输层加密需自行加反向代理（HTTPS）`);
+  }
 });

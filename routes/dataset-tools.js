@@ -193,7 +193,7 @@ function qualityFunnel(samples, opts) {
       const texts = [s.instruction, s.input, s.output, s.chosen, s.rejected, s.text, JSON.stringify(s.questions || {})]
         .filter(t => typeof t === 'string' && t);
       if (!texts.length) return false;  // 完全无内容
-      return texts.every(t => t.length >= minLen) && texts.some(t => t.length <= maxLen);
+      return texts.every(t => t.length >= minLen && t.length <= maxLen);  // 任一字段越界即拦截（原 some 写法放过了超长字段）
     });
     drop('length_filter', kept, `文本长度超出 [${minLen}, ${maxLen}] 或为空`);
   }
@@ -247,17 +247,28 @@ function qualityFunnel(samples, opts) {
     };
     const grams = cur.map(s => ngrams(fpText(s), 3));
     const kept = [], keptGrams = [];
+    // 倒排索引预筛：只对共享 ≥1 个 gram 的候选对计算 Jaccard（inter=0 时必为 0，跳过
+    // 不改变结果）——不相似语料从 O(n²) 全对比降为近似线性，避免大库同步阻塞事件循环
+    const gramIndex = new Map();
     for (let i = 0; i < cur.length; i++) {
+      const a = grams[i];
       let dup = false;
-      for (let j = 0; j < keptGrams.length; j++) {
-        const a = grams[i], b = keptGrams[j];
-        if (!a.size || !b.size) continue;
-        let inter = 0;
-        for (const g of a) if (b.has(g)) inter++;
-        const jaccard = inter / (a.size + b.size - inter);
-        if (jaccard >= threshold) { dup = true; break; }
+      if (a.size) {
+        const cand = new Set();
+        for (const g of a) { const list = gramIndex.get(g); if (list) for (const j of list) cand.add(j); }
+        for (const j of cand) {
+          const b = keptGrams[j];
+          let inter = 0;
+          for (const g of a) if (b.has(g)) inter++;
+          const jaccard = inter / (a.size + b.size - inter);
+          if (jaccard >= threshold) { dup = true; break; }
+        }
       }
-      if (!dup) { kept.push(cur[i]); keptGrams.push(grams[i]); }
+      if (!dup) {
+        kept.push(cur[i]); keptGrams.push(a);
+        const idx = keptGrams.length - 1;
+        for (const g of a) { let list = gramIndex.get(g); if (!list) { list = []; gramIndex.set(g, list); } list.push(idx); }
+      }
     }
     drop('semantic_dedup', kept, `3-gram Jaccard ≥ ${threshold}（近似语义重复）`);
   }
@@ -454,6 +465,7 @@ function convertTo(samples, targetKind, sourceLayout) {
 
 // ── 文件解析（json/jsonl/csv）─────────────────────────────
 function parseFile(content, fileName) {
+  content = String(content).replace(/^\uFEFF/, '');  // 剥 UTF-8 BOM（Windows 记事本保存的 json/jsonl 首行会解析失败）
   const ext = (fileName || '').split('.').pop().toLowerCase();
   if (ext === 'jsonl') {
     return content.split('\n').filter(l => l.trim()).map(l => JSON.parse(l));

@@ -80,7 +80,7 @@ function loadPersistedEvalTasks() {
       o.state = 'interrupted';
       o.error = '服务重启导致评估中断：后台推理协程已不存在，请重新发起评估';
       o.finishedAt = Date.now();
-      STORE.writeJsonSync(evalTaskFile(id), o);
+      try { STORE.writeJsonSync(evalTaskFile(id), o); } catch (e) { /* 启动时磁盘写失败不应阻塞服务启动 */ }
     }
     if (TASKS.size < MAX_TASKS) TASKS.set(id, o);
   }
@@ -96,9 +96,13 @@ function now() { return Date.now(); }
 function pruneTasks() {
   const cutoff = now() - TASK_TTL_MS;
   for (const [k, v] of TASKS) if (v.finishedAt && v.finishedAt < cutoff) TASKS.delete(k);
-  // 防止异常路径无限堆积（保留最新的 MAX_TASKS 个）
+  // 防止异常路径无限堆积（保留最新的 MAX_TASKS 个；跳过运行中/排队的任务，
+  // 否则运行中的评估被逐出后 /cancel 与 /tasks/:id 会 404）
   if (TASKS.size > MAX_TASKS) {
-    const keys = Array.from(TASKS.keys());
+    const keys = Array.from(TASKS.keys()).filter(k => {
+      const t = TASKS.get(k);
+      return !(t && (t.state === 'running' || t.state === 'queued' || t.state === 'cancelling'));
+    });
     for (const k of keys.slice(0, TASKS.size - MAX_TASKS)) TASKS.delete(k);
   }
 }
