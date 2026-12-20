@@ -30,6 +30,7 @@ const { handleModelTrainingRequest } = require('./routes/model-training');
 const { handleDatasetToolsRequest } = require('./routes/dataset-tools-router');
 const { handleExperimentReportRequest } = require('./routes/experiment-report');
 const AUDIT = require('./routes/audit');
+const TOKENS = require('./routes/tokens');
 
 const MIME = {
   '.html': 'text/html;charset=utf-8',
@@ -229,7 +230,7 @@ function auditMutatingApi(req, res) {
       const status = res.statusCode || 0;
       setImmediate(() => {
         try {
-          AUDIT.record({ event: 'api.write', actor: process.env.MT_USERNAME || 'admin', ip, method: req.method, path: req.pathname, status, detail: auditDetail(req.method, req.pathname) });
+          AUDIT.record({ event: 'api.write', actor: req.authActor || process.env.MT_USERNAME || 'admin', ip, method: req.method, path: req.pathname, status, detail: auditDetail(req.method, req.pathname) });
         } catch (e) { /* 审计失败不影响主流程 */ }
       });
     }
@@ -357,7 +358,16 @@ const server = http.createServer((req, res) => {
   // ---- 鉴权网关：除登录页/vendor 外全部需要令牌 ----
   if (!isPublicPath(req.pathname)) {
     const queryToken = url.searchParams.get('token');
-    if (!tokenEquals(extractToken(req, url))) {
+    const rawToken = extractToken(req, url);
+    if (tokenEquals(rawToken)) {
+      req.authActor = process.env.MT_USERNAME || 'admin';
+      req.authRole = 'admin';
+    } else {
+      const tk = TOKENS.verifyToken(rawToken);
+      if (tk) {
+        req.authActor = 'token:' + tk.name;
+        req.authRole = tk.role;
+      } else {
       if (req.pathname.startsWith('/api/')) {
         sendJSON(res, 401, { ok: false, error: '未授权：访问令牌缺失或无效' });
       } else {
@@ -365,10 +375,28 @@ const server = http.createServer((req, res) => {
         res.end();
       }
       return;
+      }
     }
     // 通过 ?token= 访问时下发 cookie（兼容自动化脚本）；HttpOnly 防脚本读取
     if (queryToken && tokenEquals(queryToken) && !req.headers.cookie) {
       res.setHeader('Set-Cookie', 'mt_token=' + encodeURIComponent(queryToken) + '; Path=/; Max-Age=15552000; HttpOnly; SameSite=Lax');
+    }
+  }
+
+  // ---- 个人令牌角色约束（平台主令牌与账密 cookie 视为 admin）----
+  if (req.authRole && req.authRole !== 'admin') {
+    const isWrite = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+    if (req.authRole === 'viewer' && isWrite) {
+      sendJSON(res, 403, { ok: false, error: '只读令牌不能执行写操作' });
+      return;
+    }
+    if (req.pathname.startsWith('/api/model-training/tokens')) {
+      sendJSON(res, 403, { ok: false, error: '仅管理员可管理个人令牌' });
+      return;
+    }
+    if (req.authRole === 'member' && isWrite && /^\/api\/model-training\/(servers|settings)(\/|$)/.test(req.pathname)) {
+      sendJSON(res, 403, { ok: false, error: '成员令牌无权修改训练服务器配置或通知设置' });
+      return;
     }
   }
 

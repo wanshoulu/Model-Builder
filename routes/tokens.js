@@ -1,0 +1,82 @@
+'use strict';
+
+// 个人 API token（无依赖）：管理端生成/吊销，明文本只在创建时返回一次，落盘只存 SHA-256。
+// 角色：admin（全部）/ member（可读写训练、数据、评估，不能改服务器配置与设置）/ viewer（只读）。
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const STORE = require('./json-store');
+
+const TOKENS_FILE = path.join(__dirname, '..', 'data', 'model-training', 'tokens.json');
+const ROLES = ['admin', 'member', 'viewer'];
+const MAX_TOKENS = 200;
+
+function load() {
+  const data = STORE.readJsonDetailed(TOKENS_FILE, []);
+  const v = data.value;
+  const list = Array.isArray(v) ? v : (v && Array.isArray(v.tokens) ? v.tokens : []);
+  return list.filter(t => t && t.id && t.hash);
+}
+
+function save(list) {
+  STORE.writeJsonSync(TOKENS_FILE, list.slice(0, MAX_TOKENS));
+}
+
+function hashToken(raw) {
+  return crypto.createHash('sha256').update(String(raw || '')).digest('hex');
+}
+
+function publicRecord(t) {
+  return { id: t.id, name: t.name, role: t.role, prefix: t.prefix, createdAt: t.createdAt, lastUsedAt: t.lastUsedAt || 0 };
+}
+
+function listTokens() {
+  return load().map(publicRecord);
+}
+
+function createToken(name, role) {
+  const n = String(name || '').trim();
+  if (!n || n.length > 60) return { error: '令牌名称必填且不超过 60 字' };
+  const r = ROLES.includes(role) ? role : 'member';
+  const raw = 'mb_' + crypto.randomBytes(24).toString('hex');
+  const rec = {
+    id: 'tk_' + crypto.randomBytes(6).toString('hex'),
+    name: n,
+    role: r,
+    hash: hashToken(raw),
+    prefix: raw.slice(0, 10),
+    createdAt: Date.now(),
+    lastUsedAt: 0,
+  };
+  const list = load();
+  if (list.length >= MAX_TOKENS) return { error: '令牌数量已达上限（' + MAX_TOKENS + '）' };
+  list.unshift(rec);
+  save(list);
+  return { token: raw, record: publicRecord(rec) };
+}
+
+function deleteToken(id) {
+  const list = load();
+  const next = list.filter(t => t.id !== id);
+  if (next.length === list.length) return false;
+  save(next);
+  return true;
+}
+
+// 校验个人令牌；命中时返回 { id, name, role }，并节流更新 lastUsedAt
+function verifyToken(raw) {
+  if (!raw || typeof raw !== 'string' || raw.indexOf('mb_') !== 0) return null;
+  const h = hashToken(raw);
+  const list = load();
+  const hit = list.find(t => t.hash === h);
+  if (!hit) return null;
+  if (!hit.lastUsedAt || Date.now() - hit.lastUsedAt > 60000) {
+    try {
+      hit.lastUsedAt = Date.now();
+      save(list);
+    } catch (e) { /* 忽略节流更新时间写失败 */ }
+  }
+  return { id: hit.id, name: hit.name, role: hit.role };
+}
+
+module.exports = { TOKENS_FILE, ROLES, listTokens, createToken, deleteToken, verifyToken, hashToken };

@@ -653,6 +653,7 @@ a.btn{text-decoration:none}
 <symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
 <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></symbol>
 <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></symbol>
+<symbol id="i-key" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 8.8-8.8M17 6l3 3M14 9l2.5 2.5"/></symbol>
 </defs></svg>
 
 <div class="shell">
@@ -683,6 +684,7 @@ a.btn{text-decoration:none}
       <div class="spacer"></div>
       <button class="btn btn-ghost btn-sm" onclick="openNotifyModal()" title="通知设置（Webhook 推送）"><svg class="ic" aria-hidden="true"><use href="#i-bell"/></svg>通知</button>
       <button class="btn btn-ghost btn-sm" onclick="openAuditModal()" title="操作审计日志"><svg class="ic" aria-hidden="true"><use href="#i-history"/></svg>审计</button>
+      <button class="btn btn-ghost btn-sm" onclick="openTokensModal()" title="个人 API 令牌"><svg class="ic" aria-hidden="true"><use href="#i-key"/></svg>令牌</button>
       <span class="env-chip"><span class="dot" aria-hidden="true"></span>远端 GPU 执行</span>
     </header>
     <div class="wrap">
@@ -1908,6 +1910,24 @@ a.btn{text-decoration:none}
       <button class="btn btn-ghost" onclick="closeModal('piiModal')">关闭</button>
       <button class="btn btn-primary" id="btnPiiRedact" onclick="piiRedactDs()">脱敏并另存为副本</button>
     </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="tokensModal" role="dialog" aria-modal="true" aria-labelledby="tokensModalTitle">
+  <div class="modal" style="width:min(780px,94vw)">
+    <h3 id="tokensModalTitle">个人 API 令牌 <span style="font-size:12px;color:var(--text3);font-weight:400">用于脚本/CI 调用，明文只显示一次；主令牌仍可在 .env 配置</span></h3>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <input id="tokenName" placeholder="令牌名称（如 ci-runner）" style="flex:1;min-width:160px" aria-label="令牌名称">
+      <select id="tokenRole" aria-label="令牌角色" style="width:150px">
+        <option value="member">成员（读写训练/数据/评估）</option>
+        <option value="viewer">只读</option>
+        <option value="admin">管理员</option>
+      </select>
+      <button class="btn btn-primary btn-sm" onclick="submitToken()"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-plus"/></svg>生成令牌</button>
+    </div>
+    <div id="tokenNew" style="margin-top:10px"></div>
+    <div id="tokenList" style="margin-top:12px;max-height:46vh;overflow:auto"></div>
+    <div class="actions" style="margin-top:14px"><button class="btn btn-ghost" onclick="closeModal('tokensModal')">关闭</button></div>
   </div>
 </div>
 
@@ -5707,6 +5727,50 @@ async function piiRedactDs() {
     closeModal('piiModal');
     await loadDatasets();
   } catch (e) { toast('脱敏失败：' + e.message, 'err'); btn.disabled = false; }
+}
+// ── 个人 API 令牌 ──
+async function openTokensModal() {
+  $('tokenNew').innerHTML = '';
+  $('tokenName').value = '';
+  openModal('tokensModal');
+  await loadTokens();
+}
+async function loadTokens() {
+  var box = $('tokenList');
+  box.innerHTML = '<div class="note">加载中…</div>';
+  try {
+    var data = await api('/tokens');
+    renderTokens(data.tokens || []);
+  } catch (e) { box.innerHTML = '<div class="note" style="color:var(--red)">加载失败：' + esc(e.message) + '</div>'; }
+}
+function renderTokens(list) {
+  var box = $('tokenList');
+  if (!list.length) { box.innerHTML = '<div class="note">还没有个人令牌。生成后请立即复制保存，平台只保存哈希。</div>'; return; }
+  box.innerHTML = '<table class="dsp-table"><thead><tr><th>名称</th><th>角色</th><th>前缀</th><th>创建时间</th><th>最近使用</th><th></th></tr></thead><tbody>' + list.map(function (t) {
+    return '<tr><td>' + esc(t.name) + '</td><td>' + esc(t.role) + '</td><td><code>' + esc(t.prefix) + '…</code></td><td>' + new Date(Number(t.createdAt)).toLocaleString() + '</td><td>' + (t.lastUsedAt ? new Date(Number(t.lastUsedAt)).toLocaleString() : '—') + '</td>' +
+      '<td><button class="btn btn-danger btn-sm" onclick="delToken(\'' + esc(t.id) + '\')">吊销</button></td></tr>';
+  }).join('') + '</tbody></table>';
+}
+async function submitToken() {
+  var name = ($('tokenName').value || '').trim();
+  if (!name) { toast('请填写令牌名称', 'err'); return; }
+  try {
+    var data = await api('/tokens', 'POST', { name: name, role: $('tokenRole').value });
+    var raw = data.token || '';
+    $('tokenNew').innerHTML = '<div class="note" style="border:1px solid var(--border);border-radius:6px;padding:8px">新令牌（只显示这一次，请立即保存）：<div style="display:flex;gap:8px;align-items:center;margin-top:6px"><code id="tokenRaw" style="flex:1;word-break:break-all">' + esc(raw) + '</code><button class="btn btn-ghost btn-sm" onclick="copyTokenRaw()">复制</button></div></div>';
+    $('tokenName').value = '';
+    await loadTokens();
+  } catch (e) { toast('生成失败：' + e.message, 'err'); }
+}
+function copyTokenRaw() {
+  var el = $('tokenRaw');
+  if (!el) return;
+  try { navigator.clipboard.writeText(el.textContent); toast('已复制令牌'); } catch (e) { toast('复制失败，请手动选择复制', 'err'); }
+}
+async function delToken(id) {
+  if (!confirm('吊销该令牌后使用它的脚本将立即失效，确定？')) return;
+  try { await api('/tokens/delete', 'POST', { id: id }); toast('已吊销'); await loadTokens(); }
+  catch (e) { toast('吊销失败：' + e.message, 'err'); }
 }
 async function openNotifyModal() {
   openModal('notifyModal');

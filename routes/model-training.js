@@ -51,6 +51,7 @@ const SCORERS = require('./custom-scorers');
 const NOTIFY = require('./notify');
 const AUDIT = require('./audit');
 const PII = require('./pii');
+const TOKENS = require('./tokens');
 
 const STORE_DIR = path.join(__dirname, '..', 'data', 'model-training');
 const SERVERS_FILE = path.join(STORE_DIR, 'servers.json');
@@ -1699,6 +1700,24 @@ async function handleModelTrainingRequest(req, res) {
   }
 
   // ── 审计日志查询 ──
+  if (pathname === '/api/model-training/tokens' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, tokens: TOKENS.listTokens() });
+  }
+  if (pathname === '/api/model-training/tokens' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    const r = TOKENS.createToken(p.name, p.role);
+    if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
+    return sendJson(res, 200, { ok: true, token: r.token, record: r.record });
+  }
+  if (pathname === '/api/model-training/tokens/delete' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const id = (body.data || {}).id;
+    if (!id || !TOKENS.deleteToken(String(id))) return sendJson(res, 404, { ok: false, error: '令牌不存在' });
+    return sendJson(res, 200, { ok: true });
+  }
   if (pathname === '/api/model-training/audit/export' && req.method === 'GET') {
     const u = new URL(req.url, 'http://localhost');
     const format = (u.searchParams.get('format') || 'json').toLowerCase();
