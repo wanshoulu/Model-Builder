@@ -94,6 +94,7 @@
 ### 4.7 表格
 - 列表类用 `.dsp-table`（粘性表头、行悬浮 `--hover`）；数字列右对齐；长文本换行不撑破。
 - 数据集编辑表格 `.sample-table`，JSON 编辑器用 `--mono` 12px。
+- 模型视图（`#view-models`）用 `.model-item` 卡片（复用 `.s-icon`/`.s-main`/`.s-title`/`.s-meta`/`.s-ops` 语义），状态用 `.s-status`（`ok`/`warn`/`bad`），血缘参数用 `.model-prov`，失败原因用 `.note.note-err`；导出日志弹窗内用 `<pre class="log-box">`，文件清单弹窗内用 `.dsp-table`。
 
 ### 4.8 提示条 Toast
 `toast(msg, 'ok'|'err')` 生成 `.toast-item`，`#toast` 容器 `role="status" aria-live="polite"`；失败文案可直接传中文短句，不加符号。
@@ -118,7 +119,7 @@ div.shell
 - 定义：页面 `<body>` 顶部的隐藏 `<svg class="ic-sprite"><defs><symbol id="i-xxx" viewBox="0 0 24 24">…</symbol></defs></svg>`。
 - 使用：`<svg class="ic"><use href="#i-xxx"/></svg>`；尺寸 `.ic` 14px、`.ic-sm` 12px（随按钮/文字）。图标不设置 `stroke` 属性，由 CSS `stroke: currentColor` 继承文字色。
 - JS 中通过 `ic('name'[, extraClass])` 生成同样标记（定义在脚本顶部、`esc()` 之前）。
-- 已定义图标：`search, plus, refresh, laptop, server, import, download, sparkles, folder, file, check, x, alert, cloud, terminal, plug, play, message, package, cpu, settings, clock, repeat, trend, ruler, save, chart, history, flask, edit, copy, inbox, arrow-right, external, stop`。
+- 已定义图标：`search, plus, refresh, laptop, server, import, download, sparkles, folder, file, check, x, alert, cloud, terminal, plug, play, message, package, cpu, settings, clock, repeat, trend, ruler, save, chart, history, flask, edit, copy, inbox, arrow-right, external, stop, trash`。
 - 新增图标：在 sprite 中按 `i-名称` 追加 `<symbol>`，使用 24×24 线性图标、圆角端点（`stroke-linecap="round" stroke-linejoin="round"`），并同步更新本清单。
 
 ## 6. 交互与可访问性清单

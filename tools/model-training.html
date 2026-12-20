@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -213,6 +213,20 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none;bor
 .empty{padding:34px 20px;text-align:center;color:var(--text3);font-size:13px;border:1.5px dashed var(--border2);border-radius:var(--radius-md);line-height:1.8}
 .empty .e-icon{font-size:26px;margin-bottom:8px}
 .empty .e-icon.ic{width:28px;height:28px;margin:0 auto 8px;display:block;vertical-align:0}
+
+/* ── 模型资产（导出产物注册表） ── */
+.model-item{border:1.5px solid var(--border);border-radius:var(--radius-md);padding:14px 16px;display:flex;align-items:flex-start;gap:14px;background:var(--card);flex-wrap:wrap}
+.model-item .s-icon{width:36px;height:36px;border-radius:9px;background:var(--soft);display:flex;align-items:center;justify-content:center;color:var(--text2);flex-shrink:0}
+.model-item .s-icon .ic{width:18px;height:18px}
+.model-item .s-main{flex:1;min-width:240px}
+.model-item .s-title{font-weight:700;font-size:13.5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.model-item .s-meta{font-size:11.5px;color:var(--text3);margin-top:3px;display:flex;gap:4px 14px;flex-wrap:wrap;word-break:break-word;line-height:1.6}
+.model-item .s-meta .ic,.model-prov .ic{width:13px;height:13px;vertical-align:-2px;opacity:.8}
+.model-item .s-ops{display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;align-items:center}
+.s-status.warn{background:var(--amber-soft);color:var(--amber)}
+.model-prov{margin-top:6px;font-size:11.5px;color:var(--text3);display:flex;gap:3px 14px;flex-wrap:wrap}
+.model-prov b{color:var(--text2);font-weight:600}
+.model-error{margin-top:8px}
 
 /* ── 数据集 ── */
 .ds-item{border:1.5px solid var(--border);border-radius:var(--radius-md);padding:14px 16px;display:flex;align-items:center;gap:14px;cursor:pointer;transition:border-color .15s,background-color .15s;background:var(--card);flex-wrap:wrap}
@@ -614,6 +628,7 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none;bor
 <symbol id="i-play" viewBox="0 0 24 24"><path d="m6 3 14 9-14 9V3z"/></symbol>
 <symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol>
 <symbol id="i-package" viewBox="0 0 24 24"><path d="m7.5 4.3 9 5.2"/><path d="M21 8a2 2 0 0 0-1-1.7l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.7l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></symbol>
+<symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6M14 11v6"/></symbol>
 <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></symbol>
 <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.2a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
 <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
@@ -646,6 +661,7 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none;bor
       <button class="view-tab active" data-view="home" type="button" role="tab" id="tab-home" aria-selected="true" aria-controls="view-home"><svg class="ic" aria-hidden="true"><use href="#i-laptop"/></svg>任务首页</button>
       <button class="view-tab" data-view="server" type="button" role="tab" id="tab-server" aria-selected="false" aria-controls="view-server"><svg class="ic" aria-hidden="true"><use href="#i-server"/></svg>训练服务器</button>
       <button class="view-tab" data-view="dataset" type="button" role="tab" id="tab-dataset" aria-selected="false" aria-controls="view-dataset"><svg class="ic" aria-hidden="true"><use href="#i-folder"/></svg>数据集</button>
+      <button class="view-tab" data-view="models" type="button" role="tab" id="tab-models" aria-selected="false" aria-controls="view-models"><svg class="ic" aria-hidden="true"><use href="#i-package"/></svg>模型</button>
       <button class="view-tab" data-view="report" type="button" role="tab" id="tab-report" aria-selected="false" aria-controls="view-report"><svg class="ic" aria-hidden="true"><use href="#i-chart"/></svg>实验报告</button>
     </nav>
     <div class="side-foot">
@@ -744,6 +760,24 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none;bor
         · 偏好对齐（用于 DPO/KTO/ORPO）：<code>instruction</code> + <code>chosen</code>（更好的回答）+ <code>rejected</code>（较差的回答）<br>
         · 预训练：<code>text</code>（纯文本语料）
       </div>
+    </div>
+  </div>
+
+  <!-- ═══ 模型视图：导出产物注册表 ═══ -->
+  <div id="view-models" class="hidden" role="tabpanel" aria-labelledby="tab-models">
+    <div class="page-head">
+      <div>
+        <h2 class="page-title">模型</h2>
+        <p class="page-sub">已导出的合并模型 · 血缘、文件清单与在线测试对话</p>
+      </div>
+      <div class="page-actions">
+        <button class="btn btn-ghost" onclick="loadModels(true)"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-title">模型登记 <span class="tag">导出产物</span></div>
+      <div class="panel-desc">在「任务首页」对已完成任务点「导出模型」，平台会在训练服务器上执行合并导出并把结果登记在这里；导出完成后可在线测试对话、查看文件清单与导出日志。</div>
+      <div class="srv-list" id="modelList"></div>
     </div>
   </div>
 
@@ -1674,6 +1708,26 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none;bor
   </div>
 </div>
 
+<div class="modal-mask" id="modelLogModal" role="dialog" aria-modal="true" aria-label="导出日志">
+  <div class="modal">
+    <h3>导出日志 <span style="font-size:12px;color:var(--text3);font-weight:400" id="modelLogName"></span></h3>
+    <pre class="log-box" id="modelLogBox" style="max-height:420px;margin:0"></pre>
+    <div class="actions" style="margin-top:12px">
+      <button class="btn btn-ghost" onclick="closeModal('modelLogModal')">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="modelFilesModal" role="dialog" aria-modal="true" aria-label="模型文件清单">
+  <div class="modal">
+    <h3>模型文件 <span style="font-size:12px;color:var(--text3);font-weight:400" id="modelFilesName"></span></h3>
+    <div id="modelFilesBody"></div>
+    <div class="actions" style="margin-top:12px">
+      <button class="btn btn-ghost" onclick="closeModal('modelFilesModal')">关闭</button>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -1684,6 +1738,7 @@ var state = {
   servers: [],
   datasets: [],
   jobs: [],
+  models: [],
   selectedServerId: null,
   selectedDatasetId: null,
   selectedFt: 'lora',
@@ -1691,6 +1746,8 @@ var state = {
   editingDsId: null,
   samples: [],
   jobsTimer: null,
+  modelsTimer: null,
+  currentView: 'home',
   openLogJobId: null,
 };
 
@@ -1748,10 +1805,11 @@ async function api(path, method, body) {
   return data;
 }
 
-// ── 视图切换（首页仪表盘 / 服务器 / 数据集 / 实验报告）──
-var VIEWS = ['home', 'server', 'dataset', 'report'];
-var VIEW_TITLES = { home: '任务首页', server: '训练服务器', dataset: '数据集', report: '实验报告' };
+// ── 视图切换（首页仪表盘 / 服务器 / 数据集 / 模型 / 实验报告）──
+var VIEWS = ['home', 'server', 'dataset', 'models', 'report'];
+var VIEW_TITLES = { home: '任务首页', server: '训练服务器', dataset: '数据集', models: '模型', report: '实验报告' };
 function switchView(view) {
+  state.currentView = view;
   VIEWS.forEach(function (v) {
     var el = $('view-' + v);
     if (el) el.classList.toggle('hidden', v !== view);
@@ -1769,6 +1827,8 @@ function switchView(view) {
   });
   // 首页有运行任务时自动刷新
   if (view === 'home') startJobsAutoRefresh(); else stopJobsAutoRefresh();
+  if (view === 'models') loadModels().catch(function (e) { toast('模型列表加载失败：' + e.message, 'err'); });
+  else syncModelsPolling();
   if (view === 'report') loadReportData().catch(function (e) { toast('实验报告数据加载失败：' + e.message, 'err'); });
   window.scrollTo({ top: 0 });
 }
@@ -3236,7 +3296,7 @@ function renderJobs() {
           (j.status === 'running' ? '<button class="btn btn-danger btn-sm" onclick="stopJob(\'' + j.id + '\')">停止</button>' : '') +
           (canResume ? '<button class="btn btn-primary btn-sm" title="从最新 checkpoint 恢复训练" onclick="resumeJob(\'' + j.id + '\')">' + ic('repeat') + '续训</button>' : '') +
           (j.status === 'completed' ? '<button class="btn btn-primary btn-sm" onclick="openChat(\'' + j.id + '\')">' + ic('message') + '测试对话</button>' : '') +
-          (j.status === 'completed' ? '<button class="btn btn-ghost btn-sm" onclick="exportJob(\'' + j.id + '\')">导出合并</button>' : '') +
+          (j.status === 'completed' && !j.trainMode ? '<button class="btn btn-ghost btn-sm" title="在训练服务器上执行合并导出并登记为模型" onclick="exportModel(\'' + j.id + '\')">' + ic('package') + '导出模型</button>' : '') +
           '<button class="btn btn-ghost btn-sm" title="用相同配置提交新任务（可改参数）" onclick="cloneJob(\'' + j.id + '\')">克隆</button>' +
           '<button class="btn btn-danger btn-sm" onclick="delJob(\'' + j.id + '\')">删除</button>' +
         '</div>' +
@@ -3877,8 +3937,10 @@ function stopJobsAutoRefresh() {
 
 // ── 测试对话 ──
 var chatJobId = null;
+var chatModelId = null;
 function openChat(id) {
   chatJobId = id;
+  chatModelId = null;
   var j = state.jobs.find(function (x) { return x.id === id; });
   $('chatJobName').textContent = j ? j.name : '';
   $('chatPrompt').value = '';
@@ -3895,7 +3957,9 @@ async function sendChat() {
   box.classList.remove('hidden');
   box.textContent = ' 远端正在加载模型并生成回答…';
   try {
-    var data = await api('/jobs/' + chatJobId + '/chat', 'POST', { prompt: prompt });
+    var data = chatModelId
+      ? await api('/models/' + chatModelId + '/chat', 'POST', { prompt: prompt })
+      : await api('/jobs/' + chatJobId + '/chat', 'POST', { prompt: prompt });
     box.textContent = data.output || '(空输出)';
   } catch (e) {
     box.textContent = ' ' + e.message;
@@ -3904,13 +3968,138 @@ async function sendChat() {
     btn.textContent = '发送（远端加载模型，首次约需 1~5 分钟）';
   }
 }
-async function exportJob(id) {
+
+// ── 模型资产（导出产物闭环）──
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GB';
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  if (n >= 1024) return Math.round(n / 1024) + ' KB';
+  return n + ' B';
+}
+function syncModelsPolling() {
+  var need = state.currentView === 'models' && (state.models || []).some(function (m) { return m.status === 'exporting'; });
+  if (need && !state.modelsTimer) state.modelsTimer = setInterval(function () { loadModels(); }, 5000);
+  if (!need && state.modelsTimer) { clearInterval(state.modelsTimer); state.modelsTimer = null; }
+}
+async function loadModels(showToast) {
   try {
-    var data = await api('/jobs/' + id + '/export', 'POST');
-    alert('已生成合并导出配置。\n\n在远端执行以下命令，把 LoRA 权重合并为独立模型：\n\n' + data.command +
-      '\n\n导出目录：' + (data.yaml.match(/export_dir: (.*)/) || [])[1] +
-      '\n\n' + data.note);
+    var data = await api('/models');
+    state.models = data.models || [];
+    renderModels();
+    if (showToast) toast('模型列表已刷新');
+  } catch (e) {
+    if (showToast) toast('模型列表加载失败：' + e.message, 'err');
+  } finally { syncModelsPolling(); }
+}
+function renderModels() {
+  var wrap = $('modelList');
+  if (!wrap) return;
+  var list = state.models || [];
+  if (!list.length) {
+    wrap.innerHTML = '<div class="empty">' + ic('package', 'e-icon') + '还没有导出模型<br>在「任务首页」对已完成任务点「导出模型」即可登记</div>';
+    return;
+  }
+  wrap.innerHTML = list.map(function (m) {
+    var st = m.status === 'completed' ? 'ok' : m.status === 'failed' ? 'bad' : 'warn';
+    var stText = m.status === 'completed' ? '已导出' : m.status === 'failed' ? '导出失败' : '导出中';
+    var prov = m.provenance || {};
+    var ev = prov.evaluation;
+    var meta = [
+      '<span>' + ic('cpu') + esc(m.baseModel || '—') + '</span>',
+      '<span>' + ic('server') + esc(m.serverLabel || '—') + '</span>',
+      '<span>' + ic('settings') + esc((m.stage || 'sft') + ' · ' + (m.finetuningType || 'lora')) + '</span>',
+      '<span>' + ic('package') + esc(m.datasetName || '—') + '</span>',
+      '<span>' + ic('clock') + esc(m.createdAt ? new Date(m.createdAt).toLocaleString() : '—') + '</span>',
+      m.fileCount ? '<span>' + ic('folder') + esc(m.fileCount + ' 个文件 · ' + fmtBytes(m.sizeBytes)) + '</span>' : ''
+    ].join('');
+    var ops = '';
+    if (m.status === 'completed') {
+      ops += '<button class="btn btn-primary btn-sm" onclick="openModelChat(\'' + m.id + '\')">' + ic('message') + '测试对话</button>';
+      ops += '<button class="btn btn-ghost btn-sm" onclick="openModelFiles(\'' + m.id + '\')">' + ic('file') + '文件清单</button>';
+    } else if (m.status === 'exporting') {
+      ops += '<button class="btn btn-ghost btn-sm" onclick="refreshModelOne(\'' + m.id + '\')">' + ic('refresh') + '刷新状态</button>';
+    } else if (m.status === 'failed') {
+      ops += '<button class="btn btn-primary btn-sm" onclick="retryExportModel(\'' + m.jobId + '\')">' + ic('repeat') + '重试导出</button>';
+    }
+    ops += '<button class="btn btn-ghost btn-sm" onclick="openModelLog(\'' + m.id + '\')">' + ic('terminal') + '导出日志</button>';
+    ops += '<button class="btn btn-danger btn-sm" onclick="deleteModelOne(\'' + m.id + '\')">' + ic('trash') + '删除</button>';
+    return '<div class="model-item">' +
+      '<div class="s-icon">' + ic('package') + '</div>' +
+      '<div class="s-main">' +
+        '<div class="s-title">' + esc(m.name || m.id) + ' <span class="s-status ' + st + '">' + stText + '</span>' +
+          (m.status === 'failed' && m.error ? '<span class="kind-tag" style="background:var(--red-soft);color:var(--red)" title="' + esc(m.error) + '">' + esc(m.error.length > 40 ? m.error.slice(0, 40) + '…' : m.error) + '</span>' : '') + '</div>' +
+        '<div class="s-meta">' + meta + '</div>' +
+        '<div class="model-prov">' +
+          '<span>种子 <b>' + esc(prov.seed == null ? '—' : prov.seed) + '</b></span>' +
+          '<span>LoRA rank <b>' + esc(prov.loraRank == null ? '—' : prov.loraRank) + '</b></span>' +
+          '<span>学习率 <b>' + esc(prov.learningRate == null ? '—' : prov.learningRate) + '</b></span>' +
+          '<span>轮数 <b>' + esc(prov.epochs == null ? '—' : prov.epochs) + '</b></span>' +
+          (ev ? '<span>评估 <b>' + esc(ev.engine || '—') + '</b>' + (ev.metrics && ev.metrics.accuracy != null ? ' · accuracy ' + esc(Number(ev.metrics.accuracy).toFixed(3)) : '') + '</span>' : '<span>评估 <b>未评估</b></span>') +
+        '</div>' +
+        (m.status === 'failed' && m.error ? '<div class="note note-err model-error">' + esc(m.error) + '</div>' : '') +
+      '</div>' +
+      '<div class="s-ops">' + ops + '</div>' +
+    '</div>';
+  }).join('');
+}
+async function exportModel(jobId) {
+  try {
+    var data = await api('/jobs/' + jobId + '/export-run', 'POST');
+    toast('已开始导出：' + ((data.model && data.model.exportDir) || ''));
+    await loadModels();
   } catch (e) { toast(e.message, 'err'); }
+}
+function retryExportModel(jobId) { exportModel(jobId); }
+async function refreshModelOne(id) {
+  try { await api('/models/' + id + '/refresh', 'POST'); await loadModels(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function deleteModelOne(id) {
+  if (!confirm('确认删除该模型记录与远端导出目录？此操作不可恢复。')) return;
+  try {
+    var data = await api('/models/' + id, 'DELETE');
+    toast(data.warning ? ('已删除（注意：' + data.warning + '）') : '已删除');
+    await loadModels();
+  } catch (e) { toast(e.message, 'err'); }
+}
+function openModelLog(id) {
+  var m = (state.models || []).find(function (x) { return x.id === id; });
+  $('modelLogName').textContent = m ? m.name : '';
+  var box = $('modelLogBox');
+  box.textContent = '加载中…';
+  openModal('modelLogModal');
+  api('/models/' + id + '/log?lines=300').then(function (data) {
+    box.textContent = data.log || '(空)';
+  }).catch(function (e) { box.textContent = '加载失败：' + e.message; });
+}
+async function openModelFiles(id) {
+  var m = (state.models || []).find(function (x) { return x.id === id; });
+  $('modelFilesName').textContent = m ? m.name : '';
+  var body = $('modelFilesBody');
+  body.innerHTML = '<div class="empty">加载中…</div>';
+  openModal('modelFilesModal');
+  try {
+    var data = await api('/models/' + id + '/files', 'POST');
+    var files = data.files || [];
+    if (!files.length) { body.innerHTML = '<div class="empty">目录为空</div>'; return; }
+    body.innerHTML = '<table class="dsp-table"><thead><tr><th>文件</th><th style="text-align:right;width:100px">大小</th></tr></thead><tbody>' +
+      files.map(function (f) {
+        return '<tr><td style="word-break:break-all">' + esc(f.name) + '</td><td style="text-align:right">' + esc(fmtBytes(f.size)) + '</td></tr>';
+      }).join('') +
+      '</tbody></table><div style="margin-top:8px;font-size:11.5px;color:var(--text3)">共 ' + files.length + ' 个文件 · ' + esc(fmtBytes(data.totalSize || 0)) + '</div>';
+  } catch (e) {
+    body.innerHTML = '<div class="note note-err">' + esc(e.message) + '</div>';
+  }
+}
+function openModelChat(id) {
+  chatModelId = id;
+  chatJobId = null;
+  var m = (state.models || []).find(function (x) { return x.id === id; });
+  $('chatJobName').textContent = m ? m.name : '';
+  $('chatPrompt').value = '';
+  $('chatOutput').classList.add('hidden');
+  openModal('chatModal');
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -4846,7 +5035,7 @@ function labelizeFields() {
   var initView = new URLSearchParams(location.search).get('view');
   switchView(VIEWS.indexOf(initView) >= 0 ? initView : 'home');   // 首页 = 任务仪表盘（有任务看任务，没任务有空状态引导）
   try {
-    await Promise.all([loadServers(), loadDatasets(), loadJobs()]);
+    await Promise.all([loadServers(), loadDatasets(), loadJobs(), loadModels()]);
   } catch (e) {
     toast('初始化失败：' + e.message, 'err');
   }

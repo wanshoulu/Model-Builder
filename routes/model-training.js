@@ -44,11 +44,13 @@ const { Client } = require('ssh2');
 const STORE = require('./json-store');
 const EVAL = require('./model-evaluation');
 const DT = require('./dataset-tools');
+const MODEL_REGISTRY = require('./model-registry');
 
 const STORE_DIR = path.join(__dirname, '..', 'data', 'model-training');
 const SERVERS_FILE = path.join(STORE_DIR, 'servers.json');
 const DATASETS_DIR = path.join(STORE_DIR, 'datasets');
 const JOBS_DIR = path.join(STORE_DIR, 'jobs');
+const MODELS_FILE = path.join(STORE_DIR, 'models.json');
 
 // ── 存储 ────────────────────────────────────────────────────────────────
 
@@ -1476,6 +1478,43 @@ function resolveEngine(job, requested) {
 
 // ── 路由主入口 ──────────────────────────────────────────────────────────
 
+/**
+ * 模型导出/对话的远端执行环境（io）：复用训练链路的 sshExec / sshWriteFile /
+ * 分离式启动（Windows 走 windowsDetachedStart，Linux 走 nohup）/ 进程树击杀。
+ * 与训练任务保持同一套 workdir、cliPath、日志与退出码约定，便于统一排障。
+ */
+function buildModelIo(server) {
+  const workdir = server.remoteWorkdir || '~/ai-harbor-training';
+  const cliBin = server.cliPath || 'llamafactory-cli';
+  return {
+    workdir: workdir,
+    wq: wq,
+    shq: shq,
+    cliBin: cliBin,
+    pyBin: resolvePyBin(server),
+    exec: function (cmd, timeoutMs) { return sshExec(server, cmd, timeoutMs || 30000); },
+    write: function (relPath, content) {
+      return sshWriteFile(server, String(workdir).replace(/[\\/]+$/, '') + '/' + relPath, content);
+    },
+    startDetached: async function (runId, cmdLine) {
+      if (server.windowsShell) {
+        // Windows 远端：run-job.ps1 负责把输出重定向到 logs\<runId>.log，内层 bash 写退出码
+        const inner = 'bash -c ' + shq('PYTHONUNBUFFERED=1 ' + cmdLine + '; echo $? > logs/' + runId + '.exit');
+        const startCmd = await windowsDetachedStart(server, workdir, runId, inner);
+        await sshExec(server, startCmd, 30000);
+      } else {
+        const script = 'PYTHONUNBUFFERED=1 ' + cmdLine + ' > logs/' + runId + '.log 2>&1; echo $? > logs/' + runId + '.exit';
+        const startCmd = 'cd ' + wq(workdir) + ' && { nohup bash -c ' + shq(script) + ' >/dev/null 2>&1 & }; echo $! > run/' + runId + '.pid';
+        await sshExec(server, startCmd, 30000);
+      }
+    },
+    stopDetached: async function (runId) {
+      await sshExec(server, buildKillTreeCommand(runId, workdir), 30000);
+      if (isLocal(server)) killTreeWindows(runId);  // 本地 Windows 原生兜底（按命令行匹配）
+    },
+  };
+}
+
 async function handleModelTrainingRequest(req, res) {
   const pathname = req.pathname || req.url;
 
@@ -2200,7 +2239,7 @@ async function handleModelTrainingRequest(req, res) {
   }
 
   // /jobs/:id 与 /jobs/:id/action
-  const jobMatch = pathname.match(/^\/api\/model-training\/jobs\/([^\/]+)(?:\/(stop|delete|chat|export|refresh|log|artifacts|resume|clone|rename))?$/);
+  const jobMatch = pathname.match(/^\/api\/model-training\/jobs\/([^\/]+)(?:\/(stop|delete|chat|export|export-run|refresh|log|artifacts|resume|clone|rename))?$/);
   if (jobMatch) {
     const jobId = jobMatch[1];
     if (!isSafeId(jobId)) return badId(res);
@@ -2411,6 +2450,20 @@ async function handleModelTrainingRequest(req, res) {
         });
       } catch (e) {
         return sendJson(res, 500, { ok: false, error: e.message });
+      }
+    }
+
+    if (action === 'export-run' && req.method === 'POST') {
+      // 一键导出：生成 YAML + 分离式启动远端 llamafactory-cli export，并登记模型记录
+      const serverE = findServer(job.serverId);
+      if (!serverE) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+      try {
+        const model = await MODEL_REGISTRY.startExport({
+          job: job, server: serverE, io: buildModelIo(serverE), modelsFile: MODELS_FILE,
+        });
+        return sendJson(res, 200, { ok: true, model: model });
+      } catch (e) {
+        return sendJson(res, e.statusCode || 500, { ok: false, error: e.message });
       }
     }
 
@@ -2636,6 +2689,76 @@ async function handleModelTrainingRequest(req, res) {
       saveJob(updated);
       return sendJson(res, 200, { ok: true, job: updated });
     }
+  }
+
+  // ── 模型注册表：导出产物闭环（列表/详情/对话/文件/日志/删除/刷新）──
+  if (pathname === '/api/model-training/models' && req.method === 'GET') {
+    let models = MODEL_REGISTRY.listModels(MODELS_FILE);
+    // 只对 ≤5 条 exporting 记录做远端对账，避免列表接口被大量 SSH 拖慢
+    const exporting = models.filter(function (m) { return m && m.status === 'exporting'; }).slice(0, 5);
+    for (const m of exporting) {
+      const srv = findServer(m.serverId);
+      if (!srv) continue;
+      try {
+        const next = await MODEL_REGISTRY.refreshModel({ model: m, io: buildModelIo(srv), modelsFile: MODELS_FILE });
+        if (next) {
+          const i = models.findIndex(function (x) { return x && x.id === m.id; });
+          if (i >= 0) models[i] = next;
+        }
+      } catch (e) { /* 单条对账失败不影响列表 */ }
+    }
+    return sendJson(res, 200, { ok: true, models: models });
+  }
+
+  const modelMatch = pathname.match(/^\/api\/model-training\/models\/([^\/]+)(?:\/(chat|files|log|refresh))?$/);
+  if (modelMatch) {
+    const modelId = modelMatch[1];
+    const mAction = modelMatch[2];
+    if (!MODEL_REGISTRY.isSafeModelId(modelId)) return sendJson(res, 400, { ok: false, error: 'invalid model id' });
+    const model = MODEL_REGISTRY.getModel(MODELS_FILE, modelId);
+    if (!model) return sendJson(res, 404, { ok: false, error: 'model not found' });
+    const mServer = findServer(model.serverId);
+    try {
+      if (!mAction && req.method === 'GET') {
+        let cur = model;
+        if (cur.status === 'exporting' && mServer) {
+          cur = await MODEL_REGISTRY.refreshModel({ model: cur, io: buildModelIo(mServer), modelsFile: MODELS_FILE });
+        }
+        return sendJson(res, 200, { ok: true, model: cur });
+      }
+      if (mAction === 'refresh' && req.method === 'POST') {
+        if (!mServer) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        const cur = await MODEL_REGISTRY.refreshModel({ model: model, io: buildModelIo(mServer), modelsFile: MODELS_FILE });
+        return sendJson(res, 200, { ok: true, model: cur });
+      }
+      if (mAction === 'chat' && req.method === 'POST') {
+        if (!mServer) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        const body = await parseRequestBody(req);
+        const prompt = (body.data || {}).prompt || '';
+        const out = await MODEL_REGISTRY.chatWithModel({ model: model, io: buildModelIo(mServer), prompt: prompt });
+        return sendJson(res, 200, out);
+      }
+      if (mAction === 'files' && req.method === 'POST') {
+        if (!mServer) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        const out = await MODEL_REGISTRY.listModelFiles({ model: model, io: buildModelIo(mServer) });
+        return sendJson(res, 200, { ok: true, files: out.files, totalSize: out.totalSize });
+      }
+      if (mAction === 'log' && req.method === 'GET') {
+        if (!mServer) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        const u = new URL(req.url, 'http://localhost');
+        const lines = parseInt(u.searchParams.get('lines'), 10) || 300;
+        const out = await MODEL_REGISTRY.readModelLog({ model: model, io: buildModelIo(mServer), lines: lines });
+        return sendJson(res, 200, { ok: true, log: out.log, totalLines: out.totalLines });
+      }
+      if (!mAction && req.method === 'DELETE') {
+        const io = mServer ? buildModelIo(mServer) : null;
+        const out = await MODEL_REGISTRY.deleteModel({ model: model, io: io, modelsFile: MODELS_FILE });
+        return sendJson(res, 200, out);
+      }
+    } catch (e) {
+      return sendJson(res, e.statusCode || 500, { ok: false, error: e.message });
+    }
+    return sendJson(res, 405, { ok: false, error: 'method not allowed' });
   }
 
   return false; // 不归本路由管（交给 404）

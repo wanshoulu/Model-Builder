@@ -1,0 +1,70 @@
+# Model-Builder 功能差距调研
+
+> 调研日期：2026-12-20
+> 方法：只读检查本仓库代码（路由、前端、README、测试），并对照 LLaMA-Factory、Unsloth Studio、Axolotl、Weights & Biases、MLflow 3、Argilla、lm-evaluation-harness、AutoTrain 的公开文档。对标产品的功能描述来自其官方文档/博客，未做同环境实测。
+> 本轮不改代码。
+
+## 1. 我们的定位与已有能力
+
+工具定位：面向个人与小团队的本地大模型训练全流程工作台（造数据 → 训练 → 自动评估 → 实验报告），单进程 Node + 单页前端，两个 npm 依赖。
+
+已验证的现有能力：
+
+- **数据**：8 种布局互转（fail-closed）；7 段质检漏斗（空值/归一/精确去重/语义去重（3-gram Jaccard）/长度/语言/评测集泄漏隔离）+ 可选 LLM 裁判；7 种合成模式 + 云端/OpenAI 兼容多后端，合成产物强制过质检，合成占比 >75% 会警告。
+- **训练编排**：LLaMA-Factory（SFT/DPO/ORPO/KTO/SimPO/RM，LoRA/QLoRA/全参/冻结）、kev、RLCD-GRPO；本机 / Linux SSH / Windows SSH；进程树击杀、断点续训、克隆、同服务器 running 并发锁、配置预览。
+- **评估**：三引擎（kev / LLaMA-Factory / import 导入）；accuracy/macro-F1/weighted-F1、EM/token-F1/ROUGE-L、ECE/Brier/NLL；评估集 SHA-256 指纹、泄漏检测、逐样本留痕、Wilson 与 record-level bootstrap 双置信区间；训练完成自动评估闭环。
+- **报告**：多任务聚合、t/Welch 检验（种子对齐时配对，否则降级并警告）、Plotly 本地离线图表（分组曲线/直方图/雷达/平行坐标）、CSV/JSON 导入指标、CSV/Markdown 导出、AI 叙述（数字白名单 + 回锚）。
+- **工程**：单进程 Node、离线可用的单页前端、190 项本机测试（干净 clone 173 项）。
+
+**相对业界的独特优势**：评估严谨性（双置信区间、评估集指纹、泄漏检测、自动评估闭环）与数据质量闭环（质检漏斗 + 合成护栏）。多数开源训练前端不把这些做成内置能力。
+
+## 2. 主要差距（按领域）
+
+| 领域 | 我们现状 | 业界标杆 | 差距 | 优先级 |
+|---|---|---|---|---|
+| 模型导出与发布 | 导出接口只生成 YAML + 返回命令，不执行；测试对话是一次性单轮脚本，不是推理服务 | Unsloth Studio：训练→运行→导出 safetensors/GGUF/LoRA 并接 llama.cpp/vLLM/Ollama/LM Studio；LLaMA-Factory WebUI 内置 Chat/Export；MLflow Model Registry 版本、alias、lineage | 无导出执行、无合并/量化/GGUF 产物、无模型版本注册表/血缘、无 OpenAI 兼容推理服务与聊天 playground | P0 |
+| 评估与基准 | 通用指标 + CI/指纹/泄漏检测，仅 3 引擎；无标准基准套件、无自定义评分器、无 LLM judge 评估、无 A/B 对比 | lm-evaluation-harness 60+ benchmark、自定义 YAML/Jinja、多后端；LLaMA-Factory Evaluation&Prediction；MLflow 3 `@scorer` + GenAI tracing | 缺标准 benchmark 与可插拔评分器；评估结果没有跨 run 的显著性对比视图；无 tracing | P0 |
+| 实验追踪与可观测性 | lossHistory/最终指标、日志分页轮询、报告页图表 | W&B runs/sweeps/artifacts/reports；MLflow tracing；Unsloth 训练历史可重访再导出 | 无 GPU/系统指标时序（GPU 利用率/显存/温度/功耗）、无实时日志推送（SSE/WebSocket）、无任务通知、无 run 标签与检索、无成本估算 | P0/P1 |
+| 超参搜索与调度 | 单任务提交；同服务器 running 锁；无队列 | W&B sweeps：网格/随机/贝叶斯，多 agent 并行 | 无 sweep/多 run 并发、无任务队列/优先级/失败重试、无多 GPU 分配 | P1 |
+| 训练方法覆盖 | 通过 LLaMA-Factory 覆盖 SFT/DPO/ORPO/KTO/SimPO/RM 与 LoRA/QLoRA/全参/冻结；kev；RLCD-GRPO | LLaMA-Factory 100+ 模型、全方法矩阵；Axolotl 多模态（VLM/音频）、QAT、GRPO/RM/PRM；Unsloth | 无 VLM/音频多模态，无 QAT/量化感知，无通用 PPO/GRPO，无 DoRA/LoRA+/PiSSA 等高级适配器，无 embedding/reranker 训练 | P2（跟随上游） |
+| 数据治理与人工反馈 | 8 布局互转、7 段质检、7 合成模式、泄漏检测 | Argilla 人工标注/反馈 UI（Hub 数据集、问题定义、实时配置）；业界数据版本/血缘 | 无数据集版本/快照/血缘；无标注审核与偏好收集 UI；语义去重仅 n-gram 近似；无 PII 检测/脱敏；无多模态数据 | P1 |
+| 协作与安全 | 单账号账密、HttpOnly cookie（180 天全局 token）、登录限速、CORS 同源、凭据 AES-256-GCM + TOFU 指纹、导入路径沙箱 | 企业平台普遍多用户/RBAC/审计/API key/SSO | 无多用户/RBAC、无审计日志、无个人 API token、无 CSRF token、无 2FA/SSO、无 HTTPS 终止（需反代） | P1 |
+| 工程与扩展 | 单进程 2 依赖、无构建、190 项测试、离线前端 | 插件化/模块化/API 文档/CI 交付 | 前端单个 4600+ 行 HTML；无 OpenAPI/接口版本化；无引擎适配器 SPI；无 i18n；无 Dockerfile/CI 交付物 | P2 |
+
+## 3. 优先级路线图
+
+### P0（1–2 个迭代，投入产出最高）
+
+1. **模型产物「最后一公里」**：执行导出（LoRA 合并为 safetensors，可选 GGUF/量化）；产物写入模型注册表（版本、base model、数据集/评估集指纹、指标、配置）；支持下载/删除；增加 vLLM 或 llama.cpp 的 OpenAI 兼容服务启动与简单 playground。对标 Unsloth Studio 的「训练→导出→运行」与 LLaMA-Factory 的 Export/Chat。
+2. **评估升级**：接入 lm-evaluation-harness 或内置常用标准基准子集（MMLU/C-Eval/GSM8K 等，按需）；增加自定义评分器与 LLM judge（复用合成模块已有 OpenAI 兼容后端）；在报告里增加两 run 的 A/B 差值与显著性（复用现有 t/Welch 统计），把评估优势做成显性产品能力。
+3. **可观测性**：采集 GPU 指标（util/mem/temp/power）与 loss/lr 时序统一入 run；SSE 实时日志/进度替代轮询；任务完成/失败/评估结束推送 webhook（可接飞书/钉钉/邮件）。
+
+### P1
+
+4. **Sweep 超参搜索**：基于现有 YAML 配置的参数空间（lr、rank、batch、steps 等），先做网格/随机，后续贝叶斯；把同服务器并发锁扩展成队列，结果自动进报告。
+5. **数据治理**：数据集版本快照与血缘（内容 SHA-256 关联 job）；可选 embedding 相似去重；PII 检测/脱敏；轻量人工审核/偏好标注队列（不必一步上 Argilla）。
+6. **协作与安全**：多用户 + 角色（管理员/成员/只读）+ 审计日志（登录、提交、删除、导出）+ 个人 API token；补齐 CSRF 防护；提供 nginx/Caddy HTTPS 反向代理与数据备份模板。
+
+### P2
+
+7. **多模态与量化训练**：VLM/音频数据布局与引擎透传（Axolotl/LLaMA-Factory）；QAT；继续扩展训练引擎适配器（Unsloth/Axolotl）。
+8. **调度与规模**：多 GPU 分配、任务队列/优先级、失败重试与超时策略。
+9. **工程化**：前端组件化拆分、OpenAPI 文档、CI、i18n、插件/适配器接口。
+
+## 4. 结论与建议
+
+- 不要正面追赶 LLaMA-Factory / Unsloth / Axolotl 的模型方法数量与聊天前端——那部分社区已经很大且迭代快。维持「薄编排 + 重评估/数据质量」的定位，把训练执行层当作适配器。
+- 真正的差异化是**可审计的实验结论**：评估集指纹、泄漏检测、双置信区间、统计检验、数字白名单 AI 叙述。应把这一优势产品化（标准基准 + LLM judge + A/B 显著性 + 报告导出），而不是分散去做聊天服务。
+- 当前最大、最直接的差距是**模型产物闭环**（导出执行、产物管理、推理/部署）和**可观测性**（GPU 指标、实时日志、通知）；其次才是 sweep、数据血缘与协作安全。
+- 建议下一步先落地 P0-1（导出/注册/推理）与 P0-2（标准基准 + LLM judge + A/B 对比），这两项能立刻把「训练→评估→结论」链路补完整，工作量可控且与现有架构契合。
+
+## 5. 参考来源
+
+- LLaMA-Factory：https://github.com/hiyouga/LLaMA-Factory ；WebUI（Training/Evaluation&Prediction/Chat/Export）：https://llamafactory.readthedocs.io/en/latest/getting_started/webui.html
+- Unsloth Studio（训练/运行/导出/聊天对比）：https://unsloth.ai/docs/new/studio
+- Axolotl（多模态、QAT、GRPO/RM/PRM 等）：https://docs.axolotl.ai
+- MLflow 3（tracing、@scorer、Model Registry/alias）：https://mlflow.org/blog/mlflow-3-launch
+- Argilla（人工反馈/标注 UI）：https://huggingface.co/blog/argilla-ui-hub
+- lm-evaluation-harness（60+ benchmark、YAML+Jinja、多后端）：https://lm-evaluation-harness.readthedocs.io
+- AutoTrain（SFT/DPO/ORPO/reward，CSV/JSONL）：https://huggingface.co/docs/autotrain/en/tasks/llm_finetuning
+- Weights & Biases（runs / sweeps / artifacts / reports）：官方产品文档
