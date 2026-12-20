@@ -54,4 +54,17 @@ function list(filter) {
   return entries.slice(0, limit);
 }
 
-module.exports = { record, list, EVENTS, AUDIT_FILE, MAX_ENTRIES };
+function csvCell(v) {
+  const s = String(v == null ? '' : v);
+  return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+function toCsv(entries) {
+  const head = ['time', 'event', 'actor', 'ip', 'method', 'path', 'status', 'detail'];
+  const rows = (entries || []).map((e) => [
+    e.at ? new Date(e.at).toISOString() : '', e.event, e.actor, e.ip, e.method, e.path, e.status, e.detail,
+  ]);
+  return '\uFEFF' + [head].concat(rows).map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+}
+
+module.exports = { record, list, toCsv, EVENTS, AUDIT_FILE, MAX_ENTRIES };

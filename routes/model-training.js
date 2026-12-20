@@ -50,6 +50,7 @@ const SYNTH = require('./dataset-synthesis');
 const SCORERS = require('./custom-scorers');
 const NOTIFY = require('./notify');
 const AUDIT = require('./audit');
+const PII = require('./pii');
 
 const STORE_DIR = path.join(__dirname, '..', 'data', 'model-training');
 const SERVERS_FILE = path.join(STORE_DIR, 'servers.json');
@@ -1024,10 +1025,27 @@ function listDatasets() {
       } else if (!meta.provenance) {
         meta.provenance = inferProvenance(meta);
       }
+      // 内容指纹自愈：历史数据集补 sha256 / sizeBytes，便于训练任务与报告做数据血缘
+      if (!meta.sha256 && f.endsWith('.meta.json')) {
+        const h = datasetContentHash(meta.fileName);
+        if (h) {
+          meta.sha256 = h;
+          try { writeJson(file, Object.assign({}, meta, { sha256: h })); } catch (e) {}
+        }
+      }
       return meta;
     })
     .filter(d => d.id)
     .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
+
+function datasetContentHash(fileName) {
+  try {
+    if (!fileName) return '';
+    const f = path.join(DATASETS_DIR, String(fileName));
+    if (!fs.existsSync(f)) return '';
+    return crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+  } catch (e) { return ''; }
 }
 
 // ── 数据集预览内核（只读）──────────────────────────────────────────────
@@ -1681,6 +1699,31 @@ async function handleModelTrainingRequest(req, res) {
   }
 
   // ── 审计日志查询 ──
+  if (pathname === '/api/model-training/audit/export' && req.method === 'GET') {
+    const u = new URL(req.url, 'http://localhost');
+    const format = (u.searchParams.get('format') || 'json').toLowerCase();
+    const entries = AUDIT.list({
+      event: u.searchParams.get('event') || '',
+      q: u.searchParams.get('q') || '',
+      limit: Number(u.searchParams.get('limit')) || 500,
+    });
+    if (format === 'csv') {
+      res.writeHead(200, {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="model-builder-audit-' + Date.now() + '.csv"',
+        'Cache-Control': 'no-store',
+      });
+      res.end(AUDIT.toCsv(entries));
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="model-builder-audit-' + Date.now() + '.json"',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify({ ok: true, exportedAt: Date.now(), entries: entries }, null, 2));
+    return;
+  }
   if (pathname === '/api/model-training/audit' && req.method === 'GET') {
     const u = new URL(req.url, 'http://localhost');
     return sendJson(res, 200, {
@@ -2006,8 +2049,47 @@ async function handleModelTrainingRequest(req, res) {
     } else {
       writeJson(path.join(DATASETS_DIR, ds.fileName), ds.samples);
     }
+    ds.sha256 = datasetContentHash(ds.fileName);
+    try { ds.sizeBytes = fs.statSync(path.join(DATASETS_DIR, ds.fileName)).size; } catch (e) { ds.sizeBytes = 0; }
     writeJson(path.join(DATASETS_DIR, ds.id + '.meta.json'), Object.assign({}, ds, { samples: undefined, count: ds.samples.length }));
     return sendJson(res, 200, { ok: true, dataset: { id: ds.id, name: ds.name, kind: ds.kind, formatting: ds.formatting, count: ds.samples.length, createdAt: ds.createdAt } });
+  }
+  if (pathname === '/api/model-training/datasets/pii' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    const id = p.id;
+    if (!isSafeId(id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    const scan = PII.scanSamples(samples);
+    if (!p.redact) {
+      return sendJson(res, 200, { ok: true, id: ds.id, name: ds.name, sha256: ds.sha256 || datasetContentHash(ds.fileName), scan: scan });
+    }
+    const redacted = PII.redactSamples(samples);
+    const nd = {
+      id: newId('ds'),
+      name: (ds.name + '_redacted').slice(0, 64),
+      kind: ds.kind || 'sft',
+      formatting: ds.formatting || 'alpaca',
+      samples: redacted,
+      fileName: '',
+      createdAt: Date.now(),
+      description: '由「' + ds.name + '」PII 脱敏生成' + (ds.sha256 ? '（来源指纹 ' + ds.sha256.slice(0, 12) + '）' : ''),
+      provenance: Object.assign({}, ds.provenance || {}, { source: 'manual', piiRedactedFrom: ds.id, piiRedactedFromSha256: ds.sha256 || datasetContentHash(ds.fileName) }),
+    };
+    nd.fileName = nd.id + (nd.kind === 'decision' ? '.jsonl' : '.json');
+    if (nd.kind === 'decision') {
+      fs.writeFileSync(path.join(DATASETS_DIR, nd.fileName), nd.samples.map(s => JSON.stringify(s)).join('\n') + '\n', 'utf8');
+    } else {
+      writeJson(path.join(DATASETS_DIR, nd.fileName), nd.samples);
+    }
+    nd.sha256 = datasetContentHash(nd.fileName);
+    try { nd.sizeBytes = fs.statSync(path.join(DATASETS_DIR, nd.fileName)).size; } catch (e) { nd.sizeBytes = 0; }
+    writeJson(path.join(DATASETS_DIR, nd.id + '.meta.json'), Object.assign({}, nd, { samples: undefined, count: nd.samples.length }));
+    return sendJson(res, 200, { ok: true, id: ds.id, scan: scan, redactedDataset: { id: nd.id, name: nd.name, count: nd.samples.length, sha256: nd.sha256 } });
   }
   if (pathname === '/api/model-training/datasets/delete' && req.method === 'POST') {
     const body = await parseRequestBody(req);
@@ -2316,6 +2398,7 @@ async function handleModelTrainingRequest(req, res) {
           serverLabel: (server.username || '') + '@' + (server.host || ''),
           datasetId: ds.id,
           datasetName: ds.name,
+          datasetSha256: ds.sha256 || datasetContentHash(ds.fileName),
           config: cfg,
           yaml: '# RLCD 训练（GRPO + ' + (cfg.rlcdReward || 'rlcr') + ' 奖励，基线 rlcd-lite）\n' + rlcdCmdLine + '\n',
           trainMode: 'rlcd',
@@ -2377,6 +2460,7 @@ async function handleModelTrainingRequest(req, res) {
           serverLabel: (server.username || '') + '@' + (server.host || ''),
           datasetId: ds.id,
           datasetName: ds.name,
+          datasetSha256: ds.sha256 || datasetContentHash(ds.fileName),
           config: cfg,
           yaml: '# kev 训练（类 Jev 决策模型）\n' + kevCmdLine + '\n',
           trainMode: 'kev',
@@ -2434,6 +2518,7 @@ async function handleModelTrainingRequest(req, res) {
         serverLabel: (server.username || '') + '@' + (server.host || ''),
         datasetId: ds.id,
         datasetName: ds.name,
+        datasetSha256: ds.sha256 || datasetContentHash(ds.fileName),
         config: cfg,
         yaml: yaml,
         evalConfig: p.evalConfig || null,   // 训练结束自动评估的配置（可选）

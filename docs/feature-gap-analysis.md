@@ -123,3 +123,10 @@
 - **CSRF 同源防护**：使用 cookie 鉴权的写请求（POST/PUT/DELETE/PATCH，非 GET/HEAD/OPTIONS）如携带 `Origin` 且其 host 与 `Host` 不一致则返回 403「跨站请求被拒绝（CSRF 防护）」；携带 `Authorization: Bearer` 或 `X-Auth-Token` 的脚本调用不受影响；无 `Origin` 的非浏览器客户端照常放行。
 - **测试**：新增 `tests/audit.test.js` 10 项（审计模块倒序/事件过滤/关键词搜索/limit；拉起真实 server.js 验证登录审计、跨站 Origin 403、同源放行、Bearer 不受影响、写 API 审计入账与查询、审计接口需鉴权）；本机全量 300 passed, 0 failed（17 套件）。
 - 剩余未做：多用户与角色（管理员/成员/只读）、个人 API token、2FA/SSO、Audit 导出（CSV/JSON）、nginx/Caddy HTTPS 反代与备份模板。
+
+### P1 数据治理（已完成 v1：内容指纹、PII 扫描/脱敏）
+- **数据集内容指纹**：`routes/model-training.js` 新增 `datasetContentHash(fileName)`（数据文件内容 SHA-256）。新建数据集时写入 `sha256` 与 `sizeBytes`；`listDatasets()` 对历史 `.meta.json` 自愈补 `sha256`；训练任务对象新增 `datasetSha256`（RLCD / kev / LLaMA-Factory 三个分支），与模型注册表、评估报告的评估集指纹共同构成数据血缘。
+- **PII 检测与脱敏**：新增 `routes/pii.js`（无依赖正则）：邮箱、身份证号、银行卡号、手机号、IP 地址；按优先级逐类遮蔽统计避免身份证前缀被重复计入银行卡。`POST /api/model-training/datasets/pii`：`{id}` 扫描返回命中样本数、分类计数与已脱敏预览（最多 5 条，不泄露原文）；`{id, redact:true}` 递归脱敏并另存为新数据集副本，副本 `provenance` 记录 `piiRedactedFrom` 与 `piiRedactedFromSha256`。
+- **前端**：数据集卡片显示内容指纹前缀与「PII 扫描」按钮；新增 `#piiModal` 展示扫描结果与「脱敏并另存为副本」；「审计」弹窗新增导出 CSV / JSON 链接（`GET /api/model-training/audit/export?format=csv|json&limit=`，带 BOM 与正确的 CSV 转义，`Content-Disposition: attachment`）。
+- **测试**：新增 `tests/governance.test.js` 11 项（PII 模块检测/脱敏/幂等/递归、审计 CSV 格式、真实服务数据集 sha256、PII 扫描与脱敏副本血缘、审计导出需鉴权）；本机全量见下方。
+- 剩余未做：数据集版本快照/回滚与 diff、embedding 语义去重、人工审核/偏好标注队列、合成模板。
