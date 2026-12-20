@@ -46,6 +46,8 @@ const EVAL = require('./model-evaluation');
 const DT = require('./dataset-tools');
 const MODEL_REGISTRY = require('./model-registry');
 const MODEL_SERVING = require('./model-serving');
+const SYNTH = require('./dataset-synthesis');
+const SCORERS = require('./custom-scorers');
 
 const STORE_DIR = path.join(__dirname, '..', 'data', 'model-training');
 const SERVERS_FILE = path.join(STORE_DIR, 'servers.json');
@@ -1304,6 +1306,17 @@ function createEvalIo(server, job, opts) {
       return listDatasets().find(function (d) { return d.id === id; }) || null;
     },
     readDatasetSamples: async function (ds) { return readDatasetSamplesById(ds); },
+    // LLM judge 后端：cloud = 自动选择已配置云密钥（QWEN_KEY / DEEPSEEK_KEY / GLM_KEY / KIMI_KEY…）；
+    // remote = 用户提供的 OpenAI 兼容端点。密钥只走内存，不落盘、不回显。
+    judgeGenerate: async function (messages, genOpts) {
+      const g = genOpts || {};
+      const base = { model: g.model, temperature: 0, maxTokens: g.maxTokens || 1600, timeoutMs: g.timeoutMs || 120000 };
+      if (g.backend === 'remote') {
+        if (!g.baseUrl) throw new Error('remote judge 需要 baseUrl（OpenAI 兼容端点）');
+        return SYNTH.backends.remote.generate(messages, Object.assign({}, base, { baseUrl: g.baseUrl, apiKey: g.apiKey }));
+      }
+      return SYNTH.backends.cloud.generate(messages, base);
+    },
     obtain: async function (plan) {
       // 外部预测导入：平台只做对齐与评分，明确标注来源，不冒充本机推理
       if (plan.engine === 'import') {
@@ -1453,6 +1466,25 @@ function createEvalIo(server, job, opts) {
     }
   };
   return io;
+}
+
+/** 校验并规整 LLM judge 参数（POST /evaluate 与 /evaluate/judge 共用） */
+function normalizeJudgeOpts(raw) {
+  const j = raw && typeof raw === 'object' ? raw : {};
+  const out = {
+    enabled: true,
+    rubric: String(j.rubric == null ? '' : j.rubric).trim().slice(0, 4000),
+    maxSamples: Math.max(1, Math.min(parseInt(j.maxSamples, 10) || 100, 500)),
+    batchSize: Math.max(1, Math.min(parseInt(j.batchSize, 10) || 5, 20)),
+    passThreshold: Number.isFinite(Number(j.passThreshold)) ? Math.max(0, Math.min(1, Number(j.passThreshold))) : 0.6,
+    backend: j.backend === 'remote' ? 'remote' : 'cloud'
+  };
+  if (j.model) out.model = String(j.model).slice(0, 120);
+  if (j.baseUrl) out.baseUrl = String(j.baseUrl).slice(0, 300);
+  if (j.apiKey) out.apiKey = String(j.apiKey).slice(0, 200);
+  if (j.timeoutMs) out.timeoutMs = Math.max(5000, Math.min(Number(j.timeoutMs) || 120000, 300000));
+  if (out.backend === 'remote' && !out.baseUrl) throw new Error('remote judge 需要 baseUrl（OpenAI 兼容端点，如 https://api.example.com/v1）');
+  return out;
 }
 
 /** 训练完成后自动排队评估：只触发一次，不阻塞状态刷新，失败不影响训练状态 */
@@ -1925,7 +1957,7 @@ async function handleModelTrainingRequest(req, res) {
   }
 
   // ── 单任务评估：训练 → 评估 → 指标回写（报告自动读取） ──
-  const evalMatch = pathname.match(/^\/api\/model-training\/jobs\/([^\/]+)\/evaluate(?:\/(cancel))?$/);
+  const evalMatch = pathname.match(/^\/api\/model-training\/jobs\/([^\/]+)\/evaluate(?:\/(cancel|judge))?$/);
   if (evalMatch) {
     const jid = evalMatch[1];
     if (!isSafeId(jid)) return badId(res);
@@ -1938,11 +1970,26 @@ async function handleModelTrainingRequest(req, res) {
       busy.forEach(function (t) { EVAL.cancelTask(t.id); });
       return sendJson(res, 200, { ok: true, cancelled: busy.length });
     }
-    if (req.method === 'GET') {
+    // 仅重跑 LLM 评审：复用上一次成功评估的逐样本预测，不重跑模型推理
+    if (evalMatch[2] === 'judge' && req.method === 'POST') {
+      if (busy.length) return sendJson(res, 200, { ok: true, taskId: busy[0].id, state: busy[0].state, note: '已有评估任务正在运行' });
+      if (!canEvaluate(job)) return sendJson(res, 400, { ok: false, error: '任务尚未完成或没有训练产物，无法评估' });
+      const body = await parseRequestBody(req, 256 * 1024);
+      if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+      const p = body.data || {};
+      let judge;
+      try { judge = normalizeJudgeOpts(p.judge && typeof p.judge === 'object' ? p.judge : p); }
+      catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+      const opts = { judgeOnly: true, judge: judge, auto: false };
+      const server = findServer(job.serverId);
+      const task = EVAL.startEvaluation(job, opts, createEvalIo(server || {}, job, opts));
+      return sendJson(res, 200, { ok: true, taskId: task.id, state: task.state, engine: 'judge' });
+    }
+    if (req.method === 'GET' && evalMatch[2] !== 'judge') {
       return sendJson(res, 200, { ok: true, evaluation: job.evaluation || null,
         evaluationHistory: job.evaluationHistory || [], task: busy[0] || null });
     }
-    if (req.method === 'POST') {
+    if (req.method === 'POST' && !evalMatch[2]) {
       if (busy.length) return sendJson(res, 200, { ok: true, taskId: busy[0].id, state: busy[0].state, note: '已有评估任务正在运行' });
       const body = await parseRequestBody(req, 20 * 1024 * 1024);
       if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
@@ -1961,8 +2008,23 @@ async function handleModelTrainingRequest(req, res) {
         evalDatasetId: dsId, engine: engine, maxSamples: p.maxSamples,
         predictions: p.predictions, auto: false
       };
+      // LLM 评审（可选）：与推理解耦；失败只记 warning，不影响主指标
+      if (p.judge && p.judge.enabled) {
+        try { opts.judge = normalizeJudgeOpts(p.judge); }
+        catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+      }
+      // 自定义确定性评分器（可选）：数组或「名称:正则」多行文本
+      try {
+        if (Array.isArray(p.customScorers) && p.customScorers.length) {
+          SCORERS.scoreRows([], p.customScorers); // 只做规则校验
+          opts.customScorers = p.customScorers;
+        } else if (typeof p.customScorersText === 'string' && p.customScorersText.trim()) {
+          opts.customScorers = SCORERS.parseScorerText(p.customScorersText);
+        }
+      } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
       const task = EVAL.startEvaluation(job, opts, createEvalIo(server || {}, job, opts));
-      return sendJson(res, 200, { ok: true, taskId: task.id, state: task.state, engine: engine });
+      return sendJson(res, 200, { ok: true, taskId: task.id, state: task.state, engine: engine,
+        judge: !!opts.judge, customScorers: opts.customScorers ? opts.customScorers.length : 0 });
     }
   }
 

@@ -95,3 +95,14 @@
 - **训练服务器弹窗**：补齐 `cliPath`（LLaMA-Factory CLI 路径）、`rlcdRoot`（RLCD 脚本根目录）、`windowsShell`（Windows 远端走 PowerShell 委派），并修复编辑本机服务器时缺 `local:true` 的问题。
 - **测试**：`tests/model-serving.test.js` 39 项（新增第 9 节 9 项：令牌/冲突/配额/GPU 指标）；本机全量 257 passed, 0 failed（14 套件）。
 - 剩余未做：GGUF/量化导出、SSE 流式日志、GPU 指标时序（跨刷新历史）、多用户/令牌轮换。
+
+### P0-3 评估升级（已完成 v1）
+
+- **LLM-as-judge**：新增 `routes/llm-judge.js`，复用合成模块现有 OpenAI 兼容后端（Qwen/DeepSeek/Kimi/GLM 等）；支持自定义评分标准（rubric）、每批采样上限（`maxSamples`，默认 100）、批量请求（`batchSize`）、0-1 / 0-10 分制归一化，输出通过率（Wilson 95% CI）+ 均分（t 95% CI）+ 逐样本分数/理由留痕 + 失败样本 ID 与 warning；单批失败不阻断整批。
+- **自定义确定性评分器**：新增 `routes/custom-scorers.js`，支持 `contains / not_contains / equals / regex / json / length` 六类规则，前端每行「名称:正则表达式」快速录入；只统计有标准答案的行，输出通过率（Wilson CI）与逐样本结果。
+- **评估编排**：`POST /api/model-training/jobs/:id/evaluate` 支持可选 `judge`（`{enabled,rubric,maxSamples,batchSize,passThreshold,backend,model}`）与 `customScorersText`；LLM judge 或评分器失败只追加 warning、不覆盖主指标与评估落盘；新增 `POST /api/model-training/jobs/:id/evaluate/judge`（仅重跑 LLM 评审并替换 `evaluation.judge`，不动主指标/评分器/评估集指纹）。
+- **A/B 对比**：实验报告 `analyze()` 新增 `ab`（任意两条运行 × 每个已选指标，逐指标给出均值、差值、相对差、配对 t 检验或 Welch 检验、Bonferroni 校正 α 与显著性结论），Markdown/CSV 导出与报告页面（`renderRepAb`）均包含 A/B 段。
+- **标准基准导入**：`parseImport` 识别 lm-evaluation-harness `results` JSON（跳过 `stderr/alias` 指标，按任务/指标命名，未给运行名时回退 `config.model` 或 `lm-eval`），导入弹窗新增可选运行名输入框。
+- **前端「评估」页**：新增「评估增强（可选）」区（勾选启用 LLM 评审、评分标准、抽样上限、自定义评分器文本域），评估结果展示 judge 通过率/均分/裁判模型/留痕摘要与 custom 评分器逐项通过率，带「仅重跑 LLM 评审」按钮。
+- **测试**：新增 `tests/eval-upgrade.test.js` 23 项；本机全量 280 passed, 0 failed（15 套件）。
+- 剩余未做：内置 MMLU/C-Eval/GSM8K 等标准基准执行（需 GPU 训练机与 lm-eval 环境，目前只支持结果导入）；A/B 分面图；judge 评审结果跨 run 汇总视图。

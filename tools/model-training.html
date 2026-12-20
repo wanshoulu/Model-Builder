@@ -994,6 +994,7 @@ a.btn{text-decoration:none}
           <div class="rep-card__body">
             <p class="rep-figure__lead">差值定义为 A − B，结合指标方向判断优劣；同 seed 用配对 t 检验，否则 Welch t 检验；多重比较做 Bonferroni 校正并报告效应量。</p>
             <div id="repTests"></div>
+            <div id="repAb" style="margin-top:18px"></div>
           </div>
         </div>
       </section>
@@ -1105,8 +1106,9 @@ a.btn{text-decoration:none}
       <div class="note" style="margin:0 0 10px">
         <b>长表 CSV</b>：<code>run,metric,value,unit,task,seed,n</code> ·
         <b>宽表 CSV</b>：<code>run,task,seed,accuracy,f1,loss</code> ·
-        <b>JSON</b>：<code>[{"run":"A","metric":"accuracy","value":0.91,"seed":1}]</code> 或宽表对象
+        <b>JSON</b>：<code>[{"run":"A","metric":"accuracy","value":0.91,"seed":1}]</code> · 宽表对象 · lm-eval <code>results</code> JSON（自动识别 <code>{"results":{...}}</code>）
       </div>
+      <div class="field" style="max-width:320px"><label for="repImportRun">运行名（可选，lm-eval results JSON 导入时使用）</label><input id="repImportRun" placeholder="例如 qwen3-0.6b-arc"></div>
       <textarea id="repImportText" rows="12" aria-label="导入实验结果内容" style="width:100%;font-family:var(--mono);font-size:11.5px;padding:10px;border:1px solid var(--border2);border-radius:8px" placeholder="run,metric,value,unit,task,seed,n&#10;exp-A,accuracy,0.912,,bank-qa,1,200&#10;exp-A,accuracy,0.905,,bank-qa,2,200&#10;exp-B,accuracy,0.871,,bank-qa,1,200"></textarea>
       <div class="hint" id="repImportInfo" style="margin-top:8px"></div>
       <div class="actions"><div class="right">
@@ -3814,6 +3816,34 @@ async function renderEvalTab(id, body, j) {
         '评估集中有 ' + ev.leakage.duplicated + '/' + ev.leakage.evalCount + ' 条与训练集完全相同（' + evPct(ev.leakage.ratio) + '），分数可能虚高，建议换独立留出集。</div>';
     }
     if (ev.lastError) html += '<div class="note note-danger">最近一次重跑失败：' + esc(ev.lastError) + '（上方保留的是上一次成功结果）</div>';
+    // ── LLM 评审（可选）──
+    if (ev.judge) {
+      var jd = ev.judge;
+      if (jd.status === 'succeeded') {
+        var jci2 = jd.passRateCI95 && jd.passRateCI95.low != null
+          ? ' · Wilson 95% CI ' + evPct(jd.passRateCI95.low) + '–' + evPct(jd.passRateCI95.high) : '';
+        html += '<details class="eval-sec"><summary class="sec-head" style="cursor:pointer;list-style:none">LLM 评审（LLM-as-judge）<span class="sec-tag">通过率 ' + evPct(jd.passRate) + ' · 均分 ' + evNum(jd.meanScore) + '</span></summary>' +
+          '<div class="sec-body"><div class="eval-oneline">裁判 ' + esc(jd.model || jd.backend || '—') +
+          ' · 通过 ' + (jd.judged || 0) + ' / ' + (jd.n || 0) + ' · 阈值 ' + (jd.passThreshold == null ? '—' : jd.passThreshold) + jci2 + '</div>' +
+          '<div class="note" style="margin-top:8px">评分标准：' + esc(String(jd.rubric || '').slice(0, 400)) + (String(jd.rubric || '').length > 400 ? '…' : '') + '</div>' +
+          '<div class="hint">LLM 只对每个预测打分（0-1 归一化）并判定是否达标；通过率/均分的统计由后端确定性计算，裁判不参与统计。</div>' +
+          '</div></details>';
+      } else {
+        html += '<div class="note note-alert"><b>LLM 评审</b> ' + (jd.status === 'failed' ? '失败：' + esc(jd.error || '未知错误') : '未完成') + '（主指标不受影响）</div>';
+      }
+    }
+    // ── 自定义评分器（可选，确定性匹配）──
+    if (Array.isArray(ev.custom) && ev.custom.length) {
+      html += '<details class="eval-sec"><summary class="sec-head" style="cursor:pointer;list-style:none">自定义评分器<span class="sec-tag">' + ev.custom.length + ' 条规则 · 确定性匹配</span></summary>' +
+        '<div class="sec-body"><table class="eval-mini">' +
+        ev.custom.map(function (c) {
+          var cci = c.passRateCI95 && c.passRateCI95.low != null
+            ? ' · CI ' + evPct(c.passRateCI95.low) + '–' + evPct(c.passRateCI95.high) : '';
+          return '<tr><th>' + esc(c.name) + ' <span style="color:var(--text3);font-weight:500">' + esc(c.type) + '</span></th>' +
+            '<td>' + evPct(c.passRate) + '（' + (c.passed == null ? 0 : c.passed) + '/' + (c.n == null ? 0 : c.n) + '）' + cci + '</td></tr>';
+        }).join('') +
+        '</table><div class="hint">确定性文本匹配（contains / regex / equals / json / length），不等价于语义正确性。</div></div></details>';
+    }
     html += '</div>'; // /eval-wrap
   } else if (ev && ev.status === 'failed') {
     html += '<div class="note note-danger">评估失败：' + esc(ev.lastError || '未知错误') + '</div>';
@@ -3837,8 +3867,24 @@ async function renderEvalTab(id, body, j) {
       '</select></div>' +
     '<div class="field" style="width:110px;margin:0"><label>最大样本</label><input id="evalMax-' + id + '" type="number" min="1" max="5000" value="' +
       ((j.evalConfig && j.evalConfig.maxSamples) || 200) + '"></div>' +
+    '<label style="display:flex;align-items:center;gap:6px;font-size:12px;margin:0;min-height:0"><input type="checkbox" id="evalJudge-' + id + '" style="width:auto"' +
+      (ev && ev.judge && ev.judge.status === 'succeeded' ? ' checked' : '') + '> LLM 评审</label>' +
     '<button class="btn btn-primary btn-sm" ' + (running ? 'disabled' : '') + ' onclick="runEvalJob(\'' + id + '\')">' +
-      (ev && ev.status === 'succeeded' ? ' 重新评估' : ' 运行评估') + '</button></div>';
+      (ev && ev.status === 'succeeded' ? ' 重新评估' : ' 运行评估') + '</button>' +
+    (ev && ev.status === 'succeeded'
+      ? '<button class="btn btn-ghost btn-sm" ' + (running ? 'disabled' : '') + ' onclick="runJudgeOnly(\'' + id + '\')">仅重跑 LLM 评审</button>' : '') +
+    '</div>';
+  html += '<details class="eval-sec" style="margin-top:10px"><summary class="sec-head" style="cursor:pointer;list-style:none">评估增强（可选）：LLM 评审标准与自定义评分器<span class="sec-tag">点开配置</span></summary>' +
+    '<div class="sec-body">' +
+    '<div class="field"><label for="evalRubric-' + id + '">LLM 评分标准（rubric，1-10 分，留空用默认标准）</label>' +
+      '<textarea id="evalRubric-' + id + '" rows="3" placeholder="例如：答案正确且引用依据得 8-10 分；部分正确 4-7 分；错误或编造 0-3 分">' +
+      esc((ev && ev.judge && ev.judge.rubric) || '') + '</textarea></div>' +
+    '<div class="field" style="max-width:180px"><label for="evalJudgeN-' + id + '">评审最大样本</label>' +
+      '<input id="evalJudgeN-' + id + '" type="number" min="1" max="500" value="100"></div>' +
+    '<div class="field"><label for="evalScorers-' + id + '">自定义评分器（每行 名称:正则表达式，例如 含数字:\\d+）</label>' +
+      '<textarea id="evalScorers-' + id + '" rows="2" placeholder="名称:正则表达式"></textarea></div>' +
+    '<div class="hint">评分器为确定性文本匹配，与 LLM 评审相互独立；LLM 评审失败不影响主指标。LLM 评审需要已配置云密钥（QWEN_KEY / DEEPSEEK_KEY 等）。</div>' +
+    '</div></details>';
   body.innerHTML = html;
 }
 function evalRefresh(id) { renderDetail(id); }
@@ -3859,12 +3905,29 @@ async function runEvalJob(id) {
     if (!txt) return;
     p.predictions = txt;
   }
+  var judgeEl = $('evalJudge-' + id);
+  if (judgeEl && judgeEl.checked) {
+    var rubricEl = $('evalRubric-' + id), judgeNEl = $('evalJudgeN-' + id);
+    p.judge = { enabled: true, rubric: rubricEl ? rubricEl.value : '', maxSamples: judgeNEl ? (parseInt(judgeNEl.value, 10) || 100) : 100 };
+  }
+  var scEl = $('evalScorers-' + id);
+  if (scEl && scEl.value.trim()) p.customScorersText = scEl.value;
   try {
     var r = await api('/jobs/' + id + '/evaluate', 'POST', p);
     toast('评估任务已提交（' + (r.engine || p.engine) + '）', 'ok');
     renderDetail(id);
     pollEvalTask(id, r.taskId);
   } catch (e) { toast('评估启动失败：' + e.message, 'err'); }
+}
+async function runJudgeOnly(id) {
+  var rubricEl = $('evalRubric-' + id), judgeNEl = $('evalJudgeN-' + id);
+  var judge = { enabled: true, rubric: rubricEl ? rubricEl.value : '', maxSamples: judgeNEl ? (parseInt(judgeNEl.value, 10) || 100) : 100 };
+  try {
+    var r = await api('/jobs/' + id + '/evaluate/judge', 'POST', { judge: judge });
+    toast('LLM 评审任务已提交', 'ok');
+    renderDetail(id);
+    pollEvalTask(id, r.taskId);
+  } catch (e) { toast('LLM 评审启动失败：' + e.message, 'err'); }
 }
 async function pollEvalTask(id, taskId) {
   if (!taskId) return;
@@ -4698,6 +4761,7 @@ function renderRepAll() {
   renderRepWarnings(rep.result);
   renderRepSummary(rep.result);
   renderRepTests(rep.result);
+  renderRepAb(rep.result);
   renderCurveChart(rep.result);
   renderBarChart(rep.result);
   renderHistChart(rep.result);
@@ -4761,7 +4825,8 @@ async function submitRepImport() {
   var text = $('repImportText').value;
   if (!text.trim()) { toast('请粘贴 CSV 或 JSON 内容', 'err'); return; }
   try {
-    var d = await repApi('/metrics/import', 'POST', { text: text });
+    var runEl = $('repImportRun');
+    var d = await repApi('/metrics/import', 'POST', { text: text, run: runEl ? runEl.value.trim() : '' });
     closeModal('repImportModal');
     toast('导入 ' + d.added + ' 条指标（解析 ' + d.parsed + ' 行）', 'ok');
     rep.result = null;
@@ -5053,6 +5118,29 @@ function renderRepTests(r) {
   }).join('') + '</tbody></table></div>';
   html += '<div class="rep-mini" style="margin-top:6px">' + t.map(function (x) { return repEsc(x.note); }).filter(function (v, i, a) { return a.indexOf(v) === i; }).join(' ') + '</div>';
   $('repTests').innerHTML = html;
+}
+function renderRepAb(r) {
+  var ab = r.ab || [];
+  var box = $('repAb');
+  if (!box) return;
+  if (!ab.length) {
+    box.innerHTML = '<div class="rep-mini">A/B 对比：需要至少 2 条运行且两条运行都含同一指标。任意运行与任意指标两两比较，结果在这里与 CSV/Markdown 导出中同时给出。</div>';
+    return;
+  }
+  var html = '<h4 style="margin:0 0 8px;font-size:13px">A/B 两两对比（任意两条运行 × 每个已选指标）</h4>';
+  html += '<div class="rep-scroll"><table class="rep-table"><thead><tr><th>指标</th><th>运行 A</th><th>运行 B</th><th>检验</th><th>nA / nB</th><th>均值 A</th><th>均值 B</th><th>差值 A−B</th><th>相对差</th><th>p</th><th>Bonferroni α</th><th>显著</th></tr></thead><tbody>';
+  html += ab.map(function (a) {
+    var s = a.result || {};
+    return '<tr><td>' + repEsc(a.metric) + '</td><td>' + repEsc(a.labelA) + '</td><td>' + repEsc(a.labelB) + '</td>' +
+      '<td>' + repEsc(s.test || '不适用') + '<div class="rep-mini">' + (a.mode === 'paired' ? '同 seed 配对' : 'Welch 非配对') + '</div></td>' +
+      '<td class="num">' + a.nA + ' / ' + a.nB + '</td>' +
+      '<td class="num">' + repNum(a.meanA) + '</td><td class="num">' + repNum(a.meanB) + '</td>' +
+      '<td class="num">' + repNum(a.diff) + '</td><td class="num">' + (a.pct == null ? '—' : (a.pct >= 0 ? '+' : '') + a.pct.toFixed(2) + '%') + '</td>' +
+      '<td class="num">' + (s.p == null ? '—' : s.p.toFixed(5)) + '</td><td class="num">' + repNum(a.alphaCorrected, 5) + '</td>' +
+      '<td>' + (a.significant ? '<b style="color:var(--green)">是</b>' : '否') + '</td></tr>';
+  }).join('') + '</tbody></table></div>';
+  html += '<div class="rep-mini" style="margin-top:6px">' + ab.map(function (a) { return repEsc(a.note); }).filter(function (v, i, arr) { return arr.indexOf(v) === i; }).join(' ') + '</div>';
+  box.innerHTML = html;
 }
 function renderRepTable() {
   if (!rep.result) return;

@@ -23,6 +23,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const STORE = require('./json-store');
 const M = require('./eval-metrics');
+const LJ = require('./llm-judge');
+const SCORERS = require('./custom-scorers');
 
 const TASKS = new Map();      // taskId -> { id, jobId, state, progress, ... }
 const TASK_TTL_MS = 6 * 60 * 60 * 1000;
@@ -447,7 +449,7 @@ function startEvaluation(job, opts, io) {
   const taskId = newId('evaltask');
   const task = { id: taskId, jobId: job.id, state: 'queued', progress: '准备评估集',
     startedAt: now(), finishedAt: null, result: null, error: null, cancelled: false,
-    auto: !!opts.auto };
+    auto: !!opts.auto, judgeOnly: !!opts.judgeOnly };
   TASKS.set(taskId, task);
   persistEvalTask(task);
   setImmediate(function () { run(task, job, opts, io).catch(function (e) {
@@ -457,7 +459,95 @@ function startEvaluation(job, opts, io) {
   return task;
 }
 
+// ── 可选后处理：自定义评分器 + LLM judge（失败只记 warning，不影响主指标） ──
+
+/** 把 gold 行拼成问题文本（messages 样本取非助手消息；decision 取 state + 问题名） */
+function questionText(g) {
+  if (!g) return '';
+  const inp = g.input;
+  if (Array.isArray(inp)) {
+    const parts = inp.filter(function (m) {
+      return m && !/^(assistant|gpt|model)$/i.test(String(m.role || m.from || ''));
+    }).map(function (m) {
+      return String(m.content != null ? m.content : (m.value != null ? m.value : '')).slice(0, 400);
+    }).filter(Boolean);
+    return parts.join('\n').slice(0, 800);
+  }
+  const state = inp == null ? '' : String(inp);
+  return [state, g.question ? String(g.question) : ''].filter(Boolean).join(' / ').slice(0, 800);
+}
+
+/** 评估行（gold + 预测）→ judge 入参（与内建指标同分母：gold 非空） */
+function buildJudgeRows(parsed, gold) {
+  const predMap = {};
+  (parsed && parsed.rows || []).forEach(function (r) { predMap[String(r.id)] = r; });
+  return (gold && gold.rows || []).filter(function (g) { return String(g.gold) !== ''; }).map(function (g) {
+    const p = predMap[String(g.id)];
+    return {
+      id: g.id, question: questionText(g), gold: String(g.gold),
+      prediction: p && p.prediction != null ? String(p.prediction) : null
+    };
+  });
+}
+
+async function runJudgeForRows(rows, io, judgeOpts, task) {
+  if (typeof io.judgeGenerate !== 'function') {
+    throw new Error('当前环境未配置 LLM judge 后端（缺少 QWEN_KEY / DEEPSEEK_KEY 等云密钥，或 remote judge 配置）');
+  }
+  const jo = judgeOpts || {};
+  if (!rows.length) throw new Error('没有可评审的逐样本预测');
+  return LJ.runJudge(rows, {
+    generate: io.judgeGenerate,
+    rubric: jo.rubric, maxSamples: jo.maxSamples, batchSize: jo.batchSize,
+    passThreshold: jo.passThreshold, backend: jo.backend || 'cloud',
+    model: jo.model, baseUrl: jo.baseUrl, apiKey: jo.apiKey, timeoutMs: jo.timeoutMs,
+    onProgress: function (done, total) { if (task) task.progress = 'LLM 评审 ' + done + '/' + total; }
+  });
+}
+
+async function runJudgeOnly(task, job, opts, io) {
+  task.state = 'running'; task.progress = '准备 LLM 评审'; persistEvalTask(task);
+  try {
+    const current = io.readJob(job.id) || job;
+    const prev = current.evaluation;
+    if (!prev || prev.status !== 'succeeded') throw new Error('没有可评审的成功评估结果，请先运行一次评估');
+    const ds = prev.evalDataset && prev.evalDataset.id ? io.datasetById(prev.evalDataset.id) : null;
+    let gold = { kind: 'generation', rows: [] };
+    if (ds) {
+      try { gold = extractGold(await io.readDatasetSamples(ds)); } catch (e) { /* 评估集不可读时退回 perSample */ }
+    }
+    let rows;
+    if (gold.rows.length) {
+      const byId = {};
+      (prev.details && prev.details.perSample || []).forEach(function (s) { byId[String(s.id)] = s; });
+      rows = gold.rows.filter(function (g) { return String(g.gold) !== ''; }).map(function (g) {
+        const p = byId[String(g.id)];
+        return {
+          id: g.id, question: questionText(g), gold: String(g.gold),
+          prediction: p && p.prediction != null ? String(p.prediction) : null
+        };
+      });
+    } else {
+      rows = (prev.details && prev.details.perSample || []).map(function (s) {
+        return { id: s.id, question: '', gold: String(s.gold), prediction: s.prediction };
+      });
+    }
+    const judge = await runJudgeForRows(rows, io, opts.judge, task);
+    const cur = io.readJob(job.id);
+    if (!cur) throw new Error('任务记录已被删除，评审结果不落盘');
+    const updated = Object.assign({}, prev, { judge: judge });
+    await io.saveJob(Object.assign({}, cur, { evaluation: updated }));
+    task.state = 'succeeded'; task.result = updated; task.finishedAt = now(); task.progress = '完成';
+    persistEvalTask(task);
+  } catch (e) {
+    task.state = 'failed'; task.error = String((e && e.message) || e); task.finishedAt = now();
+    task.progress = '失败';
+    persistEvalTask(task);
+  }
+}
+
 async function run(task, job, opts, io) {
+  if (opts.judgeOnly) return runJudgeOnly(task, job, opts, io);
   task.state = 'running';
   persistEvalTask(task);
   const startedAt = now();
@@ -518,6 +608,40 @@ async function run(task, job, opts, io) {
       previousHash: previous && previous.evalDataset && previous.evalDataset.sha256,
       artifacts: out.artifacts || {}
     });
+    // 自定义确定性评分器（可选）：规则只匹配预测文本，不执行用户代码
+    if (Array.isArray(opts.customScorers) && opts.customScorers.length) {
+      try {
+        result.custom = SCORERS.scoreRows(parsed.rows || [], opts.customScorers);
+        result.warnings.push('自定义评分器共 ' + result.custom.length + ' 条，仅统计有标准答案的样本（n=' +
+          (result.custom[0] ? result.custom[0].n : 0) + '）；规则对预测文本做确定性匹配，不等价于语义正确性。');
+      } catch (e) {
+        result.warnings.push('自定义评分器失败：' + String((e && e.message) || e));
+      }
+    }
+    // LLM judge（可选）：失败只记 warning，主指标与评估结果照常落盘
+    if (opts.judge && opts.judge.enabled) {
+      task.progress = 'LLM 评审';
+      try {
+        const judgeRows = buildJudgeRows(parsed, gold);
+        result.judge = await runJudgeForRows(judgeRows, io, opts.judge, task);
+        if (result.judge && result.judge.status === 'failed' && !result.judge.error) {
+          result.judge.error = (result.judge.warnings && result.judge.warnings[0]) || '所有样本评审失败';
+        }
+        if (result.judge && result.judge.status === 'failed') {
+          result.warnings.push('LLM 评审失败（主指标不受影响）：' + result.judge.error);
+        } else if (result.judge && result.judge.warnings && result.judge.warnings.length) {
+          result.warnings.push('LLM 评审：' + result.judge.warnings[0]);
+        }
+      } catch (e) {
+        result.judge = {
+          enabled: true, status: 'failed', error: String((e && e.message) || e),
+          backend: (opts.judge && opts.judge.backend) || 'cloud',
+          rubric: (opts.judge && opts.judge.rubric) || '',
+          n: (result.details.perSample || []).length
+        };
+        result.warnings.push('LLM 评审失败（主指标不受影响）：' + result.judge.error);
+      }
+    }
     // 评估期间任务被删除：不得把 job 文件重新创建出来
     if (!io.readJob(job.id)) {
       task.state = 'failed'; task.error = '任务记录已被删除，评估结果不落盘';
@@ -559,5 +683,5 @@ async function run(task, job, opts, io) {
 module.exports = {
   parseSamples, extractGold, parseKevOutput, parseRlcdOutput, parseLfOutput, parseImported,
   assembleResult, startEvaluation, getTask, listTasks, cancelTask,
-  newId, _tasks: TASKS
+  questionText, buildJudgeRows, newId, _tasks: TASKS
 };

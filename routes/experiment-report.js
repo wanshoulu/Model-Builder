@@ -198,6 +198,28 @@ function normalizeJob(job) {
       pushAuto('eval.brier', 'Brier 评分', cal.brier, '', 'lower', 'Brier score：预测概率与实际结果的均方差，综合精度+校准的概率质量指标 · ' + tag, meta);
       pushAuto('eval.nll', '负对数似然（NLL）', cal.nll, '', 'lower', 'NLL：预测概率下的对数损失 · ' + tag, meta);
     }
+    // LLM-as-judge（可选）：通过率与均分单独成指标，来源仍标注 auto-eval
+    const jdg = evInfo.judge;
+    if (jdg && jdg.status === 'succeeded' && jdg.judged) {
+      const jMeta = { source: 'auto-eval', n: jdg.judged, ci95: jdg.passRateCI95 || null };
+      const jci = jdg.passRateCI95 && jdg.passRateCI95.low != null
+        ? '；Wilson 95% CI [' + jdg.passRateCI95.low.toFixed(4) + ', ' + jdg.passRateCI95.high.toFixed(4) + ']' : '';
+      pushAuto('eval.judgePassRate', 'LLM 评审通过率', jdg.passRate, '', 'higher',
+        'LLM-as-judge 按评分标准判定通过的比例（pass/judged）' + jci + '；裁判=' + (jdg.model || jdg.backend || '—') +
+        '；阈值=' + jdg.passThreshold + ' · ' + tag, jMeta);
+      pushAuto('eval.judgeMeanScore', 'LLM 评审均分', jdg.meanScore, '', 'higher',
+        'LLM 裁判 0-1 归一化均分（评分 0-10 自动除以 10），t 95% CI；裁判只打分，不参与统计计算 · ' + tag, jMeta);
+    }
+    // 自定义确定性评分器（可选）：每条规则一个指标
+    if (Array.isArray(evInfo.custom)) {
+      evInfo.custom.forEach(function (c) {
+        if (!c || !c.name) return;
+        pushAuto('custom.' + c.name, '自定义评分器 · ' + c.name, c.passRate, '', 'higher',
+          '规则 ' + c.type + (c.pattern ? ' /' + String(c.pattern).slice(0, 60) + '/' : '') + '：通过 ' + c.passed + '/' + c.n +
+          '（确定性文本匹配，不等价于语义正确性）· ' + tag,
+          { source: 'auto-eval', n: c.n, ci95: c.passRateCI95 || null });
+      });
+    }
   }
 
   // 分组可用的 facet：顶层关键字段 + config 里的数值型超参，全部通用化，不写死某个训练框架
@@ -227,7 +249,17 @@ function normalizeJob(job) {
       id: evInfo.id, engine: evInfo.engine, evalDataset: evInfo.evalDataset,
       n: evInfo.metrics.n, taskType: evInfo.metrics.taskType,
       leakage: evInfo.leakage, warnings: evInfo.warnings,
-      metrics: evInfo.metrics, finishedAt: evInfo.finishedAt
+      metrics: evInfo.metrics, finishedAt: evInfo.finishedAt,
+      judge: evInfo.judge ? {
+        status: evInfo.judge.status, n: evInfo.judge.n, judged: evInfo.judge.judged,
+        passRate: evInfo.judge.passRate, meanScore: evInfo.judge.meanScore,
+        passRateCI95: evInfo.judge.passRateCI95, model: evInfo.judge.model,
+        backend: evInfo.judge.backend, rubric: evInfo.judge.rubric,
+        error: evInfo.judge.error || null
+      } : null,
+      custom: Array.isArray(evInfo.custom) ? evInfo.custom.map(function (c) {
+        return { name: c.name, type: c.type, n: c.n, passed: c.passed, passRate: c.passRate, passRateCI95: c.passRateCI95 };
+      }) : null
     } : null
   };
 }
@@ -420,6 +452,55 @@ function analyze(body) {
     };
   });
 
+  // A/B 对比：任意两条 run × 每个已选指标（两两配对 / Welch + Bonferroni 校正）
+  // 与上面的「按分组检验」互补：分组检验回答「组间差异」，A/B 回答「具体哪两条运行有差异」。
+  const ab = [];
+  const runPairs = [];
+  for (let i = 0; i < runs.length; i++) {
+    for (let j = i + 1; j < runs.length; j++) runPairs.push([runs[i], runs[j]]);
+  }
+  const abTotal = Math.max(1, runPairs.length * metricNames.length);
+  runPairs.forEach(function (rp) {
+    const ra = rp[0], rb = rp[1];
+    metricNames.forEach(function (name) {
+      const r1 = rows.filter(function (m) { return m.name === name && m.runId === ra.id; });
+      const r2 = rows.filter(function (m) { return m.name === name && m.runId === rb.id; });
+      if (!r1.length || !r2.length) return;
+      const seeded = r1.length >= 2 && r2.length >= 2 &&
+        r1.every(function (m) { return m.seed != null; }) && r2.every(function (m) { return m.seed != null; });
+      let res, mode = 'unpaired';
+      if (seeded) {
+        const bySeed1 = {}, bySeed2 = {};
+        r1.forEach(function (m) { (bySeed1[m.seed] = bySeed1[m.seed] || []).push(m.value); });
+        r2.forEach(function (m) { (bySeed2[m.seed] = bySeed2[m.seed] || []).push(m.value); });
+        const common = Object.keys(bySeed1).filter(function (s) { return bySeed2[s]; })
+          .sort(function (a, b) { return Number(a) - Number(b); });
+        if (common.length >= 2) {
+          res = S.pairedTTest(common.map(function (s) { return S.mean(bySeed1[s]); }),
+            common.map(function (s) { return S.mean(bySeed2[s]); }));
+          mode = 'paired';
+        }
+      }
+      if (!res || !res.applicable) {
+        res = S.welchTTest(r1.map(function (m) { return m.value; }), r2.map(function (m) { return m.value; }));
+        mode = 'unpaired';
+      }
+      const corr = S.bonferroni(res.p, abTotal);
+      const mA = S.mean(r1.map(function (m) { return m.value; }));
+      const mB = S.mean(r2.map(function (m) { return m.value; }));
+      ab.push({
+        metric: name, runA: ra.id, runB: rb.id, labelA: ra.name, labelB: rb.name,
+        mode: mode, nA: r1.length, nB: r2.length, meanA: mA, meanB: mB,
+        diff: mA != null && mB != null ? mA - mB : null,
+        pct: mA != null && mB ? (mA - mB) / mB * 100 : null,
+        result: res, alphaCorrected: corr.alphaCorrected, significant: corr.significant,
+        note: mode === 'paired'
+          ? '按相同 seed 配对；假设配对差值近似正态且配对相互独立。'
+          : 'seed 无法对齐，使用 Welch t 检验（不假设方差齐性），统计功效低于配对检验。'
+      });
+    });
+  });
+
   // 直方图（共享 bins）
   const histogram = S.sharedHistogram(groups.map(function (g) {
     return { label: g.label, color: g.color, values: (g.values[primary] || []).slice() };
@@ -590,7 +671,7 @@ function analyze(body) {
       };
     }),
     catalog: catalog, groups: groups.map(function (g) { return { key: g.key, label: g.label, color: g.color, runIds: g.runIds }; }),
-    stats: stats, tests: tests, histogram: histogram,
+    stats: stats, tests: tests, ab: ab, histogram: histogram,
     curves: curves, aggregates: aggregates,
     radar: radar, parallel: parallel, tableRows: tableRows,
     warnings: warnings,
@@ -600,6 +681,7 @@ function analyze(body) {
       ema: 'TensorBoard 风格去偏置 EMA：s=α·s+(1−α)·x，除以权重 w 消除冷启动偏差。',
       histogram: 'numpy.histogram_bin_edges 口径：auto = min(h_fd, h_sturges)，h_fd=2·IQR/n^(1/3)，h_sturges=range/(log2 n+1)；所有分组共享同一组 bin 边界；最后一个 bin 右闭。',
       test: '同 seed 可配对时用 paired t-test，否则 Welch t-test；多组两两比较以 Bonferroni 校正 α；同时报告 Cohen\'s d 效应量。',
+      ab: 'A/B 对比逐条 run × 每个已选指标两两比较：同 seed 可配对时用 paired t-test，否则 Welch t-test；校正 α = 0.05 /（运行对数 × 指标数），报告效应量与相对差（差值 ÷ B 均值）。',
       radar: '雷达图各轴统一 min-max 归一化，lower-is-better 指标取反；面积不代表综合得分；精确数值请看柱状图与汇总表。',
       aggregation: '分组曲线在公共 x 网格上逐 run 线性插值，禁止外推；网格点 n 为参与聚合的 run 数，n<2 不给置信带。',
       autoEval: '训练后自动评估：kev.benchmark 逐问题概率 argmax，或 LLaMA-Factory do_predict + predict_with_generate 产出预测文件。分类任务 accuracy=correct/n（n 含弃权样本，另报 coverage），macro/micro/weighted P·R·F1 按 sklearn 定义，二项比例的 95% 区间用 Wilson score（不是 t 分布）；生成任务用 SQuAD 归一化 exact_match、bag-of-tokens F1、ROUGE-L(LCS)，均为逐样本 macro 平均。评估集内容 SHA-256 指纹与训练/评估重复率一并记录，逐样本预测留痕。',
@@ -665,14 +747,41 @@ function findCol(header, key) {
   return header.findIndex(function (h) { return ALIASES[key].indexOf(lower(h)) >= 0; });
 }
 
-/** 把 JSON 或 CSV（长表 / 宽表）转成统一指标记录 */
-function parseImport(text) {
+/** 把 JSON 或 CSV（长表 / 宽表 / lm-eval results JSON）转成统一指标记录 */
+function parseImport(text, opts) {
   const trimmed = String(text || '').trim();
   if (!trimmed) throw new Error('导入内容为空');
   let records = [];
   if (trimmed[0] === '[' || trimmed[0] === '{') {
     let obj;
     try { obj = JSON.parse(trimmed); } catch (e) { throw new Error('JSON 解析失败：' + e.message); }
+    // lm-evaluation-harness results JSON：{ results: { task: { "acc,none": 0.45, "acc_stderr,none": ... } }, configs, versions, ... }
+    const isLmEval = obj && !Array.isArray(obj) && obj.results && typeof obj.results === 'object' &&
+      !Array.isArray(obj.results) && Object.keys(obj.results).length > 0 &&
+      Object.keys(obj.results).every(function (k) { return obj.results[k] && typeof obj.results[k] === 'object' && !Array.isArray(obj.results[k]); });
+    if (isLmEval) {
+      const cfg = obj.configs || obj.config || {};
+      const runName = String((opts && opts.run) || obj.model || obj.model_name || cfg.model || cfg.model_name ||
+        (typeof obj.model_args === 'string' ? obj.model_args.slice(0, 80) : '') ||
+        (typeof cfg.model_args === 'string' ? cfg.model_args.slice(0, 80) : '') || 'lm-eval');
+      Object.keys(obj.results).forEach(function (task) {
+        const cell = obj.results[task];
+        if (!cell || typeof cell !== 'object' || Array.isArray(cell)) return;
+        Object.keys(cell).forEach(function (k) {
+          if (/stderr|alias/i.test(k)) return;
+          if (typeof cell[k] !== 'number' && typeof cell[k] !== 'string') return;
+          const v = num(cell[k]);
+          if (v == null) return;
+          const base = k.split(',')[0].trim();
+          if (!base) return;
+          records.push({
+            run: runName, metric: task + '/' + base, value: v, unit: '', task: task,
+            seed: null, n: null, model: runName, engine: 'lm-eval', direction: '',
+            note: 'lm-eval results import'
+          });
+        });
+      });
+    } else {
     const arr = Array.isArray(obj) ? obj : (obj.runs || obj.records || obj.data || []);
     if (!Array.isArray(arr)) throw new Error('JSON 需要是数组，或包含 runs / records / data 数组');
     const WIDE_META = ['run', 'run_id', 'runid', 'name', 'experiment', 'exp', 'job', 'job_id', 'task', 'dataset', 'seed', 'n', 'samples', 'unit', 'model', 'engine', 'note', 'direction'];
@@ -702,6 +811,7 @@ function parseImport(text) {
         direction: out.direction, note: out.note
       });
     });
+    }
   } else {
     const rows = parseCsv(trimmed);
     if (rows.length < 2) throw new Error('CSV 至少需要表头 + 1 行数据');
@@ -787,6 +897,15 @@ function exportData(result, format) {
         lines.push([g.label, metric, s.n, s.mean, s.sd, s.ci95 ? s.ci95[0] : '', s.ci95 ? s.ci95[1] : ''].map(csvCell).join(','));
       });
     });
+    if (Array.isArray(result.ab) && result.ab.length) {
+      lines.push('');
+      lines.push(['Metric', 'Run A', 'Run B', 'nA', 'nB', 'mean A', 'mean B', 'diff (A-B)', 'p', 'Bonferroni alpha', 'significant', 'test'].map(csvCell).join(','));
+      result.ab.forEach(function (a) {
+        lines.push([a.metric, a.labelA, a.labelB, a.nA, a.nB, a.meanA, a.meanB, a.diff,
+          a.result && a.result.p, a.alphaCorrected, a.significant ? 'yes' : 'no', a.result && a.result.test]
+          .map(csvCell).join(','));
+      });
+    }
     return lines.join('\n');
   }
   const md = [];
@@ -823,6 +942,20 @@ function exportData(result, format) {
       md.push('| ' + t.groupA + ' vs ' + t.groupB + ' | ' + (t.result.test || '—') + ' | ' +
         (t.result.p == null ? '—' : t.result.p.toFixed(5)) + ' | ' + t.alphaCorrected.toFixed(5) + ' | ' +
         (t.significant ? '是' : '否') + ' | ' + (t.result.cohensD == null ? '—' : t.result.cohensD.toFixed(3)) + ' |');
+    });
+    md.push('');
+  }
+  if (Array.isArray(result.ab) && result.ab.length) {
+    md.push('## A/B 对比');
+    md.push('');
+    md.push('| 指标 | 运行 A | 运行 B | 检验 | nA | nB | 均值 A | 均值 B | 差值 A−B | p | Bonferroni α | 显著 |');
+    md.push('|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|');
+    result.ab.forEach(function (a) {
+      md.push('| ' + a.metric + ' | ' + a.labelA + ' | ' + a.labelB + ' | ' + (a.result.test || '—') + ' | ' +
+        a.nA + ' | ' + a.nB + ' | ' + (a.meanA == null ? '—' : a.meanA.toFixed(4)) + ' | ' +
+        (a.meanB == null ? '—' : a.meanB.toFixed(4)) + ' | ' + (a.diff == null ? '—' : a.diff.toFixed(4)) + ' | ' +
+        (a.result.p == null ? '—' : a.result.p.toFixed(5)) + ' | ' + a.alphaCorrected.toFixed(5) + ' | ' +
+        (a.significant ? '是' : '否') + ' |');
     });
     md.push('');
   }
@@ -902,7 +1035,7 @@ async function handleExperimentReportRequest(req, res) {
       return sendJson(res, 200, { ok: true, entries: store.entries });
     }
     if (sub === 'metrics/import' && req.method === 'POST') {
-      const records = parseImport(body.text);
+      const records = parseImport(body.text, { run: body.run });
       const added = [];
       const store = withMetrics(function (store) {
       const extMeta = {};
