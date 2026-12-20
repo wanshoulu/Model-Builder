@@ -5,82 +5,178 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>登录 - 模型训练工作台</title>
 <style>
+  /* 与 model-training.html 共用同一套设计令牌（详见 docs/ui-style-guide.md） */
+  :root {
+    --bg: #f6f7f9;
+    --card: #ffffff;
+    --soft: #f3f5f8;
+    --hover: #f8fafc;
+    --border: #e4e7ec;
+    --border2: #cfd5df;
+    --ink: #172033;
+    --text2: #475467;
+    --text3: #667085;
+    --blue: #2f6fed;
+    --blue2: #2453c4;
+    --blue-soft: #eef3ff;
+    --blue-line: #cddbff;
+    --green: #0b7a55;
+    --green-soft: #e9f7f0;
+    --red: #c22b2b;
+    --red-soft: #fdf0f0;
+    --red-line: #f0c6c6;
+    --radius-sm: 6px;
+    --radius: 8px;
+    --radius-md: 10px;
+    --radius-lg: 12px;
+    --shadow-sm: 0 1px 2px rgba(16, 24, 40, .06);
+    --shadow-md: 0 8px 24px rgba(16, 24, 40, .08);
+    --focus-ring: 0 0 0 3px rgba(47, 111, 237, .28);
+    --font-ui: "PingFang SC", "Microsoft YaHei", -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
+  }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; }
   body {
-    font-family: "PingFang SC", "Microsoft YaHei", -apple-system, "Segoe UI", sans-serif;
-    background: radial-gradient(1200px 600px at 20% -10%, #1b2333 0%, #0d1117 55%, #090c12 100%);
-    color: #e6edf3;
+    font-family: var(--font-ui);
+    background: var(--bg);
+    color: var(--ink);
     display: flex;
     align-items: center;
     justify-content: center;
     min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
   }
-  .card {
-    width: 380px;
-    max-width: calc(100vw - 32px);
-    background: #131a26;
-    border: 1px solid #2a3547;
-    border-radius: 12px;
-    padding: 32px 28px;
-    box-shadow: 0 16px 48px rgba(0,0,0,.45);
+  .wrap { width: 380px; max-width: calc(100vw - 32px); }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    justify-content: center;
+    margin-bottom: 18px;
   }
-  .logo { text-align: center; margin-bottom: 24px; }
-  .logo .mark {
+  .brand .mark {
+    width: 34px; height: 34px;
+    border-radius: var(--radius);
+    background: var(--blue-soft);
+    border: 1px solid var(--blue-line);
+    color: var(--blue2);
     display: inline-flex; align-items: center; justify-content: center;
-    width: 48px; height: 48px; border-radius: 12px;
-    background: linear-gradient(135deg, #2f6fed, #7c3aed);
-    font-size: 24px; margin-bottom: 12px;
   }
-  .logo h1 { font-size: 18px; font-weight: 600; letter-spacing: .5px; }
-  .logo p { font-size: 12px; color: #8b98a9; margin-top: 6px; }
-  label { display: block; font-size: 13px; color: #9fb0c3; margin: 0 0 8px; }
+  .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: .2px; }
+  .brand h1 + p { display: none; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 26px 24px 22px;
+    box-shadow: var(--shadow-md);
+  }
+  .card-head { margin-bottom: 18px; }
+  .card-head h2 { font-size: 15px; font-weight: 700; }
+  .card-head p { font-size: 12px; color: var(--text3); margin-top: 4px; }
+  .field { margin-bottom: 14px; }
+  label { display: block; font-size: 12px; color: var(--text2); font-weight: 600; margin-bottom: 6px; }
   input {
-    width: 100%; padding: 11px 12px; font-size: 14px;
-    background: #0d1420; color: #e6edf3;
-    border: 1px solid #2a3547; border-radius: 8px; outline: none;
-    transition: border-color .15s;
+    width: 100%;
+    height: 36px;
+    padding: 0 11px;
+    font-size: 13.5px;
+    font-family: inherit;
+    background: var(--card);
+    color: var(--ink);
+    border: 1px solid var(--border2);
+    border-radius: var(--radius);
+    outline: none;
+    transition: border-color .15s, box-shadow .15s;
   }
-  input:focus { border-color: #2f6fed; }
-  .field + .field { margin-top: 14px; }
+  input::placeholder { color: #98a2b3; }
+  input:hover { border-color: #b7c0cd; }
+  input:focus { border-color: var(--blue); box-shadow: var(--focus-ring); }
   button {
-    width: 100%; margin-top: 20px; padding: 11px;
-    font-size: 14px; font-weight: 600; color: #fff;
-    background: linear-gradient(135deg, #2f6fed, #2456c4);
-    border: none; border-radius: 8px; cursor: pointer;
-    transition: filter .15s;
+    width: 100%;
+    height: 36px;
+    margin-top: 4px;
+    font-size: 13.5px;
+    font-weight: 600;
+    font-family: inherit;
+    color: #fff;
+    background: var(--blue);
+    border: 1px solid var(--blue);
+    border-radius: var(--radius);
+    cursor: pointer;
+    transition: background-color .15s, border-color .15s;
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
   }
-  button:hover { filter: brightness(1.1); }
-  button:disabled { opacity: .6; cursor: not-allowed; }
-  .msg { margin-top: 14px; font-size: 13px; min-height: 18px; text-align: center; }
-  .msg.err { color: #f87171; }
-  .hint { margin-top: 18px; font-size: 12px; color: #64748b; line-height: 1.7; border-top: 1px solid #2a3547; padding-top: 14px; }
+  button:hover { background: var(--blue2); border-color: var(--blue2); }
+  button:focus-visible { box-shadow: var(--focus-ring); outline: none; }
+  button:disabled { opacity: .65; cursor: not-allowed; }
+  .spinner {
+    width: 14px; height: 14px; border-radius: 50%;
+    border: 2px solid rgba(255,255,255,.45);
+    border-top-color: #fff;
+    display: none;
+    animation: spin .7s linear infinite;
+  }
+  button[aria-busy="true"] .spinner { display: inline-block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .msg {
+    margin-top: 12px;
+    font-size: 12.5px;
+    min-height: 18px;
+    line-height: 1.5;
+    text-align: center;
+    color: var(--text3);
+  }
+  .msg.ok { color: var(--green); }
+  .msg.err {
+    color: var(--red);
+    background: var(--red-soft);
+    border: 1px solid var(--red-line);
+    border-radius: var(--radius);
+    padding: 7px 10px;
+  }
+  .hint {
+    margin-top: 16px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--text3);
+    line-height: 1.7;
+  }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 </style>
 </head>
 <body>
-  <div class="card">
-    <div class="logo">
-      <div class="mark">🚂</div>
+  <main class="wrap">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6M9 13h6M9 17h3"/></svg>
+      </span>
       <h1>模型训练工作台</h1>
-      <p>LLaMA-Factory 远程训练控制台</p>
     </div>
-    <form id="f">
-      <div class="field">
-        <label for="username">用户名</label>
-        <input id="username" type="text" autocomplete="username" placeholder="用户名" autofocus>
+    <div class="card">
+      <div class="card-head">
+        <h2>登录</h2>
+        <p>LLaMA-Factory 远程训练控制台</p>
       </div>
-      <div class="field">
-        <label for="password">密码</label>
-        <input id="password" type="password" autocomplete="current-password" placeholder="密码">
+      <form id="f">
+        <div class="field">
+          <label for="username">用户名</label>
+          <input id="username" type="text" autocomplete="username" placeholder="请输入用户名" autofocus>
+        </div>
+        <div class="field">
+          <label for="password">密码</label>
+          <input id="password" type="password" autocomplete="current-password" placeholder="请输入密码">
+        </div>
+        <button id="btn" type="submit"><span class="spinner" aria-hidden="true"></span><span id="btnText">登录</span></button>
+      </form>
+      <div class="msg" id="msg" role="status" aria-live="polite"></div>
+      <div class="hint">
+        账号密码由服务器配置（MT_USERNAME / MT_PASSWORD）。<br>
+        登录一次后 180 天内免登。
       </div>
-      <button id="btn" type="submit">登 录</button>
-    </form>
-    <div class="msg" id="msg"></div>
-    <div class="hint">
-      账号密码由服务器配置（MT_USERNAME / MT_PASSWORD）。<br>
-      登录一次后 180 天内免登。
     </div>
-  </div>
+  </main>
 <script>
 (function () {
   var params = new URLSearchParams(location.search);
@@ -88,12 +184,23 @@
   if (!/^\/[A-Za-z0-9._\-\/]*$/.test(next)) next = '/tools/model-training.html';
   var msg = document.getElementById('msg');
   var btn = document.getElementById('btn');
+  var btnText = document.getElementById('btnText');
   var userInput = document.getElementById('username');
   var passInput = document.getElementById('password');
 
+  function setBusy(busy) {
+    btn.disabled = busy;
+    btn.setAttribute('aria-busy', busy ? 'true' : 'false');
+    btnText.textContent = busy ? '验证中…' : '登录';
+  }
+  function showMsg(text, kind) {
+    msg.className = 'msg' + (kind ? ' ' + kind : '');
+    msg.textContent = text;
+  }
+
   function tryLogin(username, password) {
-    msg.className = 'msg'; msg.textContent = '验证中…';
-    btn.disabled = true;
+    showMsg('验证中…');
+    setBusy(true);
     fetch('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -103,15 +210,16 @@
     }).then(function (r) {
       if (r.status === 200 && r.body.ok) {
         // cookie 由服务端下发（HttpOnly），浏览器自动携带，无需 JS 设置
-        msg.style.color = '#4ade80'; msg.textContent = '登录成功，正在跳转…';
+        showMsg('登录成功，正在跳转…', 'ok');
         setTimeout(function () { location.replace(next); }, 300);
       } else {
-        msg.className = 'msg err'; msg.textContent = (r.body && r.body.error) || '用户名或密码错误';
-        btn.disabled = false; passInput.focus(); passInput.select();
+        showMsg((r.body && r.body.error) || '用户名或密码错误', 'err');
+        setBusy(false);
+        passInput.focus(); passInput.select();
       }
     }).catch(function () {
-      msg.className = 'msg err'; msg.textContent = '网络错误，请稍后重试';
-      btn.disabled = false;
+      showMsg('网络错误，请稍后重试', 'err');
+      setBusy(false);
     });
   }
 
@@ -119,7 +227,7 @@
     e.preventDefault();
     var u = userInput.value.trim();
     var p = passInput.value;
-    if (!u || !p) { msg.className = 'msg err'; msg.textContent = '请输入用户名和密码'; return; }
+    if (!u || !p) { showMsg('请输入用户名和密码', 'err'); return; }
     tryLogin(u, p);
   });
 
