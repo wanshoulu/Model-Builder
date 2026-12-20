@@ -68,3 +68,23 @@
 - lm-evaluation-harness（60+ benchmark、YAML+Jinja、多后端）：https://lm-evaluation-harness.readthedocs.io
 - AutoTrain（SFT/DPO/ORPO/reward，CSV/JSONL）：https://huggingface.co/docs/autotrain/en/tasks/llm_finetuning
 - Weights & Biases（runs / sweeps / artifacts / reports）：官方产品文档
+
+## 6. 已落地进展（2026-12-21）
+
+### P0-1 模型产物闭环（已完成 v1）
+
+- **导出执行**：`POST /api/model-training/jobs/:id/export-run` 在训练服务器上生成合并导出 YAML 并以后台进程执行（`LLaMA-Factory export`），日志/退出码沿用训练任务的 `logs/`、`run/` 约定；进度通过 `GET /api/model-training/models/:id/refresh` 对账（文件落盘/进程状态）。
+- **模型注册表**：`data/model-training/models.json`，字段含 `baseModel`、`stage`、`finetuningType`、`provenance`（种子、LoRA rank、学习率、轮数、数据集/评估集指纹与评估指标）、`exportDir`、`fileCount`、`sizeBytes`。
+- **模型视图**：「模型」页签展示导出卡片、血缘参数、评估摘要；支持测试对话（远端加载模型）、文件清单（`/files`）、导出日志（`/log`）、删除（联动清理远端导出目录）、失败重试。
+- 测试：`tests/model-registry.test.js`（fake io，无 SSH 依赖）；本机全量 218 项、服务器 201 项通过。
+
+### P0-2 推理服务化（已完成 v1）
+
+- **服务注册表**：`routes/model-serving.js` + `data/model-training/services.json`（`json-store` 原子写）。
+- **三种引擎**：`vllm`（`vllm serve`，支持 `--gpu-memory-utilization`、`--tensor-parallel-size`、`--max-model-len`、`--trust-remote-code`、额外参数）、`llamacpp`（`llama-server -m`、`--ctx-size`、`-ngl`、额外参数）、`external`（登记外部 OpenAI 兼容端点与 API Key，Key 仅存平台数据目录且接口返回脱敏 `hasApiKey`）。
+- **生命周期**：`POST /api/model-training/services` 创建并后台启动（远端 `nohup bash -c ...`，沿用 `logs/<runId>.log`、`logs/<runId>.exit`、`run/<runId>.pid`）；`GET /services` 对账（≤5 条进行中）—— `/v1/models` 健康探测 + pid + 退出码判定 `starting/running/failed/stopped`；`POST /services/:id/{refresh,stop,start,chat}`、`GET /services/:id/log`、`DELETE /services/:id`（先停进程树再清理远端日志）。
+- **进程树**：Linux 远端新增 `buildKillTreeUnixCommand`（`pgrep -P` 递归 `TERM`，兜底 `KILL`），避免 vLLM/llama-server 子进程成为孤儿；Windows 远端仍走原 PowerShell 击杀，本地 Windows 有 `killTreeWindows` 兜底。
+- **Playground 与接入**：服务卡片「复制端点」给出 `http://<host>:<port>/v1`，平台内「对话」走 `POST /services/:id/chat` 代理到 `127.0.0.1:<port>/v1/chat/completions`（payload 写入 `jobs/<runId>.chat.json`，`curl` 调用后清理），外部端点从平台直连 `/chat/completions` 并带 `Bearer` Key。
+- **前端**：「模型」页新增「推理服务」面板、新建服务弹窗（按引擎切换字段）、服务卡片（状态/引擎/服务器/端口/端点/错误）、对话弹窗、日志弹窗；模型卡片增加「部署服务」入口。
+- **安全边界**：vLLM / llama-server 监听 `0.0.0.0`、端点本身无鉴权，需在服务器安全组/防火墙上限制来源，或前面加反代鉴权；外部端点的 API Key 仅保存在平台 `data/model-training/services.json`，接口不回传明文。
+- 剩余未做：GGUF/量化导出、模型产物下载、服务并发/显存配额管理、端点 token 鉴权、服务指标时序（GPU 利用率/显存）与 SSE 日志。

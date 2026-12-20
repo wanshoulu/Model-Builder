@@ -94,7 +94,8 @@
 ### 4.7 表格
 - 列表类用 `.dsp-table`（粘性表头、行悬浮 `--hover`）；数字列右对齐；长文本换行不撑破。
 - 数据集编辑表格 `.sample-table`，JSON 编辑器用 `--mono` 12px。
-- 模型视图（`#view-models`）用 `.model-item` 卡片（复用 `.s-icon`/`.s-main`/`.s-title`/`.s-meta`/`.s-ops` 语义），状态用 `.s-status`（`ok`/`warn`/`bad`），血缘参数用 `.model-prov`，失败原因用 `.note.note-err`；导出日志弹窗内用 `<pre class="log-box">`，文件清单弹窗内用 `.dsp-table`。
+- 模型视图（`#view-models`）用 `.model-item` 卡片（复用 `.s-icon`/`.s-main`/`.s-title`/`.s-meta`/`.s-ops` 语义），状态用 `.s-status`（`ok`/`warn`/`bad`/`unknown`），血缘参数与推理服务端点用 `.model-prov`，失败原因用 `.note.note-err`；导出/服务日志弹窗内用 `<pre class="log-box">`，文件清单弹窗内用 `.dsp-table`。
+- 模型视图包含两个面板：「模型登记」（`#modelList`）与「推理服务」（`#svcList`，与模型卡片同一 `.model-item` 骨架）。推理服务卡片展示引擎、服务器、端口、端点地址（`.model-prov` 内 `端点 http://host:port/v1`）、状态与错误；运行中的操作为「对话（主）/停止/日志/复制端点/删除」，启动中为「刷新状态/停止/日志/复制端点/删除」，停止或失败为「启动（主）/日志/复制端点/删除」。新建服务弹窗 `#svcModal` 按引擎切换字段组（vLLM / llama.cpp / 外部端点），对话弹窗 `#svcChatModal` 与日志弹窗 `#svcLogModal` 复用 `.chat-box` / `.log-box`。
 
 ### 4.8 提示条 Toast
 `toast(msg, 'ok'|'err')` 生成 `.toast-item`，`#toast` 容器 `role="status" aria-live="polite"`；失败文案可直接传中文短句，不加符号。

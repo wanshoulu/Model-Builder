@@ -45,12 +45,14 @@ const STORE = require('./json-store');
 const EVAL = require('./model-evaluation');
 const DT = require('./dataset-tools');
 const MODEL_REGISTRY = require('./model-registry');
+const MODEL_SERVING = require('./model-serving');
 
 const STORE_DIR = path.join(__dirname, '..', 'data', 'model-training');
 const SERVERS_FILE = path.join(STORE_DIR, 'servers.json');
 const DATASETS_DIR = path.join(STORE_DIR, 'datasets');
 const JOBS_DIR = path.join(STORE_DIR, 'jobs');
 const MODELS_FILE = path.join(STORE_DIR, 'models.json');
+const SERVICES_FILE = path.join(STORE_DIR, 'services.json');
 
 // ── 存储 ────────────────────────────────────────────────────────────────
 
@@ -186,6 +188,18 @@ function buildKillTreeCommand(jobId, workdir) {
   return 'cd ' + wq(workdir) + ' && if [ -f run/' + jobId + '.pid ]; then PID=$(cat run/' + jobId + '.pid); ' +
     'kill $PID 2>/dev/null; kill -9 $PID 2>/dev/null; fi; ' +
     'powershell -NoProfile -EncodedCommand ' + b64 + ' 2>/dev/null; echo killed-tree';
+}
+
+/**
+ * Linux/macOS 远端：递归终止 pid 及其后代进程。
+ * vLLM / llama-server 会 fork 多个 worker 进程，只杀 pid 文件记录的父进程会留下孤儿
+ * 进程继续占用显存/端口，因此这里先递归 kill -TERM 整棵树，再兜底 kill -9。
+ */
+function buildKillTreeUnixCommand(runId, workdir) {
+  return 'cd ' + wq(workdir) + ' && ' +
+    'if [ -f run/' + runId + '.pid ]; then PID=$(cat run/' + runId + '.pid); ' +
+    'kill_tree() { for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done; kill -TERM "$1" 2>/dev/null; }; ' +
+    'kill_tree "$PID"; sleep 1; kill -9 "$PID" 2>/dev/null; fi; echo killed-tree-unix';
 }
 
 /** 本地模式 Windows 原生进程树击杀（权威兜底）。
@@ -1509,7 +1523,11 @@ function buildModelIo(server) {
       }
     },
     stopDetached: async function (runId) {
-      await sshExec(server, buildKillTreeCommand(runId, workdir), 30000);
+      if (server.windowsShell) {
+        await sshExec(server, buildKillTreeCommand(runId, workdir), 30000);
+      } else {
+        await sshExec(server, buildKillTreeUnixCommand(runId, workdir), 30000);
+      }
       if (isLocal(server)) killTreeWindows(runId);  // 本地 Windows 原生兜底（按命令行匹配）
     },
   };
@@ -2753,6 +2771,125 @@ async function handleModelTrainingRequest(req, res) {
       if (!mAction && req.method === 'DELETE') {
         const io = mServer ? buildModelIo(mServer) : null;
         const out = await MODEL_REGISTRY.deleteModel({ model: model, io: io, modelsFile: MODELS_FILE });
+        return sendJson(res, 200, out);
+      }
+    } catch (e) {
+      return sendJson(res, e.statusCode || 500, { ok: false, error: e.message });
+    }
+    return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+  }
+
+  // ── 推理服务：vLLM / llama.cpp / 外部 OpenAI 兼容端点 ──
+  if (pathname === '/api/model-training/services' && req.method === 'GET') {
+    let services = MODEL_SERVING.listServices(SERVICES_FILE);
+    // 对账进行中的服务（≤5 条），避免列表接口被大量 SSH 拖慢
+    const active = services.filter(function (s) {
+      return s && (s.status === 'starting' || s.status === 'running' || (s.engine === 'external' && s.status === 'failed'));
+    }).slice(0, 5);
+    for (const s of active) {
+      const srv = s.serverId ? findServer(s.serverId) : null;
+      if (!MODEL_SERVING.isExternal(s) && !srv) continue;
+      try {
+        const next = await MODEL_SERVING.refreshService({
+          service: s, io: srv ? buildModelIo(srv) : null, servicesFile: SERVICES_FILE,
+        });
+        if (next) {
+          const i = services.findIndex(function (x) { return x && x.id === s.id; });
+          if (i >= 0) services[i] = next;
+        }
+      } catch (e) { /* 单条对账失败不影响列表 */ }
+    }
+    return sendJson(res, 200, { ok: true, services: services.map(MODEL_SERVING.sanitizeService) });
+  }
+  if (pathname === '/api/model-training/services' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    try {
+      const v = MODEL_SERVING.validateServiceInput(p);
+      if (v.error) return sendJson(res, 400, { ok: false, error: v.error });
+      const val = v.value;
+      let server = null;
+      let serverId = val.serverId || null;
+      let modelPath = val.modelPath || null;
+      let modelId = val.modelId || null;
+      let serverLabel = '';
+      if (val.engine !== 'external') {
+        if (modelId) {
+          const m = MODEL_REGISTRY.getModel(MODELS_FILE, modelId);
+          if (!m) return sendJson(res, 404, { ok: false, error: '模型不存在：' + modelId });
+          if (m.status !== 'completed') return sendJson(res, 400, { ok: false, error: '仅已导出完成的模型可以启动推理服务（当前状态：' + (m.status || '未知') + '）' });
+          if (m.serverId && serverId && m.serverId !== serverId) return sendJson(res, 400, { ok: false, error: '服务必须运行在模型所在的训练服务器上' });
+          serverId = m.serverId || serverId;
+          modelPath = m.exportDir || ('exports/' + m.jobId);
+          serverLabel = m.serverLabel || '';
+        }
+        server = findServer(serverId);
+        if (!server) return sendJson(res, 404, { ok: false, error: '训练服务器配置不存在' });
+        if (server.name) serverLabel = server.name;
+      }
+      const svc = await MODEL_SERVING.createService({
+        input: Object.assign({}, p, { serverId: serverId, modelId: modelId, modelPath: modelPath }),
+        servicesFile: SERVICES_FILE, io: server ? buildModelIo(server) : null,
+        server: server, serverLabel: serverLabel,
+      });
+      return sendJson(res, 200, { ok: true, service: MODEL_SERVING.sanitizeService(svc) });
+    } catch (e) {
+      return sendJson(res, e.statusCode || 500, { ok: false, error: e.message });
+    }
+  }
+
+  const serviceMatch = pathname.match(/^\/api\/model-training\/services\/([^\/]+)(?:\/(chat|log|stop|start|refresh))?$/);
+  if (serviceMatch) {
+    const sid = serviceMatch[1];
+    const sAction = serviceMatch[2];
+    if (!MODEL_SERVING.isSafeServiceId(sid)) return sendJson(res, 400, { ok: false, error: 'invalid service id' });
+    const svc = MODEL_SERVING.getService(SERVICES_FILE, sid);
+    if (!svc) return sendJson(res, 404, { ok: false, error: 'service not found' });
+    const sServer = svc.serverId ? findServer(svc.serverId) : null;
+    const io = sServer ? buildModelIo(sServer) : null;
+    try {
+      if (!sAction && req.method === 'GET') {
+        let cur = svc;
+        if (MODEL_SERVING.isExternal(cur) || cur.status === 'starting' || cur.status === 'running') {
+          cur = await MODEL_SERVING.refreshService({ service: cur, io: io, servicesFile: SERVICES_FILE });
+        }
+        return sendJson(res, 200, { ok: true, service: MODEL_SERVING.sanitizeService(cur) });
+      }
+      if (sAction === 'refresh' && req.method === 'POST') {
+        if (!MODEL_SERVING.isExternal(svc) && !io) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        const cur = await MODEL_SERVING.refreshService({ service: svc, io: io, servicesFile: SERVICES_FILE });
+        return sendJson(res, 200, { ok: true, service: MODEL_SERVING.sanitizeService(cur) });
+      }
+      if (sAction === 'start' && req.method === 'POST') {
+        if (!MODEL_SERVING.isExternal(svc) && !io) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        const cur = await MODEL_SERVING.restartService({ service: svc, io: io, servicesFile: SERVICES_FILE });
+        return sendJson(res, 200, { ok: true, service: MODEL_SERVING.sanitizeService(cur) });
+      }
+      if (sAction === 'stop' && req.method === 'POST') {
+        if (!MODEL_SERVING.isExternal(svc) && !io) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        const cur = await MODEL_SERVING.stopService({ service: svc, io: io, servicesFile: SERVICES_FILE });
+        return sendJson(res, 200, { ok: true, service: MODEL_SERVING.sanitizeService(cur) });
+      }
+      if (sAction === 'chat' && req.method === 'POST') {
+        if (!MODEL_SERVING.isExternal(svc) && !io) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        const body = await parseRequestBody(req);
+        const p = body.data || {};
+        const out = await MODEL_SERVING.chatWithService({
+          service: svc, io: io, servicesFile: SERVICES_FILE,
+          prompt: p.prompt || '', maxTokens: p.maxTokens, temperature: p.temperature,
+        });
+        return sendJson(res, 200, out);
+      }
+      if (sAction === 'log' && req.method === 'GET') {
+        if (!MODEL_SERVING.isExternal(svc) && !io) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        const u = new URL(req.url, 'http://localhost');
+        const lines = parseInt(u.searchParams.get('lines'), 10) || 300;
+        const out = await MODEL_SERVING.readServiceLog({ service: svc, io: io, lines: lines });
+        return sendJson(res, 200, Object.assign({ ok: true }, out));
+      }
+      if (!sAction && req.method === 'DELETE') {
+        const out = await MODEL_SERVING.deleteService({ service: svc, io: io, servicesFile: SERVICES_FILE });
         return sendJson(res, 200, out);
       }
     } catch (e) {
