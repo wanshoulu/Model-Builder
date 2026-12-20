@@ -29,6 +29,7 @@ try {
 const { handleModelTrainingRequest } = require('./routes/model-training');
 const { handleDatasetToolsRequest } = require('./routes/dataset-tools-router');
 const { handleExperimentReportRequest } = require('./routes/experiment-report');
+const AUDIT = require('./routes/audit');
 
 const MIME = {
   '.html': 'text/html;charset=utf-8',
@@ -93,6 +94,13 @@ function tooManyAttempts(ip) {
 }
 function recordFailedAttempt(ip) { loginAttempts.push({ ip, at: Date.now() }); }
 
+function clientIp(req) {
+  const proxied = process.env.MT_TRUST_PROXY === '1' && req.headers['x-forwarded-for']
+    ? String(req.headers['x-forwarded-for']).split(',')[0].trim()
+    : '';
+  return (proxied || req.socket.remoteAddress || '?').split(',')[0].trim();
+}
+
 function safeEq(a, b) {
   const ba = Buffer.from(String(a || ''));
   const bb = Buffer.from(String(b || ''));
@@ -117,15 +125,15 @@ function handleLogin(req, res, url) {
     } catch (e) { /* fallthrough */ }
     // XFF 可伪造（每次换一个值即绕过限流）：默认用 TCP 对端地址限流；
     // 仅在 .env 设 MT_TRUST_PROXY=1（挂了可信反向代理）才信任 XFF
-    const ip = (process.env.MT_TRUST_PROXY === '1' && req.headers['x-forwarded-for']
-      ? String(req.headers['x-forwarded-for']).split(',')[0].trim()
-      : req.socket.remoteAddress || '?').split(',')[0].trim();
+    const ip = clientIp(req);
     if (tooManyAttempts(ip)) {
+      AUDIT.record({ event: 'auth.login_blocked', actor: username || '(未提供)', ip, method: 'POST', path: url.pathname, status: 429, detail: '5 分钟内失败次数过多' });
       res.writeHead(429, { 'Content-Type': 'application/json;charset=utf-8' });
       res.end(JSON.stringify({ ok: false, error: '失败次数过多，请 5 分钟后重试' }));
       return;
     }
     if (checkCredentials(username, password)) {
+      AUDIT.record({ event: 'auth.login_ok', actor: username, ip, method: 'POST', path: url.pathname, status: 200, detail: '登录成功' });
       // 登录成功：HttpOnly cookie（JS 不可读，XSS 拿不到）；180 天免登
       res.writeHead(200, {
         'Content-Type': 'application/json;charset=utf-8',
@@ -134,6 +142,7 @@ function handleLogin(req, res, url) {
       res.end(JSON.stringify({ ok: true }));
     } else {
       recordFailedAttempt(ip);
+      AUDIT.record({ event: 'auth.login_failed', actor: username || '(未提供)', ip, method: 'POST', path: url.pathname, status: 401, detail: '用户名或密码错误' });
       res.writeHead(401, { 'Content-Type': 'application/json;charset=utf-8' });
       res.end(JSON.stringify({ ok: false, error: '用户名或密码错误' }));
     }
@@ -164,6 +173,68 @@ function extractToken(req, url) {
 // 无需令牌即可访问的静态资源（登录页与其依赖）
 function isPublicPath(p) {
   return p === '/tools/login.html' || p.startsWith('/tools/vendor/');
+}
+
+// 仅当请求依赖 cookie 鉴权时才做 CSRF 同源校验；携带 Authorization / X-Auth-Token 的脚本调用不受影响
+function isCookieAuth(req) {
+  if (req.headers['x-auth-token']) return false;
+  const authz = req.headers['authorization'];
+  if (typeof authz === 'string' && authz.startsWith('Bearer ')) return false;
+  return /(?:^|;\s*)mt_token=/.test(req.headers.cookie || '');
+}
+
+// CSRF 防护：浏览器同源写请求会带 Origin，跨站请求的 Origin 与 Host 不一致时拒绝
+function csrfRejected(req) {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return false;
+  if (!isCookieAuth(req)) return false;
+  const origin = req.headers.origin;
+  if (!origin) return false;
+  try {
+    return !(req.headers.host && new URL(origin).host === req.headers.host);
+  } catch (e) { return true; }
+}
+
+function auditDetail(method, pathname) {
+  if (pathname === '/api/model-training/jobs' && method === 'POST') return '创建训练任务';
+  let m = pathname.match(/^\/api\/model-training\/jobs\/([^\/]+)\/(stop|delete|clone|resume|rename|export-run|evaluate|evaluate\/judge)$/);
+  if (m) {
+    const map = { stop: '停止训练任务', delete: '删除训练任务', clone: '克隆训练任务', resume: '续训训练任务', rename: '重命名训练任务', 'export-run': '执行模型导出', evaluate: '提交模型评估', 'evaluate/judge': '重跑 LLM 评审' };
+    return map[m[2]] + ' ' + m[1];
+  }
+  m = pathname.match(/^\/api\/model-training\/models\/([^\/]+)$/);
+  if (m && method === 'DELETE') return '删除模型产物 ' + m[1];
+  if (pathname === '/api/model-training/services' && method === 'POST') return '创建推理服务';
+  m = pathname.match(/^\/api\/model-training\/services\/([^\/]+)\/(stop|start|delete)$/);
+  if (m) return ({ stop: '停止推理服务 ', start: '启动推理服务 ', delete: '删除推理服务 ' }[m[2]] || '操作推理服务 ') + m[1];
+  m = pathname.match(/^\/api\/model-training\/services\/([^\/]+)$/);
+  if (m && method === 'DELETE') return '删除推理服务 ' + m[1];
+  if (pathname === '/api/model-training/settings/notifications' && method === 'POST') return '保存通知设置';
+  if (pathname === '/api/model-training/settings/notifications/test' && method === 'POST') return '发送测试通知';
+  if (pathname === '/api/model-training/servers' && method === 'POST') return '保存训练服务器配置';
+  if (pathname === '/api/model-training/datasets' && method === 'POST') return '导入/创建数据集';
+  return '';
+}
+
+// 对鉴权后的写 API 记录审计日志（不阻塞响应，回调里写文件）
+function auditMutatingApi(req, res) {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return;
+  if (!req.pathname.startsWith('/api/')) return;
+  if (req.pathname === '/api/auth/login') return;
+  const ip = clientIp(req);
+  const origEnd = res.end;
+  let recorded = false;
+  res.end = function (...args) {
+    if (!recorded) {
+      recorded = true;
+      const status = res.statusCode || 0;
+      setImmediate(() => {
+        try {
+          AUDIT.record({ event: 'api.write', actor: process.env.MT_USERNAME || 'admin', ip, method: req.method, path: req.pathname, status, detail: auditDetail(req.method, req.pathname) });
+        } catch (e) { /* 审计失败不影响主流程 */ }
+      });
+    }
+    return origEnd.apply(this, args);
+  };
 }
 
 // 静态资源缓存与压缩：plotly.min.js 有 4.8MB，公网带宽有限（实测 ~150-370KB/s），
@@ -300,6 +371,15 @@ const server = http.createServer((req, res) => {
       res.setHeader('Set-Cookie', 'mt_token=' + encodeURIComponent(queryToken) + '; Path=/; Max-Age=15552000; HttpOnly; SameSite=Lax');
     }
   }
+
+  // ---- CSRF 同源校验（cookie 鉴权的写请求）----
+  if (csrfRejected(req)) {
+    sendJSON(res, 403, { ok: false, error: '跨站请求被拒绝（CSRF 防护）' });
+    return;
+  }
+
+  // ---- 写操作审计（登录端点单独记录）----
+  auditMutatingApi(req, res);
 
   // 三个路由处理器都是 async：必须兜住 rejection（Node ≥15 默认
   // unhandledRejection 直接退出进程），统一转 500

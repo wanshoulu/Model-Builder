@@ -682,6 +682,7 @@ a.btn{text-decoration:none}
       <div class="crumbs"><span>工作台</span><span class="sep">/</span><b id="topViewTitle">任务首页</b></div>
       <div class="spacer"></div>
       <button class="btn btn-ghost btn-sm" onclick="openNotifyModal()" title="通知设置（Webhook 推送）"><svg class="ic" aria-hidden="true"><use href="#i-bell"/></svg>通知</button>
+      <button class="btn btn-ghost btn-sm" onclick="openAuditModal()" title="操作审计日志"><svg class="ic" aria-hidden="true"><use href="#i-history"/></svg>审计</button>
       <span class="env-chip"><span class="dot" aria-hidden="true"></span>远端 GPU 执行</span>
     </header>
     <div class="wrap">
@@ -1881,6 +1882,19 @@ a.btn{text-decoration:none}
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<div class="modal-mask" id="auditModal" role="dialog" aria-modal="true" aria-labelledby="auditModalTitle">
+  <div class="modal" style="width:min(900px,94vw)">
+    <h3 id="auditModalTitle">审计日志 <span style="font-size:12px;color:var(--text3);font-weight:400">登录与数据变更记录（最多保留 2000 条）</span></h3>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <select id="auditEvent" onchange="loadAudit()" aria-label="事件类型" style="width:180px"><option value="">全部类型</option></select>
+      <input id="auditQuery" placeholder="搜索路径 / 说明 / 操作者" onkeydown="if(event.key==='Enter')loadAudit()" style="flex:1;min-width:160px" aria-label="搜索审计日志">
+      <button class="btn btn-ghost btn-sm" onclick="loadAudit()"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button>
+    </div>
+    <div id="auditList" style="margin-top:12px;max-height:55vh;overflow:auto"></div>
+    <div class="actions" style="margin-top:14px"><button class="btn btn-ghost" onclick="closeModal('auditModal')">关闭</button></div>
+  </div>
+</div>
 
 <script>
 'use strict';
@@ -5597,6 +5611,43 @@ function renderParallelChart(r) {
 var _notifyDrafts = [];
 var _notifyEvents = [];
 var _notifyTypes = [];
+var _auditEvents = [];
+function auditEventLabel(id) {
+  var e = _auditEvents.find(function (x) { return x.id === id; });
+  return e ? e.label : (id || '');
+}
+async function openAuditModal() {
+  openModal('auditModal');
+  try {
+    var data = await api('/audit?limit=200');
+    _auditEvents = data.events || [];
+    var sel = $('auditEvent');
+    var cur = sel.value;
+    sel.innerHTML = '<option value="">全部类型</option>' + _auditEvents.map(function (e) {
+      return '<option value="' + esc(e.id) + '">' + esc(e.label) + '</option>';
+    }).join('');
+    sel.value = cur || '';
+    renderAudit(data.entries || []);
+  } catch (e) { $('auditList').innerHTML = '<div class="note">加载失败：' + esc(e.message) + '</div>'; }
+}
+async function loadAudit() {
+  var ev = $('auditEvent').value;
+  var q = $('auditQuery').value.trim();
+  try {
+    var data = await api('/audit?limit=200' + (ev ? '&event=' + encodeURIComponent(ev) : '') + (q ? '&q=' + encodeURIComponent(q) : ''));
+    renderAudit(data.entries || []);
+  } catch (e) { toast('审计日志加载失败：' + e.message, 'err'); }
+}
+function renderAudit(entries) {
+  var wrap = $('auditList');
+  if (!entries.length) { wrap.innerHTML = '<div class="note">暂无记录。</div>'; return; }
+  wrap.innerHTML = '<table class="dsp-table"><thead><tr><th>时间</th><th>类型</th><th>操作者</th><th>IP</th><th>方法</th><th>路径</th><th>状态</th><th>说明</th></tr></thead><tbody>' +
+    entries.map(function (e) {
+      var color = (e.status >= 200 && e.status < 300) ? 'var(--green)' : (e.status ? 'var(--red)' : 'var(--text3)');
+      return '<tr><td>' + esc(new Date(e.at).toLocaleString()) + '</td><td>' + esc(auditEventLabel(e.event)) + '</td><td>' + esc(e.actor) + '</td><td>' + esc(e.ip) + '</td><td>' + esc(e.method) + '</td>' +
+        '<td style="max-width:200px;overflow-wrap:anywhere">' + esc(e.path) + '</td><td style="color:' + color + '">' + esc(String(e.status || '-')) + '</td><td>' + esc(e.detail) + '</td></tr>';
+    }).join('') + '</tbody></table>';
+}
 async function openNotifyModal() {
   openModal('notifyModal');
   try {

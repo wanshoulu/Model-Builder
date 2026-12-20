@@ -49,6 +49,7 @@ const MODEL_SERVING = require('./model-serving');
 const SYNTH = require('./dataset-synthesis');
 const SCORERS = require('./custom-scorers');
 const NOTIFY = require('./notify');
+const AUDIT = require('./audit');
 
 const STORE_DIR = path.join(__dirname, '..', 'data', 'model-training');
 const SERVERS_FILE = path.join(STORE_DIR, 'servers.json');
@@ -1677,6 +1678,19 @@ async function handleModelTrainingRequest(req, res) {
     } catch (e) {
       return sendJson(res, 404, { ok: false, error: String((e && e.message) || e) });
     }
+  }
+
+  // ── 审计日志查询 ──
+  if (pathname === '/api/model-training/audit' && req.method === 'GET') {
+    const u = new URL(req.url, 'http://localhost');
+    return sendJson(res, 200, {
+      ok: true, events: AUDIT.EVENTS,
+      entries: AUDIT.list({
+        event: u.searchParams.get('event') || '',
+        q: u.searchParams.get('q') || '',
+        limit: Number(u.searchParams.get('limit')) || 200,
+      }),
+    });
   }
 
   // ── SSE 实时事件流：训练任务（日志 + 状态）/ 推理服务（日志 + 状态 + GPU） ──

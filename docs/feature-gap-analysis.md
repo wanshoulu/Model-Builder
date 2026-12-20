@@ -115,3 +115,11 @@
 - **前端**：顶栏新增「通知」入口与通知设置弹窗（Webhook 列表、类型/地址/事件订阅/启用开关、保存、测试、删除、最近投递记录）。
 - **测试**：新增 `tests/notify.test.js` 10 项（载荷格式、事件文案、URL 掩码、配置校验与合并、本地真实 HTTP 发送/500/超时、事件路由与投递记录上限、测试通知）；本机全量 290 passed, 0 failed（16 套件）。
 - 剩余未做：GPU/loss 时序可视化图表（仅最新采样展示）、SSE 鉴权不可用时降级轮询的自动切换检测（当前按浏览器 EventSource 能力判断）、Webhook 签名校验（钉钉/飞书加签）与邮件通道。
+
+### P1 协作与安全（已完成 v1：审计 + CSRF）
+
+- **审计日志**：新增 `routes/audit.js`（`data/model-training/audit.json`，原子写，最多保留 2000 条）。记录登录成功/失败/被限流（actor、IP、状态）与所有鉴权后的写 API 调用（方法、路径、状态码、中文动作说明，如创建训练任务 / 停止训练任务 / 执行模型导出 / 提交模型评估 / 创建或停止推理服务 / 删除模型产物 / 保存通知设置 / 保存训练服务器配置）；审计写入失败不影响主流程，响应发出后异步落盘。
+- **审计查询**：`GET /api/model-training/audit?event=&q=&limit=`（需登录），顶栏「审计」入口打开弹窗，可按事件类型筛选、关键词搜索最近 200 条记录。
+- **CSRF 同源防护**：使用 cookie 鉴权的写请求（POST/PUT/DELETE/PATCH，非 GET/HEAD/OPTIONS）如携带 `Origin` 且其 host 与 `Host` 不一致则返回 403「跨站请求被拒绝（CSRF 防护）」；携带 `Authorization: Bearer` 或 `X-Auth-Token` 的脚本调用不受影响；无 `Origin` 的非浏览器客户端照常放行。
+- **测试**：新增 `tests/audit.test.js` 10 项（审计模块倒序/事件过滤/关键词搜索/limit；拉起真实 server.js 验证登录审计、跨站 Origin 403、同源放行、Bearer 不受影响、写 API 审计入账与查询、审计接口需鉴权）；本机全量 300 passed, 0 failed（17 套件）。
+- 剩余未做：多用户与角色（管理员/成员/只读）、个人 API token、2FA/SSO、Audit 导出（CSV/JSON）、nginx/Caddy HTTPS 反代与备份模板。
