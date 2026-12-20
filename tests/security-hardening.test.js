@@ -36,13 +36,25 @@ check('shq：null/undefined 安全', function () {
 });
 check('shq：真实 bash 往返一致（命令注入不可行）', function () {
   const cp = require('node:child_process');
-  const evil = "x'; touch /tmp/pwned_marker_$$; echo '";
+  const path = require('node:path');
+  const os = require('node:os');
+  // 跨平台找 bash：Windows 优先常见 Git Bash 路径，Linux/macOS 用 PATH 里的 bash
+  const candidates = process.platform === 'win32'
+    ? ['C:\\Program Files\\Git\\bin\\bash.exe', 'bash']
+    : ['bash'];
+  let bash = null;
+  for (const c of candidates) {
+    const probe = cp.spawnSync(c, ['-c', 'printf ok'], { encoding: 'utf8', timeout: 5000 });
+    if (!probe.error && probe.status === 0 && String(probe.stdout).trim() === 'ok') { bash = c; break; }
+  }
+  if (!bash) { console.log('    (跳过：本机找不到可用的 bash)'); return; }
+  const marker = path.join(os.tmpdir(), 'pwned_marker_' + process.pid).replace(/\\/g, '/');
+  const evil = "x'; touch '" + marker + "'; echo '";
   const script = 'printf %s ' + shq(evil);
-  // 用 node 自己的 bash 跑（本地 Git Bash 一定存在，localExec 同款）
-  const out = cp.execSync('"C:\\Program Files\\Git\\bin\\bash.exe" -c ' + JSON.stringify(script),
-    { encoding: 'utf8', timeout: 8000 });
-  assert.strictEqual(out, evil);   // 原样回读 = 注入没有被执行
-  assert.ok(!fs.existsSync('/tmp/pwned_marker_$$'));
+  const out = cp.spawnSync(bash, ['-c', script], { encoding: 'utf8', timeout: 8000 });
+  assert.strictEqual(out.error, undefined);
+  assert.strictEqual(out.stdout, evil);   // 原样回读 = 注入没有被执行
+  assert.ok(!fs.existsSync(marker));
 });
 
 // ── 2. 服务器字段校验 ──
@@ -77,12 +89,15 @@ check('控制字符被拒', function () {
 const { guardImportPath, configuredRoots } = require('../routes/path-guard');
 check('默认根目录内的路径放行（项目 data 目录）', function () {
   const real = require('path').join(__dirname, '..', 'data');
-  assert.ok(fs.existsSync(real), '测试前置：data 目录应存在');
+  fs.mkdirSync(real, { recursive: true });  // 干净 clone 中 data/ 被 .gitignore 排除，测试自行准备
   const r = guardImportPath(real);
   assert.strictEqual(r.ok, true, JSON.stringify(r));
 });
-check('根目录外的绝对路径被拒（C:/Windows）', function () {
-  const r = guardImportPath('C:\\Windows\\win.ini');
+check('根目录外的绝对路径被拒（系统文件）', function () {
+  // 选一个本平台真实存在、但一定不在白名单里的系统文件：
+  // 否则 Linux 上 C:\Windows\win.ini 只是相对路径解析后不存在，会命中「路径不存在」而不是白名单拦截
+  const outside = process.platform === 'win32' ? 'C:\\Windows\\win.ini' : '/etc/hosts';
+  const r = guardImportPath(outside);
   assert.strictEqual(r.ok, false);
   assert.ok(/允许的导入目录/.test(r.error));
 });
