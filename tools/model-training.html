@@ -229,6 +229,12 @@ a.btn{text-decoration:none}
 .model-prov{margin-top:6px;font-size:11.5px;color:var(--text3);display:flex;gap:3px 14px;flex-wrap:wrap}
 .model-prov b{color:var(--text2);font-weight:600}
 .model-error{margin-top:8px}
+.sweep-runs{margin-top:8px;border-top:1px dashed var(--border);padding-top:6px;display:flex;flex-direction:column;gap:4px}
+.sweep-run{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--text2)}
+.sweep-run-no{color:var(--text3);font-weight:700;min-width:22px}
+.sweep-run-params{font-family:var(--mono);color:var(--text2);word-break:break-all}
+.sweep-run .s-status{font-size:10.5px;padding:2px 8px;border-radius:10px}
+.sweep-run-err{color:var(--red);font-size:11px;word-break:break-all}
 
 /* ── 数据集 ── */
 .ds-item{border:1.5px solid var(--border);border-radius:var(--radius-md);padding:14px 16px;display:flex;align-items:center;gap:14px;cursor:pointer;transition:border-color .15s,background-color .15s;background:var(--card);flex-wrap:wrap}
@@ -797,6 +803,13 @@ a.btn{text-decoration:none}
       </div>
       <div class="panel-desc">把已导出的模型托管为常驻推理服务（vLLM / llama.cpp），或登记外部 OpenAI 兼容端点；运行中可直接在平台内对话，也可用任意 OpenAI 客户端访问其 /v1 端点。</div>
       <div class="srv-list" id="svcList"></div>
+    </div>
+    <div class="panel" style="margin-top:16px">
+      <div class="panel-title">超参扫描 <span class="tag">Sweep</span>
+        <button class="btn btn-primary btn-sm" style="margin-left:auto" onclick="openSweepModal()"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>新建扫描</button>
+      </div>
+      <div class="panel-desc">定义参数空间（网格或随机）后由平台按「同一服务器串行」策略依次提交训练任务；每个参数组合都会生成独立任务，可在「任务首页」查看日志与结果。</div>
+      <div class="srv-list" id="sweepList"></div>
     </div>
   </div>
 
@@ -1883,6 +1896,73 @@ a.btn{text-decoration:none}
   </div>
 </div>
 
+<div class="modal-mask" id="sweepModal" role="dialog" aria-modal="true" aria-labelledby="sweepModalTitle">
+  <div class="modal" style="width:min(640px,94vw)">
+    <h3 id="sweepModalTitle">新建超参扫描</h3>
+    <div class="field">
+      <label for="sweepName">扫描名称</label>
+      <input id="sweepName" type="text" placeholder="例如：Qwen 7B 学习率扫描">
+    </div>
+    <div class="field">
+      <label for="sweepServer">训练服务器</label>
+      <select id="sweepServer"></select>
+    </div>
+    <div class="field">
+      <label for="sweepDataset">数据集</label>
+      <select id="sweepDataset"></select>
+    </div>
+    <div class="field">
+      <label for="sweepModel">基座模型 modelName</label>
+      <input id="sweepModel" type="text" placeholder="例如：Qwen2.5-7B-Instruct">
+    </div>
+    <div class="field">
+      <label for="sweepTemplate">对话模板 template</label>
+      <input id="sweepTemplate" type="text" value="qwen" placeholder="qwen / llama3 …">
+    </div>
+    <div class="field">
+      <label for="sweepFt">训练方法与阶段</label>
+      <div style="display:flex;gap:8px">
+        <select id="sweepFt" style="flex:1">
+          <option value="lora">LoRA</option>
+          <option value="qlora">QLoRA</option>
+          <option value="full">Full</option>
+          <option value="freeze">Freeze</option>
+        </select>
+        <select id="sweepStage" style="flex:1">
+          <option value="sft">SFT</option>
+          <option value="pt">PT</option>
+          <option value="dpo">DPO</option>
+          <option value="orpo">ORPO</option>
+          <option value="simpo">SimPO</option>
+          <option value="kto">KTO</option>
+          <option value="rm">RM</option>
+        </select>
+      </div>
+    </div>
+    <div class="field">
+      <label for="sweepSpace">参数空间（每行一个参数）</label>
+      <textarea id="sweepSpace" rows="4" placeholder="learningRate=1e-4,3e-4,5e-4&#10;loraRank=8,16,32&#10;# 也支持等距范围：epochs=1:5:3"></textarea>
+      <div class="hint">格式：<code>key=v1,v2,...</code> 或 <code>key=min:max:steps</code>；可扫描：learningRate、epochs、loraRank、batchSize、gradAccum、cutoffLen、weightDecay、warmupRatio、loraDropout、loraAlpha、rlcdSteps、rlcdLr、rlcdGroupSize。</div>
+    </div>
+    <div class="field">
+      <label for="sweepMethod">展开方式</label>
+      <div style="display:flex;gap:8px">
+        <select id="sweepMethod" style="flex:1">
+          <option value="grid">网格（Grid）</option>
+          <option value="random">随机（Random，按种子确定）</option>
+        </select>
+        <input id="sweepMaxRuns" type="number" min="1" max="24" value="8" title="最多运行次数 1~24" style="width:120px">
+        <input id="sweepSeed" type="number" value="42" title="随机种子（仅 random 生效）" style="width:110px">
+      </div>
+      <div class="hint">右侧两个数字依次为：最多运行次数（1~24）与随机种子。</div>
+    </div>
+    <div class="actions" style="margin-top:12px">
+      <button class="btn btn-primary" id="btnSweepSubmit" onclick="submitSweep()"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg>创建并开始</button>
+      <button class="btn btn-ghost" onclick="closeModal('sweepModal')">取消</button>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <div class="modal-mask" id="auditModal" role="dialog" aria-modal="true" aria-labelledby="auditModalTitle">
@@ -1941,6 +2021,7 @@ var state = {
   jobs: [],
   models: [],
   services: [],
+  sweeps: [],
   selectedServerId: null,
   selectedDatasetId: null,
   selectedFt: 'lora',
@@ -1950,6 +2031,7 @@ var state = {
   jobsTimer: null,
   modelsTimer: null,
   servicesTimer: null,
+  sweepsTimer: null,
   svcChatId: null,
   currentView: 'home',
   openLogJobId: null,
@@ -2034,7 +2116,8 @@ function switchView(view) {
   if (view === 'models') {
     loadModels().catch(function (e) { toast('模型列表加载失败：' + e.message, 'err'); });
     loadServices().catch(function (e) { toast('推理服务列表加载失败：' + e.message, 'err'); });
-  } else { syncModelsPolling(); syncServicesPolling(); }
+    loadSweeps().catch(function (e) { toast('扫参列表加载失败：' + e.message, 'err'); });
+  } else { syncModelsPolling(); syncServicesPolling(); syncSweepsPolling(); }
   if (view === 'report') loadReportData().catch(function (e) { toast('实验报告数据加载失败：' + e.message, 'err'); });
   window.scrollTo({ top: 0 });
 }
@@ -4331,6 +4414,159 @@ function syncModelsPolling() {
   if (need && !state.modelsTimer) state.modelsTimer = setInterval(function () { loadModels(); }, 5000);
   if (!need && state.modelsTimer) { clearInterval(state.modelsTimer); state.modelsTimer = null; }
 }
+// ── 超参扫描（Sweep）──
+function sweepParamText(params) {
+  return Object.keys(params || {}).map(function (k) { return k + '=' + params[k]; }).join(' · ');
+}
+async function loadSweeps(showToast) {
+  try {
+    var data = await api('/sweeps');
+    state.sweeps = data.sweeps || [];
+    renderSweeps();
+    if (showToast) toast('扫参列表已刷新');
+  } catch (e) {
+    if (showToast) toast('扫参列表加载失败：' + e.message, 'err');
+  } finally { syncSweepsPolling(); }
+}
+function syncSweepsPolling() {
+  var need = (state.sweeps || []).some(function (s) {
+    return s.status === 'running' || s.status === 'queued' ||
+      (s.runs || []).some(function (r) { return r.status === 'pending' || r.status === 'running'; });
+  });
+  if (need && !state.sweepsTimer) {
+    state.sweepsTimer = setInterval(function () { loadSweeps(); }, 5000);
+  } else if (!need && state.sweepsTimer) {
+    clearInterval(state.sweepsTimer); state.sweepsTimer = null;
+  }
+}
+function renderSweeps() {
+  var wrap = $('sweepList');
+  if (!wrap) return;
+  var list = state.sweeps || [];
+  if (!list.length) {
+    wrap.innerHTML = '<div class="empty">' + ic('package', 'e-icon') + '还没有超参扫描<br>点右上角「新建扫描」定义参数空间，平台会依次提交训练任务</div>';
+    return;
+  }
+  var stMap = { queued: ['warn', '排队中'], running: ['warn', '运行中'], completed: ['ok', '已完成'], cancelled: ['unknown', '已取消'] };
+  var rStatus = { pending: ['unknown', '待运行'], running: ['warn', '运行中'], completed: ['ok', '完成'], failed: ['bad', '失败'], stopped: ['unknown', '已停止'], cancelled: ['unknown', '已取消'] };
+  wrap.innerHTML = list.map(function (s) {
+    var p = s.progress || {};
+    var st = stMap[s.status] || ['unknown', s.status || '未知'];
+    var base = s.base || {};
+    var server = (state.servers || []).find(function (x) { return x.id === s.serverId; });
+    var ds = (state.datasets || []).find(function (x) { return x.id === s.datasetId; });
+    var active = s.status === 'running' || s.status === 'queued';
+    var canLaunch = active && (p.pending || 0) > 0 && !(p.running || 0);
+    var ops = '';
+    if (canLaunch) ops += '<button class="btn btn-ghost btn-sm" onclick="launchSweep(\'' + s.id + '\')">' + ic('play') + '开始下一次</button>';
+    if (active) ops += '<button class="btn btn-danger btn-sm" onclick="cancelSweep(\'' + s.id + '\')">取消</button>';
+    else ops += '<button class="btn btn-danger btn-sm" onclick="deleteSweep(\'' + s.id + '\')">删除</button>';
+    var runsHtml = (s.runs || []).map(function (r) {
+      var rt = rStatus[r.status] || ['unknown', r.status || '未知'];
+      return '<div class="sweep-run">' +
+        '<span class="sweep-run-no">#' + (r.index + 1) + '</span>' +
+        '<span class="sweep-run-params">' + esc(sweepParamText(r.params)) + '</span>' +
+        '<span class="s-status ' + rt[0] + '">' + rt[1] + '</span>' +
+        (r.jobId ? '<button class="btn btn-ghost btn-sm" onclick="openSweepJob(\'' + r.jobId + '\')">查看任务</button>' : '') +
+        (r.error ? '<span class="sweep-run-err" title="' + esc(r.error) + '">' + esc(r.error.length > 40 ? r.error.slice(0, 40) + '…' : r.error) + '</span>' : '') +
+        '</div>';
+    }).join('');
+    return '<div class="model-item sweep-item">' +
+      '<div class="s-icon">' + ic('settings') + '</div>' +
+      '<div class="s-main">' +
+        '<div class="s-title">' + esc(s.name || s.id) + ' <span class="s-status ' + st[0] + '">' + st[1] + '</span>' +
+          '<span class="kind-tag">' + (s.method === 'random' ? 'random · seed ' + esc(s.seed) : 'grid') + '</span></div>' +
+        '<div class="s-meta">' +
+          '<span>' + ic('server') + esc((server && server.name) || s.serverId) + '</span>' +
+          '<span>' + ic('package') + esc((ds && ds.name) || s.datasetId) + '</span>' +
+          '<span>' + ic('cpu') + esc(base.modelName || '—') + '</span>' +
+          '<span>' + ic('settings') + esc((base.stage || 'sft') + ' · ' + (base.finetuningType || 'lora')) + '</span>' +
+          '<span>' + ic('clock') + esc(s.createdAt ? new Date(s.createdAt).toLocaleString() : '—') + '</span>' +
+        '</div>' +
+        '<div class="model-prov">' +
+          '<span>进度 <b>' + (p.done || 0) + ' / ' + (p.total || 0) + '</b></span>' +
+          '<span>运行中 <b>' + (p.running || 0) + '</b></span>' +
+          (s.currentJobId ? '<span>当前任务 <b>' + esc(s.currentJobId) + '</b></span>' : '') +
+        '</div>' +
+        '<div class="sweep-runs">' + runsHtml + '</div>' +
+      '</div>' +
+      '<div class="s-ops">' + ops + '</div>' +
+    '</div>';
+  }).join('');
+}
+function openSweepModal() {
+  var servers = state.servers || [];
+  var datasets = state.datasets || [];
+  if (!servers.length || !datasets.length) {
+    toast('请先在「训练服务器」和「数据集」里创建至少各一项，再新建扫描', 'err');
+    return;
+  }
+  $('sweepServer').innerHTML = servers.map(function (s) {
+    return '<option value="' + esc(s.id) + '">' + esc(s.name || s.id) + '</option>';
+  }).join('');
+  $('sweepDataset').innerHTML = datasets.map(function (d) {
+    return '<option value="' + esc(d.id) + '">' + esc(d.name || d.id) + ' · ' + esc(d.kind || '') + '</option>';
+  }).join('');
+  $('sweepName').value = '';
+  $('sweepModel').value = '';
+  $('sweepSpace').value = '';
+  $('sweepMaxRuns').value = 8;
+  $('sweepSeed').value = 42;
+  openModal('sweepModal');
+}
+async function submitSweep() {
+  var spaceText = $('sweepSpace').value.trim();
+  if (!spaceText) { toast('请填写参数空间，例如 learningRate=1e-4,3e-4', 'err'); return; }
+  var p = {
+    name: $('sweepName').value.trim(),
+    serverId: $('sweepServer').value,
+    datasetId: $('sweepDataset').value,
+    modelName: $('sweepModel').value.trim(),
+    template: $('sweepTemplate').value.trim(),
+    stage: $('sweepStage').value,
+    finetuningType: $('sweepFt').value,
+    method: $('sweepMethod').value,
+    maxRuns: Number($('sweepMaxRuns').value) || 8,
+    seed: Number($('sweepSeed').value) || 42,
+    space: spaceText,
+  };
+  var btn = $('btnSweepSubmit');
+  if (btn) btn.disabled = true;
+  try {
+    var data = await api('/sweeps', 'POST', p);
+    toast('扫描已创建：' + ((data.sweep && data.sweep.name) || ''));
+    closeModal('sweepModal');
+    await loadSweeps();
+  } catch (e) {
+    toast(e.message, 'err');
+  } finally { if (btn) btn.disabled = false; }
+}
+async function cancelSweep(id) {
+  if (!confirm('取消该扫描？会同时停止当前正在运行的子任务，剩余参数组合不再执行。')) return;
+  try { await api('/sweeps/' + id + '/cancel', 'POST'); toast('扫描已取消'); await loadSweeps(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function launchSweep(id) {
+  try { await api('/sweeps/' + id + '/launch', 'POST'); await loadSweeps(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function deleteSweep(id) {
+  if (!confirm('删除该扫描记录？不会删除已创建的训练任务。')) return;
+  try { await api('/sweeps/' + id + '/delete', 'POST'); toast('已删除'); await loadSweeps(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+function openSweepJob(jobId) {
+  if (!jobId) return;
+  switchView('home');
+  Promise.resolve().then(function () { return loadJobs(); }).then(function () {
+    if (state.openLogJobId !== jobId) { try { toggleDetail(jobId); } catch (e) {} }
+    setTimeout(function () {
+      var el = $('detail-' + jobId);
+      if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' });
+    }, 80);
+  }).catch(function () {});
+}
+
 async function loadModels(showToast) {
   try {
     var data = await api('/models');
@@ -5899,7 +6135,7 @@ function labelizeFields() {
   var initView = new URLSearchParams(location.search).get('view');
   switchView(VIEWS.indexOf(initView) >= 0 ? initView : 'home');   // 首页 = 任务仪表盘（有任务看任务，没任务有空状态引导）
   try {
-    await Promise.all([loadServers(), loadDatasets(), loadJobs(), loadModels()]);
+    await Promise.all([loadServers(), loadDatasets(), loadJobs(), loadModels(), loadSweeps()]);
   } catch (e) {
     toast('初始化失败：' + e.message, 'err');
   }

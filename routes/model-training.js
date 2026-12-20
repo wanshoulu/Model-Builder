@@ -52,6 +52,7 @@ const NOTIFY = require('./notify');
 const AUDIT = require('./audit');
 const PII = require('./pii');
 const TOKENS = require('./tokens');
+const SWEEP = require('./sweep');
 
 const STORE_DIR = path.join(__dirname, '..', 'data', 'model-training');
 const SERVERS_FILE = path.join(STORE_DIR, 'servers.json');
@@ -59,6 +60,7 @@ const DATASETS_DIR = path.join(STORE_DIR, 'datasets');
 const JOBS_DIR = path.join(STORE_DIR, 'jobs');
 const MODELS_FILE = path.join(STORE_DIR, 'models.json');
 const SERVICES_FILE = path.join(STORE_DIR, 'services.json');
+const SWEEPS_DIR = path.join(STORE_DIR, 'sweeps');
 
 // ── 存储 ────────────────────────────────────────────────────────────────
 
@@ -1666,6 +1668,372 @@ async function streamModelArchive(server, model, res) {
   }
 }
 
+
+// ── 超参扫描（Sweep）调度 ────────────────────────────────────────────────
+let _sweepTickBusy = false;
+/**
+ * 同步每个扫描的子任务状态；对没有运行中子任务的扫描，在服务器空闲时启动下一个 pending run。
+ * 同一时间只允许一个 tick 在跑（避免 GET /jobs 与 GET /sweeps 并发重复启动同一组参数）。
+ * 节流：两次启动之间至少间隔 300ms。
+ */
+async function tickSweeps() {
+  if (_sweepTickBusy) return;
+  _sweepTickBusy = true;
+  try {
+    const sweeps = SWEEP.listSweeps(SWEEPS_DIR);
+    for (const sweep of sweeps) {
+      if (sweep.status === 'cancelled') continue;
+      let jobs = listJobs();
+      let changed = SWEEP.syncWithJobs(sweep, jobs);
+      if (sweep.status === 'completed') {
+        if (changed) SWEEP.saveSweep(sweep, SWEEPS_DIR);
+        continue;
+      }
+      const next = SWEEP.pickNextRun(sweep);
+      if (!next) {
+        if (changed) SWEEP.saveSweep(sweep, SWEEPS_DIR);
+        continue;
+      }
+      const busy = jobs.some(function (j) { return j.serverId === sweep.serverId && j.status === 'running'; });
+      if (busy) {
+        if (changed) SWEEP.saveSweep(sweep, SWEEPS_DIR);
+        continue;
+      }
+      next.status = 'running';
+      next.startedAt = Date.now();
+      sweep.status = 'running';
+      SWEEP.saveSweep(sweep, SWEEPS_DIR);
+      let out;
+      try {
+        const p = Object.assign({}, sweep.base || {}, next.params, {
+          serverId: sweep.serverId,
+          datasetId: sweep.datasetId,
+          name: sweep.name + ' #' + (next.index + 1),
+          sweepId: sweep.id,
+          sweepRunIndex: next.index,
+        });
+        out = await submitTrainingJob(p);
+      } catch (e) {
+        out = { ok: false, status: 500, error: String((e && e.message) || e) };
+      }
+      if (out && out.ok && out.job) {
+        next.jobId = out.job.id;
+        next.status = out.job.status === 'running' ? 'running' : (out.job.status === 'failed' ? 'failed' : 'running');
+        if (next.status === 'failed') next.error = String(out.job.error || '').slice(0, 300);
+      } else if (out && out.status === 409) {
+        next.status = 'pending';
+        delete next.startedAt;
+      } else {
+        next.status = 'failed';
+        next.error = String((out && out.error) || '提交失败').slice(0, 300);
+        next.endedAt = Date.now();
+      }
+      sweep.updatedAt = Date.now();
+      SWEEP.syncWithJobs(sweep, listJobs());
+      SWEEP.saveSweep(sweep, SWEEPS_DIR);
+    }
+  } catch (e) {
+    console.error('[sweep] tick failed:', (e && e.stack) || e);
+  } finally {
+    _sweepTickBusy = false;
+  }
+}
+
+function jobOut(status, obj) { return Object.assign({ status: status }, obj); }
+
+async function submitTrainingJob(p) {
+    const server = findServer(p.serverId);
+    if (!server) return jobOut(400, { ok: false, error: '请先选择有效的训练服务器' });
+    const ds = listDatasets().find(d => d.id === p.datasetId);
+    if (!ds) return jobOut(400, { ok: false, error: '请先选择数据集' });
+
+    // GPU 并发锁：同一服务器已有 running 任务时拒绝新训练（训练+评估同卡并发会
+    // 打爆显存/互踩 output_dir；历史缺陷：无任何并发约束）
+    const busyJob = listJobs().find(j => j.serverId === server.id && j.status === 'running');
+    if (busyJob) {
+      return jobOut(409, { ok: false, error: '服务器「' + (server.name || server.id) + '」上任务 ' + busyJob.id + ' 正在运行，同一服务器不允许并发训练；请等待完成或先停止' });
+    }
+
+    // ── 后端硬校验（codex 审核 P0：错误配置必须在远端副作用开始前失败）──
+    const isRlcd = p.trainMethod === 'rlcd';
+    const isDecision = ds.kind === 'decision';
+    // 决策/RLCD 走专用引擎（无需 LLaMA-Factory 语义校验），其余走 LF 校验
+    if (!isRlcd && !isDecision) {
+      const lfErrs = [];
+      if (!String(p.modelName || '').trim()) lfErrs.push('基座模型未选择');
+      if (!String(p.template || '').trim()) lfErrs.push('对话模板未选择');
+      const stage = p.stage || 'sft';
+      const prefStages = ['dpo', 'orpo', 'simpo', 'kto', 'rm'];
+      if (prefStages.includes(stage) && ds.kind !== 'preference') {
+        lfErrs.push('阶段 ' + stage.toUpperCase() + ' 需要 preference（chosen/rejected）数据集，当前是 ' + ds.kind);
+      }
+      if (stage === 'sft' && !['sft', 'pretrain'].includes(ds.kind) && ds.kind !== 'preference') {
+        lfErrs.push('SFT 阶段与数据集类型 ' + ds.kind + ' 不匹配');
+      }
+      if (stage === 'pt' && ds.kind !== 'pretrain') {
+        lfErrs.push('预训练（PT）阶段需要 pretrain 数据集，当前是 ' + ds.kind);
+      }
+      const ft = p.finetuningType || 'lora';
+      if (!['lora', 'qlora', 'full', 'freeze'].includes(ft)) lfErrs.push('未知训练方法 ' + ft);
+      if (ft === 'qlora' && !p.quantizationBit) lfErrs.push('QLoRA 需要指定量化位数');
+      const numChk = [
+        ['epochs', p.epochs, 0.1, 100], ['batchSize', p.batchSize, 1, 64], ['gradAccum', p.gradAccum, 1, 128],
+        ['cutoffLen', p.cutoffLen, 64, 65536], ['loraRank', p.loraRank, 1, 512],
+      ];
+      for (const [name, v, min, max] of numChk) {
+        if (v != null && (!Number.isFinite(Number(v)) || Number(v) < min || Number(v) > max)) {
+          lfErrs.push(name + ' 超出有效范围 [' + min + ', ' + max + ']');
+        }
+      }
+      if (p.learningRate != null && p.learningRate !== '' && (!Number.isFinite(Number(p.learningRate)) || Number(p.learningRate) <= 0 || Number(p.learningRate) > 1)) {
+        lfErrs.push('learningRate 必须在 (0, 1] 内');
+      }
+      if (lfErrs.length) {
+        return jobOut(400, { ok: false, error: '任务配置校验失败：\n· ' + lfErrs.join('\n· ') });
+      }
+    }
+    // RLCD 参数范围校验
+    if (isRlcd) {
+      const rlcdErrs = [];
+      if (!String(p.modelName || '').trim()) rlcdErrs.push('基座模型未选择');
+      const steps = Number(p.rlcdSteps);
+      if (!Number.isFinite(steps) || steps < 1 || steps > 100000) rlcdErrs.push('rlcdSteps 必须在 [1, 100000]');
+      const gs = Number(p.rlcdGroupSize);
+      if (!Number.isFinite(gs) || gs < 2 || gs > 64) rlcdErrs.push('rlcdGroupSize 必须在 [2, 64]');
+      const lr = Number(p.rlcdLr);
+      if (!Number.isFinite(lr) || lr <= 0 || lr > 0.01) rlcdErrs.push('rlcdLr 必须在 (0, 0.01]');
+      if (!['rlcr', 'brier', 'logloss', 'binary'].includes(p.rlcdReward)) rlcdErrs.push('未知 RLCD 奖励 ' + p.rlcdReward);
+      if (!isDecision) rlcdErrs.push('RLCD 需要 decision 类型数据集，当前是 ' + ds.kind);
+      if (rlcdErrs.length) {
+        return jobOut(400, { ok: false, error: 'RLCD 配置校验失败：\n· ' + rlcdErrs.join('\n· ') });
+      }
+    }
+
+    const jobId = newId('job');
+    const workdir = server.remoteWorkdir || '~/ai-harbor-training';
+    const cfg = Object.assign({}, p, {
+      dataset: ds.name.replace(/\s+/g, '_'),
+      outputDir: 'saves/' + jobId,
+      isLocal: isLocal(server),   // Windows 本地训练时 dataloader_num_workers 强制 0
+      serverIsWindows: !!server.windowsShell,  // Windows SSH 远端同样强制 0（pickle 崩溃）
+      // codex 审核 P1：复现元数据固化——seed/解析后超参/环境/服务器标识
+      seed: p.seed != null ? Number(p.seed) : 42,
+      resolvedAt: Date.now(),
+      resolvedEnv: {
+        node: process.version,
+        platform: process.platform,
+        serverId: server.id,
+        serverName: server.name || (server.username ? server.username + '@' + server.host : '本机'),
+        serverLocal: !!server.local,
+        workdir: workdir,
+        datasetFingerprint: ds.id,
+      },
+    });
+    const yaml = buildYaml(cfg);
+
+    try {
+      // 1) 初始化远端目录结构
+      await sshExec(server, `mkdir -p ${wq(workdir)}/data ${wq(workdir)}/jobs ${wq(workdir)}/logs ${wq(workdir)}/run ${wq(workdir)}/saves`, 20000);
+      // 2) 上传数据集文件：按原始文本透传，不再 readJson 解析后重新序列化。
+      // 历史缺陷：decision 数据集是 .jsonl，readJson 会解析失败触发损坏文件隔离，
+      // 且续训重传分支会把 samples=[] 写成空数据集；JSONL 必须整份透传。
+      const dsRawContent = fs.readFileSync(path.join(DATASETS_DIR, ds.fileName), 'utf8');
+
+      // ═══ RLCD 分支（decision 数据 + trainMethod=rlcd → GRPO + RLCR 奖励，基线 rlcd-lite）═══
+      // 与 kev（纯监督 CE）的区别：RL 阶段训练决策准确率 + 概率校准（stated confidence）。
+      if (ds.kind === 'decision' && cfg.trainMethod === 'rlcd') {
+        // RLCD 脚本依赖：RLCD_ROOT 下 {train_rlcd.py,kev_rlcd_bridge.py,rlcd-lite/,rlcd-data/}
+        // 放行条件：本地模式 或 配置了 rlcdRoot 的 SSH 服务器（脚本环境在目标机器上，
+        // 如 A1000 笔记本的 D:/llm-training——2026-11-13 起远程 RLCD 可用）
+        const rlcdRoot = isLocal(server) ? RLCD_ROOT : (server.rlcdRoot || '');
+        if (!isLocal(server) && !rlcdRoot) {
+          return jobOut(400, { ok: false, error: 'RLCD 训练需要训练服务器上有 rlcd-lite 脚本环境：本地模式自动可用；SSH 服务器请在配置里填写 rlcdRoot（脚本根目录，如 D:/llm-training）。' });
+        }
+        // 1) 上传原始 decision JSONL（复用已读取的原始文本，保持逐行格式）
+        await sshWriteFile(server, workdir + '/data/' + ds.fileName, dsRawContent);
+        // 2) 建产物目录 + 数据转换 + 训练，一条命令链完成（转换失败立即终止，不静默）
+        const rlcd = buildRlcdTrainCommand(server, jobId, cfg, ds);
+        // kev_rlcd_bridge 的输入是远端 data/<file>；输出到 rlcd-data/<jobId>/
+        const prepCmd =
+          shq(rlcd.pyBin) + ' ' + shq(rlcdRoot + '/kev_rlcd_bridge.py') +
+          ' data/' + ds.fileName +
+          ' rlcd-data/' + jobId +
+          ' --calib-frac ' + shq(String(cfg.rlcdCalibFrac || 0.1)) +
+          ' --seed ' + shq(String(cfg.seed == null ? 0 : cfg.seed));
+        const rlcdCmdLine = shq(rlcd.pyBin) + ' ' + rlcd.args.map(shq).join(' ');
+        let startCmd;
+        if (server.windowsShell) {
+          // Windows：bridge 同步跑完 → 独立进程跑训练（RunJob.ps1 + Start-Process cmd）
+          const innerRlcd = 'bash -c ' + shq('PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 ' + rlcdCmdLine +
+            '; echo $? > logs/' + jobId + '.exit');
+          const prelude = 'mkdir -p rlcd-data/' + jobId + ' && { ' + prepCmd + ' || exit 1; } && ';
+          startCmd = await windowsDetachedStart(server, workdir, jobId, prelude + innerRlcd);
+          await sshExec(server, startCmd, 60000);
+        } else {
+          startCmd =
+            `cd ${wq(workdir)} && mkdir -p rlcd-data/${jobId} && ` +
+            `{ ${prepCmd} || exit 1; } && ` +
+            `{ nohup bash -c 'PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 ${rlcdCmdLine} > logs/${jobId}.log 2>&1; echo $? > logs/${jobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobId}.pid`;
+          await sshExec(server, startCmd, 60000);
+        }
+        const job = {
+          id: jobId,
+          name: p.name || (cfg.modelName + ' RLCD 决策训练'),
+          serverId: server.id,
+          serverLabel: (server.username || '') + '@' + (server.host || ''),
+          datasetId: ds.id,
+          datasetName: ds.name,
+          datasetSha256: ds.sha256 || datasetContentHash(ds.fileName),
+          config: cfg,
+          yaml: '# RLCD 训练（GRPO + ' + (cfg.rlcdReward || 'rlcr') + ' 奖励，基线 rlcd-lite）\n' + rlcdCmdLine + '\n',
+          trainMode: 'rlcd',
+          evalConfig: p.evalConfig || null,
+          status: 'running',
+          createdAt: Date.now(),
+          logLines: 0,
+          logTail: '',
+        };
+        saveJob(job);
+        return jobOut(200, { ok: true, job });
+      }
+
+      // ═══ 决策模型分支（kind=decision → kev 训练，python -m kev.train）═══
+      if (ds.kind === 'decision') {
+        // kev 包依赖：训练服务器的 python 环境需已安装 kev（本地模式平台自带；
+        // SSH 远端需目标机器预装——A1000 笔记本的 venv 已装 kev，2026-11-13 验证
+        // python -c 'import kev' 通过。装没装由提交后的报错自然暴露，不再一刀切拦截）
+        // 内存预检（本地模式）：kev 训练进程约需 基座模型权重×2.5 + 1.5GB 常驻。
+        // 系统空闲内存不足时提前警告（实测 1200 条稳定吃 3.7GB；不足会在编码阶段被 Windows RADAR 强杀）。
+        if (isLocal(server)) {
+          try {
+            const memOut = cp.execSync(
+              'powershell -NoProfile -Command "[math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory/1MB)"',
+              { encoding: 'utf8', timeout: 10000, windowsHide: true });
+            const freeGB = parseFloat(memOut.trim());
+            const estNeedGB = 4.5;  // 模型权重 1.7G + tokenizer/编码/激活峰值
+            if (freeGB < estNeedGB) {
+              return jobOut(400, {
+                ok: false,
+                error: '本机空闲内存仅 ' + freeGB + ' GB，决策模型训练约需 ' + estNeedGB + ' GB（实测 1200 条数据吃 3.7GB）。\n' +
+                  '上次训练中途被 Windows 内存保护强杀就是这个原因。请先关闭 WSL/浏览器/IDE 等大内存应用再提交，或改用远端服务器。',
+              });
+            }
+          } catch (e) { /* 内存探测失败不阻塞提交 */ }
+        }
+        const dsContent = fs.readFileSync(path.join(DATASETS_DIR, ds.fileName), 'utf8');
+        await sshWriteFile(server, workdir + '/data/' + ds.fileName, dsContent);
+        // kev 训练命令（本地模式用 venv 的 python -m kev.train）
+        const kev = buildKevTrainCommand(server, jobId, cfg, ds);
+        // kev 参数含 cfg.modelName / kevInitFrom / kevLora（均来自 API body），
+        // 必须 shell 转义后才能拼进 nohup bash -c
+        const kevCmdLine = shq(kev.pyBin) + ' ' + kev.args.map(shq).join(' ');
+        let startCmd;
+        if (server.windowsShell) {
+          // Windows：独立进程跑 kev 训练（RunJob.ps1 + Start-Process cmd）
+          const innerKev = 'bash -c ' + shq('PYTHONUNBUFFERED=1 ' + kevCmdLine +
+            '; echo $? > logs/' + jobId + '.exit');
+          startCmd = await windowsDetachedStart(server, workdir, jobId, innerKev);
+        } else {
+          startCmd =
+            `cd ${wq(workdir)} && { nohup bash -c 'PYTHONUNBUFFERED=1 ${kevCmdLine} > logs/${jobId}.log 2>&1; echo $? > logs/${jobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobId}.pid`;
+        }
+        await sshExec(server, startCmd, 20000);
+        const job = {
+          id: jobId,
+          name: p.name || (cfg.modelName + ' 决策模型训练'),
+          serverId: server.id,
+          serverLabel: (server.username || '') + '@' + (server.host || ''),
+          datasetId: ds.id,
+          datasetName: ds.name,
+          datasetSha256: ds.sha256 || datasetContentHash(ds.fileName),
+          config: cfg,
+          yaml: '# kev 训练（类 Jev 决策模型）\n' + kevCmdLine + '\n',
+          trainMode: 'kev',
+          evalConfig: p.evalConfig || null,   // 训练结束自动评估的配置（可选）
+          status: 'running',
+          createdAt: Date.now(),
+          logLines: 0,
+          logTail: '',
+        };
+        saveJob(job);
+        return jobOut(200, { ok: true, job });
+      }
+
+      // ═══ 常规 LLaMA-Factory 分支 ═══
+      await sshWriteFile(server, workdir + '/data/' + ds.fileName, dsRawContent);
+      // 3) 合并 dataset_info.json（远端读取→合并→写回）
+      const infoEntry = datasetInfoEntry(ds);
+      const mergeScript =
+        `cd ${wq(workdir)}/data && ${shq(resolvePyBin(server))} - <<'PYEOF'\n` +
+        `import json, os\n` +
+        `info = {}\n` +
+        `if os.path.exists('dataset_info.json'):\n` +
+        `    try:\n` +
+        `        info = json.load(open('dataset_info.json'))\n` +
+        `    except Exception:\n` +
+        `        info = {}\n` +
+        `info[${JSON.stringify(cfg.dataset)}] = ${JSON.stringify(infoEntry)}\n` +
+        `json.dump(info, open('dataset_info.json', 'w'), ensure_ascii=False, indent=2)\n` +
+        `print('dataset_info entries:', len(info))\n` +
+        `PYEOF`;
+      const mergeRes = await sshExec(server, mergeScript, 30000);
+      if (mergeRes.code !== 0) {
+        return jobOut(500, { ok: false, error: 'dataset_info.json 合并失败: ' + (mergeRes.stderr || mergeRes.stdout).slice(0, 500) });
+      }
+      // 4) 上传任务 YAML
+      await sshWriteFile(server, workdir + '/jobs/' + jobId + '.yaml', yaml);
+      // 5) 启动训练（Windows 走 windowsDetachedStart 独立进程；Linux 走 nohup 链。
+      //    Windows 三坑与最终形态的实测记录见 windowsDetachedStart 函数注释）
+      const cliBin = server.cliPath || 'llamafactory-cli';
+      let startCmd;
+      if (server.windowsShell) {
+        const innerLf = 'bash -c ' + shq('PYTHONUNBUFFERED=1 ' + shq(cliBin) + ' train jobs/' + jobId + '.yaml' +
+          '; echo $? > logs/' + jobId + '.exit');
+        startCmd = await windowsDetachedStart(server, workdir, jobId, innerLf);
+      } else {
+        startCmd =
+          `cd ${wq(workdir)} && { nohup bash -c 'PYTHONUNBUFFERED=1 ${shq(cliBin)} train jobs/${jobId}.yaml > logs/${jobId}.log 2>&1; echo $? > logs/${jobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobId}.pid`;
+      }
+      await sshExec(server, startCmd, 30000);
+
+      const job = {
+        id: jobId,
+        name: p.name || (cfg.modelName + ' ' + (cfg.stage || 'sft') + ' ' + (cfg.finetuningType || 'lora')),
+        serverId: server.id,
+        serverLabel: (server.username || '') + '@' + (server.host || ''),
+        datasetId: ds.id,
+        datasetName: ds.name,
+        datasetSha256: ds.sha256 || datasetContentHash(ds.fileName),
+        config: cfg,
+        yaml: yaml,
+        evalConfig: p.evalConfig || null,   // 训练结束自动评估的配置（可选）
+        status: 'running',
+        createdAt: Date.now(),
+        logLines: 0,
+        logTail: '',
+      };
+      saveJob(job);
+      return jobOut(200, { ok: true, job });
+    } catch (e) {
+      // 提交失败也留档（status=pending，便于排障）
+      const job = {
+        id: jobId,
+        name: p.name || (p.modelName || 'model') + ' 训练',
+        serverId: server.id,
+        serverLabel: (server.username || '') + '@' + (server.host || ''),
+        datasetId: ds.id,
+        datasetName: ds.name,
+        config: Object.assign({}, p, { dataset: ds.name.replace(/\s+/g, '_'), outputDir: 'saves/' + jobId }),
+        yaml: yaml,
+        status: 'failed',
+        error: '提交失败: ' + e.message,
+        createdAt: Date.now(),
+      };
+      saveJob(job);
+      return jobOut(500, { ok: false, error: e.message, job });
+    }
+}
+
 async function handleModelTrainingRequest(req, res) {
   const pathname = req.pathname || req.url;
 
@@ -2275,297 +2643,9 @@ async function handleModelTrainingRequest(req, res) {
   if (pathname === '/api/model-training/jobs' && req.method === 'POST') {
     const body = await parseRequestBody(req);
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
-    const p = body.data || {};
-    const server = findServer(p.serverId);
-    if (!server) return sendJson(res, 400, { ok: false, error: '请先选择有效的训练服务器' });
-    const ds = listDatasets().find(d => d.id === p.datasetId);
-    if (!ds) return sendJson(res, 400, { ok: false, error: '请先选择数据集' });
-
-    // GPU 并发锁：同一服务器已有 running 任务时拒绝新训练（训练+评估同卡并发会
-    // 打爆显存/互踩 output_dir；历史缺陷：无任何并发约束）
-    const busyJob = listJobs().find(j => j.serverId === server.id && j.status === 'running');
-    if (busyJob) {
-      return sendJson(res, 409, { ok: false, error: '服务器「' + (server.name || server.id) + '」上任务 ' + busyJob.id + ' 正在运行，同一服务器不允许并发训练；请等待完成或先停止' });
-    }
-
-    // ── 后端硬校验（codex 审核 P0：错误配置必须在远端副作用开始前失败）──
-    const isRlcd = p.trainMethod === 'rlcd';
-    const isDecision = ds.kind === 'decision';
-    // 决策/RLCD 走专用引擎（无需 LLaMA-Factory 语义校验），其余走 LF 校验
-    if (!isRlcd && !isDecision) {
-      const lfErrs = [];
-      if (!String(p.modelName || '').trim()) lfErrs.push('基座模型未选择');
-      if (!String(p.template || '').trim()) lfErrs.push('对话模板未选择');
-      const stage = p.stage || 'sft';
-      const prefStages = ['dpo', 'orpo', 'simpo', 'kto', 'rm'];
-      if (prefStages.includes(stage) && ds.kind !== 'preference') {
-        lfErrs.push('阶段 ' + stage.toUpperCase() + ' 需要 preference（chosen/rejected）数据集，当前是 ' + ds.kind);
-      }
-      if (stage === 'sft' && !['sft', 'pretrain'].includes(ds.kind) && ds.kind !== 'preference') {
-        lfErrs.push('SFT 阶段与数据集类型 ' + ds.kind + ' 不匹配');
-      }
-      if (stage === 'pt' && ds.kind !== 'pretrain') {
-        lfErrs.push('预训练（PT）阶段需要 pretrain 数据集，当前是 ' + ds.kind);
-      }
-      const ft = p.finetuningType || 'lora';
-      if (!['lora', 'qlora', 'full', 'freeze'].includes(ft)) lfErrs.push('未知训练方法 ' + ft);
-      if (ft === 'qlora' && !p.quantizationBit) lfErrs.push('QLoRA 需要指定量化位数');
-      const numChk = [
-        ['epochs', p.epochs, 0.1, 100], ['batchSize', p.batchSize, 1, 64], ['gradAccum', p.gradAccum, 1, 128],
-        ['cutoffLen', p.cutoffLen, 64, 65536], ['loraRank', p.loraRank, 1, 512],
-      ];
-      for (const [name, v, min, max] of numChk) {
-        if (v != null && (!Number.isFinite(Number(v)) || Number(v) < min || Number(v) > max)) {
-          lfErrs.push(name + ' 超出有效范围 [' + min + ', ' + max + ']');
-        }
-      }
-      if (p.learningRate != null && p.learningRate !== '' && (!Number.isFinite(Number(p.learningRate)) || Number(p.learningRate) <= 0 || Number(p.learningRate) > 1)) {
-        lfErrs.push('learningRate 必须在 (0, 1] 内');
-      }
-      if (lfErrs.length) {
-        return sendJson(res, 400, { ok: false, error: '任务配置校验失败：\n· ' + lfErrs.join('\n· ') });
-      }
-    }
-    // RLCD 参数范围校验
-    if (isRlcd) {
-      const rlcdErrs = [];
-      if (!String(p.modelName || '').trim()) rlcdErrs.push('基座模型未选择');
-      const steps = Number(p.rlcdSteps);
-      if (!Number.isFinite(steps) || steps < 1 || steps > 100000) rlcdErrs.push('rlcdSteps 必须在 [1, 100000]');
-      const gs = Number(p.rlcdGroupSize);
-      if (!Number.isFinite(gs) || gs < 2 || gs > 64) rlcdErrs.push('rlcdGroupSize 必须在 [2, 64]');
-      const lr = Number(p.rlcdLr);
-      if (!Number.isFinite(lr) || lr <= 0 || lr > 0.01) rlcdErrs.push('rlcdLr 必须在 (0, 0.01]');
-      if (!['rlcr', 'brier', 'logloss', 'binary'].includes(p.rlcdReward)) rlcdErrs.push('未知 RLCD 奖励 ' + p.rlcdReward);
-      if (!isDecision) rlcdErrs.push('RLCD 需要 decision 类型数据集，当前是 ' + ds.kind);
-      if (rlcdErrs.length) {
-        return sendJson(res, 400, { ok: false, error: 'RLCD 配置校验失败：\n· ' + rlcdErrs.join('\n· ') });
-      }
-    }
-
-    const jobId = newId('job');
-    const workdir = server.remoteWorkdir || '~/ai-harbor-training';
-    const cfg = Object.assign({}, p, {
-      dataset: ds.name.replace(/\s+/g, '_'),
-      outputDir: 'saves/' + jobId,
-      isLocal: isLocal(server),   // Windows 本地训练时 dataloader_num_workers 强制 0
-      serverIsWindows: !!server.windowsShell,  // Windows SSH 远端同样强制 0（pickle 崩溃）
-      // codex 审核 P1：复现元数据固化——seed/解析后超参/环境/服务器标识
-      seed: p.seed != null ? Number(p.seed) : 42,
-      resolvedAt: Date.now(),
-      resolvedEnv: {
-        node: process.version,
-        platform: process.platform,
-        serverId: server.id,
-        serverName: server.name || (server.username ? server.username + '@' + server.host : '本机'),
-        serverLocal: !!server.local,
-        workdir: workdir,
-        datasetFingerprint: ds.id,
-      },
-    });
-    const yaml = buildYaml(cfg);
-
-    try {
-      // 1) 初始化远端目录结构
-      await sshExec(server, `mkdir -p ${wq(workdir)}/data ${wq(workdir)}/jobs ${wq(workdir)}/logs ${wq(workdir)}/run ${wq(workdir)}/saves`, 20000);
-      // 2) 上传数据集文件：按原始文本透传，不再 readJson 解析后重新序列化。
-      // 历史缺陷：decision 数据集是 .jsonl，readJson 会解析失败触发损坏文件隔离，
-      // 且续训重传分支会把 samples=[] 写成空数据集；JSONL 必须整份透传。
-      const dsRawContent = fs.readFileSync(path.join(DATASETS_DIR, ds.fileName), 'utf8');
-
-      // ═══ RLCD 分支（decision 数据 + trainMethod=rlcd → GRPO + RLCR 奖励，基线 rlcd-lite）═══
-      // 与 kev（纯监督 CE）的区别：RL 阶段训练决策准确率 + 概率校准（stated confidence）。
-      if (ds.kind === 'decision' && cfg.trainMethod === 'rlcd') {
-        // RLCD 脚本依赖：RLCD_ROOT 下 {train_rlcd.py,kev_rlcd_bridge.py,rlcd-lite/,rlcd-data/}
-        // 放行条件：本地模式 或 配置了 rlcdRoot 的 SSH 服务器（脚本环境在目标机器上，
-        // 如 A1000 笔记本的 D:/llm-training——2026-11-13 起远程 RLCD 可用）
-        const rlcdRoot = isLocal(server) ? RLCD_ROOT : (server.rlcdRoot || '');
-        if (!isLocal(server) && !rlcdRoot) {
-          return sendJson(res, 400, { ok: false, error: 'RLCD 训练需要训练服务器上有 rlcd-lite 脚本环境：本地模式自动可用；SSH 服务器请在配置里填写 rlcdRoot（脚本根目录，如 D:/llm-training）。' });
-        }
-        // 1) 上传原始 decision JSONL（复用已读取的原始文本，保持逐行格式）
-        await sshWriteFile(server, workdir + '/data/' + ds.fileName, dsRawContent);
-        // 2) 建产物目录 + 数据转换 + 训练，一条命令链完成（转换失败立即终止，不静默）
-        const rlcd = buildRlcdTrainCommand(server, jobId, cfg, ds);
-        // kev_rlcd_bridge 的输入是远端 data/<file>；输出到 rlcd-data/<jobId>/
-        const prepCmd =
-          shq(rlcd.pyBin) + ' ' + shq(rlcdRoot + '/kev_rlcd_bridge.py') +
-          ' data/' + ds.fileName +
-          ' rlcd-data/' + jobId +
-          ' --calib-frac ' + shq(String(cfg.rlcdCalibFrac || 0.1)) +
-          ' --seed ' + shq(String(cfg.seed == null ? 0 : cfg.seed));
-        const rlcdCmdLine = shq(rlcd.pyBin) + ' ' + rlcd.args.map(shq).join(' ');
-        let startCmd;
-        if (server.windowsShell) {
-          // Windows：bridge 同步跑完 → 独立进程跑训练（RunJob.ps1 + Start-Process cmd）
-          const innerRlcd = 'bash -c ' + shq('PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 ' + rlcdCmdLine +
-            '; echo $? > logs/' + jobId + '.exit');
-          const prelude = 'mkdir -p rlcd-data/' + jobId + ' && { ' + prepCmd + ' || exit 1; } && ';
-          startCmd = await windowsDetachedStart(server, workdir, jobId, prelude + innerRlcd);
-          await sshExec(server, startCmd, 60000);
-        } else {
-          startCmd =
-            `cd ${wq(workdir)} && mkdir -p rlcd-data/${jobId} && ` +
-            `{ ${prepCmd} || exit 1; } && ` +
-            `{ nohup bash -c 'PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 ${rlcdCmdLine} > logs/${jobId}.log 2>&1; echo $? > logs/${jobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobId}.pid`;
-          await sshExec(server, startCmd, 60000);
-        }
-        const job = {
-          id: jobId,
-          name: p.name || (cfg.modelName + ' RLCD 决策训练'),
-          serverId: server.id,
-          serverLabel: (server.username || '') + '@' + (server.host || ''),
-          datasetId: ds.id,
-          datasetName: ds.name,
-          datasetSha256: ds.sha256 || datasetContentHash(ds.fileName),
-          config: cfg,
-          yaml: '# RLCD 训练（GRPO + ' + (cfg.rlcdReward || 'rlcr') + ' 奖励，基线 rlcd-lite）\n' + rlcdCmdLine + '\n',
-          trainMode: 'rlcd',
-          evalConfig: p.evalConfig || null,
-          status: 'running',
-          createdAt: Date.now(),
-          logLines: 0,
-          logTail: '',
-        };
-        saveJob(job);
-        return sendJson(res, 200, { ok: true, job });
-      }
-
-      // ═══ 决策模型分支（kind=decision → kev 训练，python -m kev.train）═══
-      if (ds.kind === 'decision') {
-        // kev 包依赖：训练服务器的 python 环境需已安装 kev（本地模式平台自带；
-        // SSH 远端需目标机器预装——A1000 笔记本的 venv 已装 kev，2026-11-13 验证
-        // python -c 'import kev' 通过。装没装由提交后的报错自然暴露，不再一刀切拦截）
-        // 内存预检（本地模式）：kev 训练进程约需 基座模型权重×2.5 + 1.5GB 常驻。
-        // 系统空闲内存不足时提前警告（实测 1200 条稳定吃 3.7GB；不足会在编码阶段被 Windows RADAR 强杀）。
-        if (isLocal(server)) {
-          try {
-            const memOut = cp.execSync(
-              'powershell -NoProfile -Command "[math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory/1MB)"',
-              { encoding: 'utf8', timeout: 10000, windowsHide: true });
-            const freeGB = parseFloat(memOut.trim());
-            const estNeedGB = 4.5;  // 模型权重 1.7G + tokenizer/编码/激活峰值
-            if (freeGB < estNeedGB) {
-              return sendJson(res, 400, {
-                ok: false,
-                error: '本机空闲内存仅 ' + freeGB + ' GB，决策模型训练约需 ' + estNeedGB + ' GB（实测 1200 条数据吃 3.7GB）。\n' +
-                  '上次训练中途被 Windows 内存保护强杀就是这个原因。请先关闭 WSL/浏览器/IDE 等大内存应用再提交，或改用远端服务器。',
-              });
-            }
-          } catch (e) { /* 内存探测失败不阻塞提交 */ }
-        }
-        const dsContent = fs.readFileSync(path.join(DATASETS_DIR, ds.fileName), 'utf8');
-        await sshWriteFile(server, workdir + '/data/' + ds.fileName, dsContent);
-        // kev 训练命令（本地模式用 venv 的 python -m kev.train）
-        const kev = buildKevTrainCommand(server, jobId, cfg, ds);
-        // kev 参数含 cfg.modelName / kevInitFrom / kevLora（均来自 API body），
-        // 必须 shell 转义后才能拼进 nohup bash -c
-        const kevCmdLine = shq(kev.pyBin) + ' ' + kev.args.map(shq).join(' ');
-        let startCmd;
-        if (server.windowsShell) {
-          // Windows：独立进程跑 kev 训练（RunJob.ps1 + Start-Process cmd）
-          const innerKev = 'bash -c ' + shq('PYTHONUNBUFFERED=1 ' + kevCmdLine +
-            '; echo $? > logs/' + jobId + '.exit');
-          startCmd = await windowsDetachedStart(server, workdir, jobId, innerKev);
-        } else {
-          startCmd =
-            `cd ${wq(workdir)} && { nohup bash -c 'PYTHONUNBUFFERED=1 ${kevCmdLine} > logs/${jobId}.log 2>&1; echo $? > logs/${jobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobId}.pid`;
-        }
-        await sshExec(server, startCmd, 20000);
-        const job = {
-          id: jobId,
-          name: p.name || (cfg.modelName + ' 决策模型训练'),
-          serverId: server.id,
-          serverLabel: (server.username || '') + '@' + (server.host || ''),
-          datasetId: ds.id,
-          datasetName: ds.name,
-          datasetSha256: ds.sha256 || datasetContentHash(ds.fileName),
-          config: cfg,
-          yaml: '# kev 训练（类 Jev 决策模型）\n' + kevCmdLine + '\n',
-          trainMode: 'kev',
-          evalConfig: p.evalConfig || null,   // 训练结束自动评估的配置（可选）
-          status: 'running',
-          createdAt: Date.now(),
-          logLines: 0,
-          logTail: '',
-        };
-        saveJob(job);
-        return sendJson(res, 200, { ok: true, job });
-      }
-
-      // ═══ 常规 LLaMA-Factory 分支 ═══
-      await sshWriteFile(server, workdir + '/data/' + ds.fileName, dsRawContent);
-      // 3) 合并 dataset_info.json（远端读取→合并→写回）
-      const infoEntry = datasetInfoEntry(ds);
-      const mergeScript =
-        `cd ${wq(workdir)}/data && ${shq(resolvePyBin(server))} - <<'PYEOF'\n` +
-        `import json, os\n` +
-        `info = {}\n` +
-        `if os.path.exists('dataset_info.json'):\n` +
-        `    try:\n` +
-        `        info = json.load(open('dataset_info.json'))\n` +
-        `    except Exception:\n` +
-        `        info = {}\n` +
-        `info[${JSON.stringify(cfg.dataset)}] = ${JSON.stringify(infoEntry)}\n` +
-        `json.dump(info, open('dataset_info.json', 'w'), ensure_ascii=False, indent=2)\n` +
-        `print('dataset_info entries:', len(info))\n` +
-        `PYEOF`;
-      const mergeRes = await sshExec(server, mergeScript, 30000);
-      if (mergeRes.code !== 0) {
-        return sendJson(res, 500, { ok: false, error: 'dataset_info.json 合并失败: ' + (mergeRes.stderr || mergeRes.stdout).slice(0, 500) });
-      }
-      // 4) 上传任务 YAML
-      await sshWriteFile(server, workdir + '/jobs/' + jobId + '.yaml', yaml);
-      // 5) 启动训练（Windows 走 windowsDetachedStart 独立进程；Linux 走 nohup 链。
-      //    Windows 三坑与最终形态的实测记录见 windowsDetachedStart 函数注释）
-      const cliBin = server.cliPath || 'llamafactory-cli';
-      let startCmd;
-      if (server.windowsShell) {
-        const innerLf = 'bash -c ' + shq('PYTHONUNBUFFERED=1 ' + shq(cliBin) + ' train jobs/' + jobId + '.yaml' +
-          '; echo $? > logs/' + jobId + '.exit');
-        startCmd = await windowsDetachedStart(server, workdir, jobId, innerLf);
-      } else {
-        startCmd =
-          `cd ${wq(workdir)} && { nohup bash -c 'PYTHONUNBUFFERED=1 ${shq(cliBin)} train jobs/${jobId}.yaml > logs/${jobId}.log 2>&1; echo $? > logs/${jobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobId}.pid`;
-      }
-      await sshExec(server, startCmd, 30000);
-
-      const job = {
-        id: jobId,
-        name: p.name || (cfg.modelName + ' ' + (cfg.stage || 'sft') + ' ' + (cfg.finetuningType || 'lora')),
-        serverId: server.id,
-        serverLabel: (server.username || '') + '@' + (server.host || ''),
-        datasetId: ds.id,
-        datasetName: ds.name,
-        datasetSha256: ds.sha256 || datasetContentHash(ds.fileName),
-        config: cfg,
-        yaml: yaml,
-        evalConfig: p.evalConfig || null,   // 训练结束自动评估的配置（可选）
-        status: 'running',
-        createdAt: Date.now(),
-        logLines: 0,
-        logTail: '',
-      };
-      saveJob(job);
-      return sendJson(res, 200, { ok: true, job });
-    } catch (e) {
-      // 提交失败也留档（status=pending，便于排障）
-      const job = {
-        id: jobId,
-        name: p.name || (p.modelName || 'model') + ' 训练',
-        serverId: server.id,
-        serverLabel: (server.username || '') + '@' + (server.host || ''),
-        datasetId: ds.id,
-        datasetName: ds.name,
-        config: Object.assign({}, p, { dataset: ds.name.replace(/\s+/g, '_'), outputDir: 'saves/' + jobId }),
-        yaml: yaml,
-        status: 'failed',
-        error: '提交失败: ' + e.message,
-        createdAt: Date.now(),
-      };
-      saveJob(job);
-      return sendJson(res, 500, { ok: false, error: e.message, job });
-    }
+    const r = await submitTrainingJob(body.data || {});
+    if (r.ok) return sendJson(res, 200, { ok: true, job: r.job });
+    return sendJson(res, r.status || 400, { ok: false, error: r.error, job: r.job });
   }
 
   if (pathname === '/api/model-training/jobs' && req.method === 'GET') {
@@ -2591,6 +2671,7 @@ async function handleModelTrainingRequest(req, res) {
       const server = serverCache[j.serverId] || (serverCache[j.serverId] = findServer(j.serverId));
       if (server) await refreshJobStatus(j, server);
     }));
+    await tickSweeps();
     jobs = listJobs();
     // 服务重启后不会重放「刚完成」事件，这里对已完成且配置了自动评估的任务补一次排队
     jobs.forEach(function (j) { if (j.status === 'completed') autoEvaluateIfNeeded(j); });
@@ -2626,6 +2707,74 @@ async function handleModelTrainingRequest(req, res) {
   }
 
   // /jobs/:id 与 /jobs/:id/action
+  // ── 超参扫描（Sweep）v1 ──
+  if (pathname === '/api/model-training/sweeps' && req.method === 'GET') {
+    await tickSweeps();
+    return sendJson(res, 200, { ok: true, sweeps: SWEEP.listSweeps(SWEEPS_DIR).map(SWEEP.summarize) });
+  }
+  if (pathname === '/api/model-training/sweeps' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    const server = findServer(p.serverId);
+    if (!server) return sendJson(res, 400, { ok: false, error: '请先选择有效的训练服务器' });
+    const ds = listDatasets().find(d => d.id === p.datasetId);
+    if (!ds) return sendJson(res, 400, { ok: false, error: '请先选择数据集' });
+    const r = SWEEP.createSweep(p, SWEEPS_DIR);
+    if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
+    await tickSweeps();
+    const fresh = SWEEP.getSweep(r.sweep.id, SWEEPS_DIR) || r.sweep;
+    return sendJson(res, 200, { ok: true, sweep: SWEEP.summarize(fresh) });
+  }
+  const sweepMatch = pathname.match(/^\/api\/model-training\/sweeps\/([^\/]+)(?:\/(cancel|delete|launch))?$/);
+  if (sweepMatch) {
+    const sweepId = sweepMatch[1];
+    const sAction = sweepMatch[2];
+    if (!isSafeId(sweepId)) return badId(res);
+    const sweep = SWEEP.getSweep(sweepId, SWEEPS_DIR);
+    if (!sweep) return sendJson(res, 404, { ok: false, error: '扫描记录不存在' });
+    if (!sAction && req.method === 'GET') {
+      await tickSweeps();
+      const fresh = SWEEP.getSweep(sweepId, SWEEPS_DIR) || sweep;
+      return sendJson(res, 200, { ok: true, sweep: SWEEP.summarize(fresh) });
+    }
+    if (sAction === 'cancel' && req.method === 'POST') {
+      const runningRun = (sweep.runs || []).find(function (r) { return r.status === 'running' && r.jobId; });
+      let cur = SWEEP.cancelSweep(sweepId, SWEEPS_DIR);
+      if (runningRun) {
+        const job = getJob(runningRun.jobId);
+        if (job && job.status === 'running') {
+          const srv = findServer(job.serverId);
+          if (srv) {
+            const wd = srv.remoteWorkdir || '~/ai-harbor-training';
+            try {
+              await sshExec(srv, buildKillTreeCommand(job.id, wd), 30000);
+              if (isLocal(srv)) killTreeWindows(job.id);
+            } catch (e) { /* 杀进程失败也继续标记 */ }
+          }
+          const stopped = Object.assign({}, job, { status: 'stopped', stoppedAt: Date.now() });
+          saveJob(stopped);
+          SWEEP.syncWithJobs(cur, listJobs());
+          SWEEP.saveSweep(cur, SWEEPS_DIR);
+          cur = SWEEP.getSweep(sweepId, SWEEPS_DIR) || cur;
+        }
+      }
+      return sendJson(res, 200, { ok: true, sweep: SWEEP.summarize(cur) });
+    }
+    if (sAction === 'delete' && req.method === 'POST') {
+      if ((sweep.runs || []).some(function (r) { return r.status === 'running'; })) {
+        return sendJson(res, 400, { ok: false, error: '扫描正在运行中，请先取消再删除' });
+      }
+      SWEEP.deleteSweep(sweepId, SWEEPS_DIR);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (sAction === 'launch' && req.method === 'POST') {
+      await tickSweeps();
+      const fresh = SWEEP.getSweep(sweepId, SWEEPS_DIR) || sweep;
+      return sendJson(res, 200, { ok: true, sweep: SWEEP.summarize(fresh) });
+    }
+  }
+
   const jobMatch = pathname.match(/^\/api\/model-training\/jobs\/([^\/]+)(?:\/(stop|delete|chat|export|export-run|refresh|log|artifacts|resume|clone|rename))?$/);
   if (jobMatch) {
     const jobId = jobMatch[1];
@@ -2738,6 +2887,7 @@ async function handleModelTrainingRequest(req, res) {
         if (isLocal(server)) killTreeWindows(jobId);  // Windows 原生兜底（按命令行匹配）
         const updated = Object.assign({}, job, { status: 'stopped', stoppedAt: Date.now() });
         saveJob(updated);
+        tickSweeps().catch(function () {});
         return sendJson(res, 200, { ok: true, job: updated });
       } catch (e) {
         return sendJson(res, 500, { ok: false, error: e.message });

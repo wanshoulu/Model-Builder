@@ -139,3 +139,12 @@
 - **部署模板**：新增 `docs/deploy-templates.md`（nginx / Caddy HTTPS 反代、systemd 备份与恢复命令）。
 - **测试**：新增 `tests/tokens.test.js` 10 项（模块创建/校验/吊销；真实服务下 viewer/member/admin 令牌权限边界、吊销后 401、审计记录 `token:ci`、主令牌不受限）；本机全量见下方。
 - 剩余未做：多用户账号（独立用户名/密码/角色）、2FA/SSO、按用户配额、令牌过期策略。
+
+### P1 超参扫描（已完成 v1：Sweep）
+- **模块**：新增 `routes/sweep.js`（无新依赖，`data/model-training/sweeps/<id>.json`）。参数空间用文本声明：每行 `key=v1,v2,...` 或 `key=min:max:steps`（支持 `#` 注释），可扫描 `learningRate / epochs / loraRank / batchSize / gradAccum / cutoffLen / weightDecay / warmupRatio / loraDropout / loraAlpha / rlcdSteps / rlcdLr / rlcdGroupSize`，范围与主任务后端硬校验一致（最多 8 维、每维最多 16 值、单次最多 24 run）。
+- **展开算法**：`grid` 笛卡尔积（超过上限时等距抽样，覆盖两端），`random` 用 mulberry32 按 seed 确定性去重抽样；基础配置走白名单（`BASE_FIELDS`），避免任意字段进入子任务。
+- **调度**：`routes/model-training.js` 把原 `POST /jobs` 提交逻辑抽为 `submitTrainingJob()`；`tickSweeps()` 在 `GET /jobs`、`GET /sweeps`、取消/启动接口时触发（带防重入锁），按「同一服务器同时只跑一个训练任务」的既有 GPU 并发锁依次提交 pending run（先落 run=running 再提交，409 回 pending）；任务 `refreshJobStatus` 对账后 `syncWithJobs` 把 job 状态映射回 run，全部终态时 sweep 置 completed。
+- **接口**：`GET/POST /api/model-training/sweeps`、`GET /sweeps/:id`、`POST /sweeps/:id/cancel`（取消并杀掉当前运行中的子任务）、`POST /sweeps/:id/delete`、`POST /sweeps/:id/launch`。
+- **前端**：`view-models` 新增「超参扫描 Sweep」面板（`#sweepList`、`#sweepModal`）：名称、服务器/数据集下拉、基座模型、模板、阶段/训练方法、参数空间 textarea（占位示例含注释与 `min:max:steps`）、grid/random、maxRuns/seed；卡片显示状态、进度 `done/total`、每个 run 的参数/状态/查看任务跳转/错误摘要，支持开始下一次、取消、删除；有进行中扫描时 5 秒轮询。
+- **测试**：新增 `tests/sweep.test.js` 19 项（模块解析/校验/展开/落盘/同步/取消/删除 + 真实服务未鉴权 401、400 校验、创建本地服务器与数据集后自动提交 grid 两个 run、轮询至全部失败 completed、cancel 后不再启动、delete 后 404）；本机全量 340 passed, 0 failed（20 套件）。
+- 剩余未做：贝叶斯/进化等更高级搜索策略、多 agent 并行、暂停/续跑、按指标最优值自动早停/剪枝、与实验报告联动的最优 run 高亮。
