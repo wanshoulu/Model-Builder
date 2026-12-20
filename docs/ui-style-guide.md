@@ -1,11 +1,11 @@
-# Model-Builder 前端统一设计规范
+# Model-Builder 前端统一设计规范（v2「Ink & Indigo Console」）
 
 适用范围：`tools/model-training.html`（主工作台）与 `tools/login.html`（登录页）。
 两者共用同一套设计令牌与组件语言，新增界面或改动现有界面时以此文档为准。
 
 ## 1. 设计原则
 
-1. **工具型界面，克制优先**：浅色中性底（`--bg`）+ 白色卡片（`--card`），只用一种主强调色（`--blue`）。状态语义色仅用于状态本身（成功绿 / 警告琥珀 / 错误红 / 合成紫）。
+1. **工具型界面，克制优先**：整体为「深色导航侧栏 + 浅色工作区」：深色侧栏（`--side-bg` `#0c1222`，宽 228px）承载品牌、视图导航与环境脚注；工作区为中浅灰底（`--bg` `#f4f5f7`）+ 白色卡片（`--card`），只用一种主强调色（靛蓝 `--blue` `#4f46e5`）。状态语义色仅用于状态本身（成功绿 / 警告琥珀 / 错误红 / 合成紫）。
 2. **一个组件只有一种写法**：样式集中在 `<style>` 中的类，不新增内联颜色/渐变；需要状态色时用语义类（`.note-err`、`.tag-green`、`.btn-danger` 等）。
 3. **图标统一**：全部使用内联 SVG sprite（`<svg class="ic"><use href="#i-xxx"/></svg>`），禁止 emoji 充当图标、禁止引入外部图标库/字体（离线可用）。
 4. **可键盘操作、可读屏**：所有可点击元素必须是原生 `button`/`a` 或有 `role`+`tabindex`+键处理；弹窗带 `role="dialog" aria-modal="true"` 与标题 id；Esc 关闭、Tab 循环、关闭后焦点归位。
@@ -15,24 +15,25 @@
 
 | 类别 | 变量 | 值 | 用途 |
 |---|---|---|---|
-| 背景 | `--bg` | `#f6f7f9` | 页面底色 |
+| 背景 | `--bg` | `#f4f5f7` | 工作区底色 |
 | | `--card` | `#ffffff` | 卡片/弹窗/输入框底 |
-| | `--soft` | `#f3f5f8` | 次级底（表头、分组头、灰底块） |
+| | `--soft` | `#f6f7f9` | 次级底（表头、分组头、灰底块） |
 | | `--hover` | `#f8fafc` | 悬浮行 |
+| 侧栏 | `--side-bg` / `--side-line` / `--side-hover` / `--side-active` / `--side-w` | `#0c1222` / `rgba(148,163,184,.14)` / `rgba(148,163,184,.08)` / `rgba(99,102,241,.16)` / `228px` | 深色导航侧栏 |
 | 边框 | `--border` | `#e4e7ec` | 常规边框 |
 | | `--border2` | `#cfd5df` | 输入框/按钮描边、虚线框 |
-| 文字 | `--ink` | `#172033` | 主文字 |
+| 文字 | `--ink` | `#0f172a` | 主文字（`#e2e8f0` 用于深色侧栏） |
 | | `--text2` | `#475467` | 次级文字 |
 | | `--text3` | `#667085` | 提示、元信息 |
-| 主色 | `--blue` / `--blue2` | `#2f6fed` / `#2453c4` | 主按钮、链接、选中态 |
-| | `--blue-soft` / `--blue-line` | `#eef3ff` / `#cddbff` | 选中背景 / 描边 |
-| 语义 | `--green` `--green-soft` `--green-line` | `#0b7a55` `#e9f7f0` `#b8dfc0` | 成功、完成、已通过 |
-| | `--amber` `--amber-soft` `--amber-line` `--amber-ink` | `#a15c00` `#fff6e5` `#f0d8a8` `#8a5300` | 警告、提示 |
-| | `--red` `--red-soft` `--red-line` `--red-ink` | `#c22b2b` `#fdf0f0` `#f0c6c6` `#8a1f1f` | 错误、危险操作 |
-| | `--violet` `--violet-soft` | `#6741d9` `#f3efff` | 合成/偏好等非告警分类标签 |
+| 主色 | `--blue` / `--blue2` | `#4f46e5` / `#4338ca` | 主按钮、链接、选中态（靛蓝） |
+| | `--blue-soft` / `--blue-line` | `#eef2ff` / `#c7d2fe` | 选中背景 / 描边 |
+| 语义 | `--green` `--green-soft` `--green-line` | `#047857` `#ecfdf5` `#a7f3d0` | 成功、完成、已通过 |
+| | `--amber` `--amber-soft` `--amber-line` `--amber-ink` | `#b45309` `#fffbeb` `#fde68a` `#92400e` | 警告、提示 |
+| | `--red` `--red-soft` `--red-line` `--red-ink` | `#dc2626` `#fef2f2` `#fecaca` `#991b1b` | 错误、危险操作 |
+| | `--violet` `--violet-soft` `--violet-ink` | `#6d28d9` `#f5f3ff` `#4c1d95` | 合成/偏好等非告警分类标签 |
 | 圆角 | `--radius-sm` / `--radius` / `--radius-md` / `--radius-lg` | `6 / 8 / 10 / 12px` | 小标签 / 控件 / 卡片 / 弹窗 |
-| 阴影 | `--shadow-sm` `--shadow-md` `--shadow-lg` | — | 轻浮层 / 卡片 / 弹窗 |
-| 焦点 | `--focus-ring` | `0 0 0 3px rgba(47,111,237,.28)` | `:focus-visible` 统一焦点环 |
+| 阴影 | `--shadow-sm` `--shadow-md` `--shadow-lg` | — | 轻浮层 / 卡片 / 弹窗（主按钮带淡靛蓝投影） |
+| 焦点 | `--focus-ring` | `0 0 0 3px rgba(79,70,229,.22)` | `:focus-visible` 统一焦点环 |
 | 字体 | `--font-ui` | PingFang SC / Microsoft YaHei / Segoe UI | 界面文字 |
 | | `--mono` | Consolas / Menlo / monospace | 代码、JSON、YAML |
 | 尺寸 | `--control-h` | `34px` | 按钮/输入框统一高度（弹窗与表单内一致） |
@@ -41,21 +42,23 @@
 
 ## 3. 排版与间距
 
-- 页面主标题 15–18px / 700；卡片标题 13.5–14px / 700；正文 13px；辅助与表格 11.5–12.5px。
-- 间距使用 4 的倍数：4 / 8 / 12 / 16 / 20 / 24。卡片内边距 16px，弹窗 20px，页面主体左右 24px（≤640px 时 12px）。
+- 页面主标题用 `.page-head` 内 `.page-title` 21px / 700（旧版 15px 已废弃）；卡片标题 13.5–14px / 700；正文 13px；辅助与表格 11.5–12.5px。**最小字号 11px**，不再使用 10px / 10.5px。
+- 间距使用 4 的倍数：4 / 8 / 12 / 16 / 20 / 24。卡片（`.panel`）内边距 20px 22px，弹窗 20px，页面主体 `.wrap` 最大宽 1280px、左右 32px（≤640px 时 16px）。
 - 行高正文 1.5，提示 1.5–1.7。
 - 数字/指标用 `font-variant-numeric: tabular-nums`，避免跳动。
+- 指标条（`.stat-strip` + `.stat-cell`）：label 在上、数字在下（`.stat-num` 22px / 700），分段呈现，不用独立彩色卡片（旧版 `.stat-card` / `.hero` 已移除）。
+- 顶栏（`.topbar`）52px 高，显示面包屑 `工作台 / #topViewTitle` 与环境徽标（`.env-chip`）；视图标题由 `switchView` 同步写入 `#topViewTitle` 与 `document.title`。
 
 ## 4. 组件规范与类名
 
 ### 4.1 按钮 `.btn`
 - 变体：`.btn-primary`（主操作，每屏一主）、`.btn-ghost`（次操作/描边）、`.btn-danger`（删除/停止）。
-- 尺寸：默认 34px；`.btn-sm` 28px。图标写在文字前：`<svg class="ic ic-sm">…</svg>文字`，按钮内 `display:inline-flex; gap:6px`。
+- 尺寸：默认 34px（`--control-h`）；`.btn-sm` 28px。图标写在文字前：`<svg class="ic ic-sm">…</svg>文字`，按钮内 `display:inline-flex; gap:6px`。主按钮 `.btn-primary` 带靛蓝投影，悬浮加深为 `--blue2`。
 - 禁用：`disabled` 置灰且不响应；异步操作可设 `aria-busy="true"`（内置 spinner）并改文案为「提交中…」。
 - 纯图标按钮必须带 `aria-label` 与 `title`。
 
 ### 4.2 表单 `.field`
-- 结构：`<div class="field"><label for="x">标签</label><input id="x"><div class="hint">说明</div></div>`；必填用 `<span class="req">*</span>`。
+- 结构：`<div class="field"><label for="x">标签</label><input id="x"><div class="hint">说明</div></div>`；必填用 `<span class="req">*</span>`。内联脚本的 `labelizeFields()` 会在启动时为 `.field` 内未关联的 `<label>` 自动补 `for`（单控件）或 `aria-label`（多控件按 `title`/序号区分）。
 - 输入框高度 34px、圆角 8px、边框 `--border2`，聚焦显示 `--focus-ring`；错误用 `.hint` 文案 + `aria-invalid="true"`。
 - `.hint` 可独立使用（弹窗说明、区块副标题），字号 11.5px 颜色 `--text3`。
 - 分组标题用 `.cfg-group` / `.cfg-group-head`（可折叠，`aria-expanded`，支持 Enter/Space）；分组编号用 `.cfg-group-num`。
@@ -95,8 +98,20 @@
 ### 4.8 提示条 Toast
 `toast(msg, 'ok'|'err')` 生成 `.toast-item`，`#toast` 容器 `role="status" aria-live="polite"`；失败文案可直接传中文短句，不加符号。
 
-### 4.9 视图导航（标签页）
+### 4.9 视图导航（左侧栏）
 `.view-tab` 带 `role="tab"`、`aria-selected`、`aria-controls`、roving `tabindex`；容器 `role="tablist"`；支持左右方向键切换；对应面板 `role="tabpanel"`。
+左侧栏顶部为品牌块 `.side-brand`（方形渐变标记 + 「模型训练工作台 / Model Builder Console」），视图导航为纵向列表（激活项左侧竖条 + `.side-active` 底），底部 `.side-foot` 显示引擎与返回 AI Harbor 链接。≤900px 时侧栏折叠为横向顶栏，`.view-nav` 横向滚动。
+
+### 4.10 工作台布局骨架
+```
+div.shell
+├─ aside.sidebar（.side-brand / .side-label / .view-nav / .side-foot）
+└─ div.main
+   ├─ header.topbar（面包屑 + .env-chip）
+   └─ div.wrap（.page-head → 各视图内容）
+```
+- 各视图首行统一用 `.page-head`（`.page-title` + `.page-sub` + `.page-actions`）。
+- 响应式断点：1240px（指标条收窄）、1120px、900px（侧栏转横向顶栏）、640px（手机）。
 
 ## 5. 图标系统
 
@@ -126,7 +141,8 @@
 ## 8. 登录页（tools/login.html）
 
 - 同一套令牌（`:root` 复制值保持一致，改令牌时两处同步）。
-- 浅色底、居中卡片（最大 380px）、蓝色方形品牌标记（内联 SVG，非 emoji）、错误提示使用 `.msg.err` 红底描边并 `role="status" aria-live="polite"`。
+- ≥860px 为左右分栏：左侧深色品牌面板（点阵底纹 + 径向渐变光晕、方形渐变品牌标记、大标题「把模型训练，变成一条可观测的流水线。」、三条带线性 SVG 图标的能力点、底部产品脚注）；右侧为浅灰底上的白色登录卡（最大 380px，`--shadow-md`）；≤860px 隐藏左侧文案，仅保留品牌行，卡片去阴影。
+- 表单字段均带 `label for`；错误提示使用 `.msg.err` 红底描边并 `role="status" aria-live="polite"`；按钮内置 `.spinner`，`aria-busy` 控制显隐。
 - 提交按钮带 spinner（`aria-busy`），失败后恢复焦点到密码框。
 - `?next=` 仅允许站内绝对路径 `/...`。
 
@@ -134,4 +150,5 @@
 
 1. `node --check` 抽出内联脚本做语法检查。
 2. `npm test`（项目测试套件全量通过）。
-3. 用浏览器（Edge/Chrome headless）截图检查主页面与登录页在 1280px 与 375px 宽度下的布局。
+3. 用 Edge headless（CDP，`http://127.0.0.1:<port>/json/new`）在 1440px 与 375px 下检查：无横向溢出；无 <11px 的文字；所有可见输入/选择框有标签；可点击控件高度 ≥24px；无 emoji 图标。登录页 1440/375 与主工作台均应通过。
+4. 截图人工目视检查布局（`msedge --headless=new --screenshot=... --window-size=...`）。

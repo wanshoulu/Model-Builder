@@ -5,34 +5,34 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>登录 - 模型训练工作台</title>
 <style>
-  /* 与 model-training.html 共用同一套设计令牌（详见 docs/ui-style-guide.md） */
+  /* 与 model-training.html 共用同一套设计令牌 v2「Ink & Indigo Console」（详见 docs/ui-style-guide.md） */
   :root {
-    --bg: #f6f7f9;
+    --bg: #f4f5f7;
     --card: #ffffff;
-    --soft: #f3f5f8;
-    --hover: #f8fafc;
+    --soft: #f6f7f9;
     --border: #e4e7ec;
-    --border2: #cfd5df;
-    --ink: #172033;
+    --border2: #d0d5dd;
+    --ink: #0f172a;
     --text2: #475467;
     --text3: #667085;
-    --blue: #2f6fed;
-    --blue2: #2453c4;
-    --blue-soft: #eef3ff;
-    --blue-line: #cddbff;
-    --green: #0b7a55;
-    --green-soft: #e9f7f0;
-    --red: #c22b2b;
-    --red-soft: #fdf0f0;
-    --red-line: #f0c6c6;
+    --blue: #4f46e5;
+    --blue2: #4338ca;
+    --blue-soft: #eef2ff;
+    --blue-line: #c7d2fe;
+    --green: #047857;
+    --green-soft: #ecfdf5;
+    --red: #dc2626;
+    --red-soft: #fef2f2;
+    --red-line: #fecaca;
     --radius-sm: 6px;
     --radius: 8px;
     --radius-md: 10px;
     --radius-lg: 12px;
-    --shadow-sm: 0 1px 2px rgba(16, 24, 40, .06);
-    --shadow-md: 0 8px 24px rgba(16, 24, 40, .08);
-    --focus-ring: 0 0 0 3px rgba(47, 111, 237, .28);
-    --font-ui: "PingFang SC", "Microsoft YaHei", -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
+    --shadow-md: 0 10px 30px rgba(15, 23, 42, .10);
+    --focus-ring: 0 0 0 3px rgba(79, 70, 229, .22);
+    --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    --side-bg: #0c1222;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; }
@@ -40,45 +40,91 @@
     font-family: var(--font-ui);
     background: var(--bg);
     color: var(--ink);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    min-height: 100vh;
     -webkit-font-smoothing: antialiased;
   }
-  .wrap { width: 380px; max-width: calc(100vw - 32px); }
-  .brand {
+  .auth { display: grid; grid-template-columns: minmax(380px, 46%) 1fr; min-height: 100vh; }
+
+  /* ── 左侧品牌面板 ── */
+  .auth-brand {
+    position: relative;
+    overflow: hidden;
+    background: var(--side-bg);
+    color: #e2e8f0;
     display: flex;
-    align-items: center;
-    gap: 10px;
-    justify-content: center;
-    margin-bottom: 18px;
+    flex-direction: column;
+    padding: 40px 48px 32px;
   }
-  .brand .mark {
-    width: 34px; height: 34px;
-    border-radius: var(--radius);
-    background: var(--blue-soft);
-    border: 1px solid var(--blue-line);
-    color: var(--blue2);
+  .auth-brand::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image: radial-gradient(rgba(148, 163, 184, .16) 1px, transparent 1px);
+    background-size: 22px 22px;
+    opacity: .5;
+    pointer-events: none;
+  }
+  .auth-brand::after {
+    content: "";
+    position: absolute;
+    width: 440px;
+    height: 440px;
+    right: -170px;
+    top: -150px;
+    border-radius: 50%;
+    background: radial-gradient(closest-side, rgba(99, 102, 241, .42), transparent);
+    pointer-events: none;
+  }
+  .auth-brand > * { position: relative; z-index: 1; }
+  .brand-row { display: flex; align-items: center; gap: 11px; }
+  .brand-row .mark {
+    width: 36px; height: 36px;
+    border-radius: 9px;
+    background: linear-gradient(140deg, #6366f1, #22d3ee);
+    color: #fff;
     display: inline-flex; align-items: center; justify-content: center;
+    box-shadow: 0 6px 18px rgba(79, 70, 229, .4);
+    flex: none;
   }
-  .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: .2px; }
-  .brand h1 + p { display: none; }
+  .brand-row .name { font-size: 15px; font-weight: 700; color: #fff; letter-spacing: -.01em; line-height: 1.2; }
+  .brand-row .name small { display: block; font-size: 10.5px; font-weight: 500; color: #8b98ad; letter-spacing: 0; margin-top: 2px; }
+  .brand-copy { margin-top: auto; padding-top: 48px; }
+  .brand-copy .kicker { font-size: 11.5px; color: #a5b4fc; font-weight: 600; letter-spacing: .06em; margin-bottom: 14px; }
+  .brand-copy h1 { font-size: 32px; line-height: 1.28; font-weight: 700; letter-spacing: -.02em; color: #fff; }
+  .brand-copy h1 em { font-style: normal; color: #a5b4fc; }
+  .brand-copy .lead { font-size: 13.5px; line-height: 1.8; color: #9fb0c7; margin-top: 16px; max-width: 400px; }
+  .brand-points { list-style: none; margin: 30px 0 0; display: flex; flex-direction: column; gap: 14px; }
+  .brand-points li { display: flex; align-items: flex-start; gap: 12px; }
+  .brand-points .pt-ic {
+    width: 30px; height: 30px;
+    border-radius: 8px;
+    background: rgba(148, 163, 184, .10);
+    border: 1px solid rgba(148, 163, 184, .16);
+    color: #a5b4fc;
+    display: inline-flex; align-items: center; justify-content: center;
+    flex: none;
+  }
+  .brand-points b { display: block; font-size: 12.5px; font-weight: 600; color: #e2e8f0; }
+  .brand-points span { display: block; font-size: 11.5px; color: #8b98ad; margin-top: 2px; line-height: 1.55; }
+  .brand-foot { margin-top: auto; padding-top: 32px; font-size: 11px; color: #64748b; font-family: var(--mono); }
+
+  /* ── 右侧表单区 ── */
+  .auth-form { display: flex; align-items: center; justify-content: center; padding: 40px 24px; background: var(--bg); }
+  .form-wrap { width: 100%; max-width: 380px; }
   .card {
     background: var(--card);
     border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 26px 24px 22px;
+    border-radius: 14px;
+    padding: 28px 26px 24px;
     box-shadow: var(--shadow-md);
   }
-  .card-head { margin-bottom: 18px; }
-  .card-head h2 { font-size: 15px; font-weight: 700; }
-  .card-head p { font-size: 12px; color: var(--text3); margin-top: 4px; }
+  .card-head { margin-bottom: 20px; }
+  .card-head h2 { font-size: 19px; font-weight: 700; letter-spacing: -.01em; }
+  .card-head p { font-size: 12.5px; color: var(--text3); margin-top: 5px; }
   .field { margin-bottom: 14px; }
   label { display: block; font-size: 12px; color: var(--text2); font-weight: 600; margin-bottom: 6px; }
   input {
     width: 100%;
-    height: 36px;
+    height: 38px;
     padding: 0 11px;
     font-size: 13.5px;
     font-family: inherit;
@@ -94,7 +140,7 @@
   input:focus { border-color: var(--blue); box-shadow: var(--focus-ring); }
   button {
     width: 100%;
-    height: 36px;
+    height: 38px;
     margin-top: 4px;
     font-size: 13.5px;
     font-weight: 600;
@@ -104,7 +150,7 @@
     border: 1px solid var(--blue);
     border-radius: var(--radius);
     cursor: pointer;
-    transition: background-color .15s, border-color .15s;
+    transition: background-color .15s, border-color .15s, box-shadow .15s;
     display: inline-flex; align-items: center; justify-content: center; gap: 8px;
   }
   button:hover { background: var(--blue2); border-color: var(--blue2); }
@@ -112,7 +158,7 @@
   button:disabled { opacity: .65; cursor: not-allowed; }
   .spinner {
     width: 14px; height: 14px; border-radius: 50%;
-    border: 2px solid rgba(255,255,255,.45);
+    border: 2px solid rgba(255, 255, 255, .45);
     border-top-color: #fff;
     display: none;
     animation: spin .7s linear infinite;
@@ -143,39 +189,76 @@
     color: var(--text3);
     line-height: 1.7;
   }
+  .form-note { margin-top: 14px; text-align: center; font-size: 11px; color: var(--text3); line-height: 1.6; }
+
+  @media (max-width: 860px) {
+    .auth { grid-template-columns: 1fr; }
+    .auth-brand { padding: 22px 22px 20px; }
+    .brand-copy, .brand-points, .brand-foot { display: none; }
+    .auth-form { padding: 28px 16px 40px; align-items: flex-start; }
+    .card { box-shadow: none; padding: 24px 20px 20px; }
+  }
   @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 </style>
 </head>
 <body>
-  <main class="wrap">
-    <div class="brand">
-      <span class="mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6M9 13h6M9 17h3"/></svg>
-      </span>
-      <h1>模型训练工作台</h1>
-    </div>
-    <div class="card">
-      <div class="card-head">
-        <h2>登录</h2>
-        <p>LLaMA-Factory 远程训练控制台</p>
+  <main class="auth">
+    <section class="auth-brand" aria-label="产品介绍">
+      <div class="brand-row">
+        <span class="mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6M9 13h6M9 17h3"/></svg>
+        </span>
+        <span class="name">Model Builder<small>模型训练工作台</small></span>
       </div>
-      <form id="f">
-        <div class="field">
-          <label for="username">用户名</label>
-          <input id="username" type="text" autocomplete="username" placeholder="请输入用户名" autofocus>
-        </div>
-        <div class="field">
-          <label for="password">密码</label>
-          <input id="password" type="password" autocomplete="current-password" placeholder="请输入密码">
-        </div>
-        <button id="btn" type="submit"><span class="spinner" aria-hidden="true"></span><span id="btnText">登录</span></button>
-      </form>
-      <div class="msg" id="msg" role="status" aria-live="polite"></div>
-      <div class="hint">
-        账号密码由服务器配置（MT_USERNAME / MT_PASSWORD）。<br>
-        登录一次后 180 天内免登。
+      <div class="brand-copy">
+        <div class="kicker">LLaMA-Factory 远程训练控制台</div>
+        <h1>把模型训练，<br>变成一条<em>可观测</em>的流水线。</h1>
+        <p class="lead">任务编排、数据集质检、远端 GPU 执行与实验对比分析，收拢在同一个工作台。</p>
       </div>
-    </div>
+      <ul class="brand-points">
+        <li>
+          <span class="pt-ic" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><path d="M6 7h.01M6 17h.01"/></svg></span>
+          <div><b>任务编排</b><span>配置 → 预检 → 提交，日志、进度与断点续训集中查看</span></div>
+        </li>
+        <li>
+          <span class="pt-ic" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span>
+          <div><b>数据集治理</b><span>布局嗅探、格式转换、七段质检漏斗与自动合成</span></div>
+        </li>
+        <li>
+          <span class="pt-ic" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M18 20V10M12 20V4M6 20v-6"/></svg></span>
+          <div><b>实验对比报告</b><span>多任务聚合、显著性检验与可追溯的指标记录</span></div>
+        </li>
+      </ul>
+      <div class="brand-foot">Model Builder · AI Harbor Training</div>
+    </section>
+
+    <section class="auth-form" aria-label="登录">
+      <div class="form-wrap">
+        <div class="card">
+          <div class="card-head">
+            <h2>登录工作台</h2>
+            <p>使用管理员账号进入模型训练控制台</p>
+          </div>
+          <form id="f">
+            <div class="field">
+              <label for="username">用户名</label>
+              <input id="username" type="text" autocomplete="username" placeholder="请输入用户名" autofocus>
+            </div>
+            <div class="field">
+              <label for="password">密码</label>
+              <input id="password" type="password" autocomplete="current-password" placeholder="请输入密码">
+            </div>
+            <button id="btn" type="submit"><span class="spinner" aria-hidden="true"></span><span id="btnText">登录</span></button>
+          </form>
+          <div class="msg" id="msg" role="status" aria-live="polite"></div>
+          <div class="hint">
+            账号密码由服务器配置（MT_USERNAME / MT_PASSWORD）。<br>
+            登录一次后 180 天内免登。
+          </div>
+        </div>
+        <div class="form-note">登录态以 HttpOnly Cookie 保存，仅本工作台使用</div>
+      </div>
+    </section>
   </main>
 <script>
 (function () {
