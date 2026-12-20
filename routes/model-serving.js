@@ -19,6 +19,7 @@
 
 const crypto = require('node:crypto');
 const STORE = require('./json-store');
+const NOTIFY = require('./notify');
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const ENGINES = ['vllm', 'llamacpp', 'external'];
@@ -289,6 +290,9 @@ async function refreshService(opts) {
       next.error = '健康探测失败：' + (probe.error || '无法连接');
     }
     saveService(servicesFile, next);
+    if (next.status === 'failed' && svc.status !== 'failed') {
+      notifyServiceFailed(next);
+    }
     return next;
   }
   if (svc.status !== 'starting' && svc.status !== 'running') return svc;
@@ -345,7 +349,18 @@ async function refreshService(opts) {
     }
   }
   saveService(servicesFile, next);
+  if (next.status === 'failed' && svc.status !== 'failed') {
+    notifyServiceFailed(next);
+  }
   return next;
+}
+
+function notifyServiceFailed(svc) {
+  try {
+    NOTIFY.emit('service.failed', {
+      serviceId: svc.id, name: svc.name, engine: svc.engine, error: svc.error || '未知错误',
+    }).catch(function () {});
+  } catch (e) { /* 通知失败不影响状态对账 */ }
 }
 
 function newServiceRecord(input, extra) {

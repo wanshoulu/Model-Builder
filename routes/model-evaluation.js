@@ -25,6 +25,7 @@ const STORE = require('./json-store');
 const M = require('./eval-metrics');
 const LJ = require('./llm-judge');
 const SCORERS = require('./custom-scorers');
+const NOTIFY = require('./notify');
 
 const TASKS = new Map();      // taskId -> { id, jobId, state, progress, ... }
 const TASK_TTL_MS = 6 * 60 * 60 * 1000;
@@ -656,6 +657,9 @@ async function run(task, job, opts, io) {
     task.state = 'succeeded'; task.result = result; task.finishedAt = now();
     task.progress = '完成';
     persistEvalTask(task);
+    NOTIFY.emit('eval.completed', {
+      jobId: job.id, jobName: current.name || job.name || job.id, evaluation: result,
+    }).catch(function () {});
   } catch (e) {
     // 失败不覆盖训练状态，也不抹掉上一次成功的评估结果
     const cur = io.readJob(job.id) || job;
@@ -677,6 +681,9 @@ async function run(task, job, opts, io) {
     task.state = 'failed'; task.error = String((e && e.message) || e); task.finishedAt = now();
     task.progress = '失败';
     persistEvalTask(task);
+    NOTIFY.emit('eval.failed', {
+      jobId: job.id, jobName: job.name || job.id, error: String((e && e.message) || e),
+    }).catch(function () {});
   }
 }
 

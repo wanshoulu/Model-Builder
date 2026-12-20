@@ -106,3 +106,12 @@
 - **前端「评估」页**：新增「评估增强（可选）」区（勾选启用 LLM 评审、评分标准、抽样上限、自定义评分器文本域），评估结果展示 judge 通过率/均分/裁判模型/留痕摘要与 custom 评分器逐项通过率，带「仅重跑 LLM 评审」按钮。
 - **测试**：新增 `tests/eval-upgrade.test.js` 23 项；本机全量 280 passed, 0 failed（15 套件）。
 - 剩余未做：内置 MMLU/C-Eval/GSM8K 等标准基准执行（需 GPU 训练机与 lm-eval 环境，目前只支持结果导入）；A/B 分面图；judge 评审结果跨 run 汇总视图。
+
+### P0-4 可观测性（已完成 v1）
+
+- **Webhook 通知**：新增 `routes/notify.js`（`data/model-training/settings.json` 原子写），支持飞书 / 钉钉 / 企业微信 / Slack 自定义机器人与通用 JSON 载荷；订阅事件：`job.completed / job.failed / job.stopped / eval.completed / eval.failed / service.failed`。接口：`GET/POST /api/model-training/settings/notifications`、`POST /api/model-training/settings/notifications/test`；Webhook 地址对外仅返回掩码（末 4 位），更新时留空沿用旧值。投递采用 fire-and-forget，失败只记入最近 50 条投递记录，不影响主流程。训练状态跃迁（`refreshJobStatus`）、评估完成/失败（`model-evaluation.run`）、推理服务失败（`model-serving.refreshService`）处触发。
+- **SSE 实时日志**：`GET /api/model-training/jobs/:id/stream` 与 `GET /api/model-training/services/:id/stream`（`text/event-stream`，2 秒对账一次，仅在内容变化时推送 `event: job|service`，无变化发注释心跳；终态自动关闭）。任务日志页签与服务日志弹窗优先走 `EventSource`，不可用时回退到手动/5 秒轮询刷新。
+- **GPU 指标时序入 run**：`refreshJobStatus` 对账日志命令追加一次 `nvidia-smi`（`GPUSAMPLE:` 前缀），解析为 `{index, utilizationPct, memoryUsedMiB, memoryTotalMiB, temperatureC, powerW}`，写入 `job.gpuHistory`（最多 300 个时间点）；任务详情「概览」展示最新 GPU 采样（利用率/显存/温度/功耗）。
+- **前端**：顶栏新增「通知」入口与通知设置弹窗（Webhook 列表、类型/地址/事件订阅/启用开关、保存、测试、删除、最近投递记录）。
+- **测试**：新增 `tests/notify.test.js` 10 项（载荷格式、事件文案、URL 掩码、配置校验与合并、本地真实 HTTP 发送/500/超时、事件路由与投递记录上限、测试通知）；本机全量 290 passed, 0 failed（16 套件）。
+- 剩余未做：GPU/loss 时序可视化图表（仅最新采样展示）、SSE 鉴权不可用时降级轮询的自动切换检测（当前按浏览器 EventSource 能力判断）、Webhook 签名校验（钉钉/飞书加签）与邮件通道。

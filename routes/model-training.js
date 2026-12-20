@@ -48,6 +48,7 @@ const MODEL_REGISTRY = require('./model-registry');
 const MODEL_SERVING = require('./model-serving');
 const SYNTH = require('./dataset-synthesis');
 const SCORERS = require('./custom-scorers');
+const NOTIFY = require('./notify');
 
 const STORE_DIR = path.join(__dirname, '..', 'data', 'model-training');
 const SERVERS_FILE = path.join(STORE_DIR, 'servers.json');
@@ -747,6 +748,7 @@ async function refreshJobStatus(job, server) {
     const logRes = await sshExec(server,
       `cd ${wq(workdir)} && LOG=logs/${job.id}.log; if [ -f $LOG ]; then wc -l < $LOG; tail -c 8000 $LOG; else echo 0; echo "(no log yet)"; fi; ` +
       rlcdProbe +
+      `nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null | sed 's/^/GPUSAMPLE:/'; ` +
       `ls -1 saves/${job.id}/adapter_model.sfin 2>/dev/null; ls -1 saves/${job.id}/adapter_model.safetensors 2>/dev/null; ls -1 saves/${job.id}/head.pt 2>/dev/null; ls -d saves/${job.id}/checkpoint-* 2>/dev/null | tail -3; ls -d saves/${job.id}/snapshots/step-* 2>/dev/null | tail -3`,
       20000);
     const logOut = logRes.stdout || '';
@@ -887,6 +889,16 @@ async function refreshJobStatus(job, server) {
       hasFinalAdapter = true;
     }
 
+    // GPU 指标时序：每次对账采样一次 nvidia-smi（无 GPU 的服务器输出为空，不记录），保留最近 300 个点
+    const gpuLines = (logOut.match(/^GPUSAMPLE:.*$/gm) || []).map(function (l) { return l.replace(/^GPUSAMPLE:/, ''); }).join('\n');
+    const gpuSamples = gpuLines ? MODEL_SERVING.parseGpuLines(gpuLines) : [];
+    let gpuHistory = (job.gpuHistory || []).slice();
+    if (gpuSamples.length) {
+      gpuHistory.push({ t: Date.now(), gpus: gpuSamples });
+      if (gpuHistory.length > 300) gpuHistory = gpuHistory.slice(-300);
+    }
+    const prevStatus = job.status;
+
     const updated = Object.assign({}, job, {
       status: status,
       logLines: logLines,
@@ -899,6 +911,7 @@ async function refreshJobStatus(job, server) {
       evalLossHistory: evalLossHistory,
       checkpoints: checkpoints,
       hasFinalAdapter: hasFinalAdapter,
+      gpuHistory: gpuHistory,
       lastCheckedAt: Date.now(),
       // SSH 对账成功 → 清除历史 unreachable 标记（服务器恢复可达后自愈；
       // 历史缺陷：只在 catch 里置 true，成功分支不重置，任务永远带 stale 标记，
@@ -909,6 +922,13 @@ async function refreshJobStatus(job, server) {
     saveJob(updated);
     // 训练刚完成 → 排队自动评估（异步，不阻塞状态刷新；只在配置了评估集时触发一次）
     if (status === 'completed') autoEvaluateIfNeeded(updated);
+    // 状态跃迁 → Webhook 通知（只在终态跃迁时触发一次）
+    if (status !== prevStatus && (status === 'completed' || status === 'failed' || status === 'stopped')) {
+      NOTIFY.emit('job.' + status, {
+        jobId: updated.id, jobName: updated.name, serverLabel: updated.serverLabel,
+        datasetName: updated.datasetName, loss: updated.loss, progress: updated.progress,
+      }).catch(function () {});
+    }
     return updated;
   } catch (e) {
     // SSH 失败（服务器关机等）：保留原状态，标记 unreachable
@@ -1628,6 +1648,114 @@ async function streamModelArchive(server, model, res) {
 
 async function handleModelTrainingRequest(req, res) {
   const pathname = req.pathname || req.url;
+
+  // ── 通知中心（Webhook） ──
+  if (pathname === '/api/model-training/settings/notifications' && req.method === 'GET') {
+    return sendJson(res, 200, {
+      ok: true, events: NOTIFY.EVENTS, types: NOTIFY.WEBHOOK_TYPES,
+      webhooks: NOTIFY.listWebhooks(), deliveries: NOTIFY.listDeliveries(),
+    });
+  }
+  if (pathname === '/api/model-training/settings/notifications' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    try {
+      const webhooks = NOTIFY.saveWebhooks(p.webhooks);
+      return sendJson(res, 200, { ok: true, webhooks: webhooks });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: String((e && e.message) || e) });
+    }
+  }
+  if (pathname === '/api/model-training/settings/notifications/test' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const id = String((body.data || {}).id || '');
+    try {
+      const r = await NOTIFY.testWebhook(id);
+      return sendJson(res, 200, { ok: !!r.ok, result: r, error: r.ok ? undefined : ('推送失败：' + (r.error || '未知')) });
+    } catch (e) {
+      return sendJson(res, 404, { ok: false, error: String((e && e.message) || e) });
+    }
+  }
+
+  // ── SSE 实时事件流：训练任务（日志 + 状态）/ 推理服务（日志 + 状态 + GPU） ──
+  const streamMatch = pathname.match(/^\/api\/model-training\/(jobs|services)\/([^\/]+)\/stream$/);
+  if (streamMatch && req.method === 'GET') {
+    const kind = streamMatch[1];
+    const sid = streamMatch[2];
+    if (!isSafeId(sid)) return badId(res);
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    if (typeof res.flushHeaders === 'function') { try { res.flushHeaders(); } catch (e) {} }
+    let closed = false;
+    let lastData = '';
+    let n = 0;
+    let inFlight = false;
+    let timer = null;
+    const close = function () {
+      if (closed) return;
+      closed = true;
+      if (timer) clearInterval(timer);
+      try { res.end(); } catch (e) {}
+    };
+    req.on('close', close);
+    res.on('error', close);
+    const send = function (event, obj) {
+      if (closed) return;
+      try { res.write('event: ' + event + '\nid: ' + (++n) + '\ndata: ' + JSON.stringify(obj) + '\n\n'); } catch (e) { close(); }
+    };
+    const tick = async function () {
+      if (closed || inFlight) return;
+      inFlight = true;
+      try {
+        if (kind === 'jobs') {
+          const job = getJob(sid);
+          if (!job) { send('error', { error: '任务不存在' }); close(); return; }
+          let fresh = job;
+          const server = job.serverId ? findServer(job.serverId) : null;
+          if (server) { try { fresh = await refreshJobStatus(job, server); } catch (e) {} }
+          const payload = {
+            id: fresh.id, status: fresh.status, progress: fresh.progress || null,
+            logTail: fresh.logTail || '', unreachable: !!fresh.unreachable, error: fresh.error || null,
+            loss: fresh.loss != null ? fresh.loss : null,
+            gpus: (fresh.gpuHistory && fresh.gpuHistory.length) ? fresh.gpuHistory[fresh.gpuHistory.length - 1].gpus : [],
+            evaluation: fresh.evaluation ? { status: fresh.evaluation.status, metrics: fresh.evaluation.metrics || null } : null,
+          };
+          const s = JSON.stringify(payload);
+          if (s !== lastData) { lastData = s; send('job', payload); }
+          else res.write(': ping ' + Date.now() + '\n\n');
+          if (fresh.status === 'completed' || fresh.status === 'failed' || fresh.status === 'stopped') close();
+        } else {
+          const svc = MODEL_SERVING.getService(SERVICES_FILE, sid);
+          if (!svc) { send('error', { error: '服务不存在' }); close(); return; }
+          let fresh = svc;
+          const srv = svc.serverId ? findServer(svc.serverId) : null;
+          if (MODEL_SERVING.isExternal(svc) || svc.status === 'starting' || svc.status === 'running') {
+            try { fresh = await MODEL_SERVING.refreshService({ service: svc, io: srv ? buildModelIo(srv) : null, servicesFile: SERVICES_FILE }); } catch (e) {}
+          }
+          const payload = {
+            id: fresh.id, status: fresh.status, health: fresh.health || 0, error: fresh.error || null,
+            lastTail: fresh.lastTail || '', gpus: fresh.gpus || [], lastCheckAt: fresh.lastCheckAt || null,
+          };
+          const s = JSON.stringify(payload);
+          if (s !== lastData) { lastData = s; send('service', payload); }
+          else res.write(': ping ' + Date.now() + '\n\n');
+          if (fresh.status === 'stopped' || fresh.status === 'failed') close();
+        }
+      } catch (e) {
+        send('error', { error: String((e && e.message) || e) });
+      } finally { inFlight = false; }
+    };
+    send('hello', { kind: kind, id: sid });
+    await tick();
+    if (!closed) timer = setInterval(tick, 2000);
+    return;
+  }
 
   // ── 服务器 ──
   if (pathname === '/api/model-training/servers' && req.method === 'GET') {
