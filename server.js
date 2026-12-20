@@ -4,6 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 // ---------- .env 加载（零依赖：文件存在才读，不覆盖已有环境变量） ----------
 try {
@@ -165,6 +166,36 @@ function isPublicPath(p) {
   return p === '/tools/login.html' || p.startsWith('/tools/vendor/');
 }
 
+// 静态资源缓存与压缩：plotly.min.js 有 4.8MB，公网带宽有限（实测 ~150-370KB/s），
+// 不压缩/不带 ETag 时每次打开页面都要重新下载十几秒。这里按 mtime+size 缓存文件内容、
+// 预压缩 gzip/brotli，并用 ETag 支持 304 协商。
+const COMPRESSIBLE_EXT = new Set(['.html', '.css', '.js', '.json', '.svg', '.txt']);
+const staticCache = new Map();   // filePath -> { mtimeMs, size, etag, ext, data, gzip, br }
+
+function loadStaticFile(filePath, done) {
+  fs.stat(filePath, (err, st) => {
+    if (err) return done(err);
+    if (!st.isFile()) return done(new Error('not a file'));
+    const cached = staticCache.get(filePath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return done(null, cached);
+    fs.readFile(filePath, (err2, data) => {
+      if (err2) return done(err2);
+      const ext = path.extname(filePath).toLowerCase();
+      const etag = '"' + st.size.toString(16) + '-' + Math.floor(st.mtimeMs).toString(16) + '"';
+      const entry = { mtimeMs: st.mtimeMs, size: st.size, etag: etag, ext: ext, data: data };
+      const finish = () => { staticCache.set(filePath, entry); done(null, entry); };
+      if (!COMPRESSIBLE_EXT.has(ext) || data.length < 1024) return finish();
+      zlib.gzip(data, { level: 6 }, (eg, gz) => {
+        if (!eg && gz) entry.gzip = gz;
+        zlib.brotliCompress(data, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 } }, (eb, br) => {
+          if (!eb && br) entry.br = br;
+          finish();
+        });
+      });
+    });
+  });
+}
+
 function serveStatic(req, res) {
   if (res.headersSent) return;
   let filePath = path.join(__dirname, req.pathname === '/' ? 'tools/model-training.html' : req.pathname);
@@ -174,18 +205,43 @@ function serveStatic(req, res) {
     res.end('403 Forbidden');
     return;
   }
-  const ext = path.extname(filePath);
-  fs.readFile(filePath, (err, data) => {
+  loadStaticFile(filePath, (err, entry) => {
     if (res.headersSent) return;
     if (err) {
       res.writeHead(404, { 'Content-Type': 'text/plain;charset=utf-8' });
       res.end('404 Not Found');
       return;
     }
-    const headers = { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache' };
-    if (ext === '.html') headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
+    const headers = {
+      'Content-Type': MIME[entry.ext] || 'application/octet-stream',
+      'ETag': entry.etag,
+      'Vary': 'Accept-Encoding',
+    };
+    if (entry.ext === '.html') headers['Cache-Control'] = 'no-cache, must-revalidate';
+    else if (req.pathname.startsWith('/tools/vendor/')) headers['Cache-Control'] = 'public, max-age=604800';
+    else headers['Cache-Control'] = 'no-cache';
+    // 条件请求：有 ETag 且匹配则回 304，浏览器复用本地缓存
+    const inm = req.headers['if-none-match'];
+    if (inm) {
+      const tags = String(inm).split(',').map(s => s.trim().replace(/^W\//, ''));
+      if (tags.includes(entry.etag)) {
+        res.writeHead(304, headers);
+        res.end();
+        return;
+      }
+    }
+    const ae = String(req.headers['accept-encoding'] || '');
+    let body = entry.data;
+    if (entry.br && /\bbr\b/i.test(ae)) {
+      headers['Content-Encoding'] = 'br';
+      body = entry.br;
+    } else if (entry.gzip && /\bgzip\b/i.test(ae)) {
+      headers['Content-Encoding'] = 'gzip';
+      body = entry.gzip;
+    }
+    headers['Content-Length'] = body.length;
     res.writeHead(200, headers);
-    res.end(data);
+    res.end(body);
   });
 }
 
@@ -282,5 +338,9 @@ server.listen(PORT, HOST, () => {
   console.log(`[ai-harbor] 模型训练工作台已启动: http://${HOST}:${PORT}（已启用令牌鉴权）`);
   if (!['127.0.0.1', '::1', 'localhost'].includes(HOST)) {
     console.warn(`[ai-harbor] 警告：监听全部网卡（${HOST}），服务暴露于公网——请确保已在 .env 设置 MT_USERNAME/MT_PASSWORD 强口令；传输层加密需自行加反向代理（HTTPS）`);
+  }
+  // 预热静态资源（压缩缓存），避免重启后首个页面请求等待压缩
+  for (const rel of ['tools/model-training.html', 'tools/vendor/plotly.min.js']) {
+    loadStaticFile(path.join(__dirname, rel), () => {});
   }
 });

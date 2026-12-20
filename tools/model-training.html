@@ -462,7 +462,7 @@ body{font-family:-apple-system,'Microsoft YaHei','PingFang SC',sans-serif;backgr
 .rep-ai-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;padding-top:12px;border-top:1px dashed var(--border)}
 </style>
 <!-- 图表库：Plotly.js v3.7.0，MIT，本地 vendor，无外网依赖（官方明确支持完全离线使用） -->
-<script src="vendor/plotly.min.js"></script>
+<script defer src="vendor/plotly.min.js" onload="window.__plotlyReady && window.__plotlyReady()"></script>
 </head>
 <body>
 
@@ -4299,6 +4299,15 @@ function repNoData(id, msg) {
   if (P && typeof P.purge === 'function') { try { P.purge(el); } catch (e) { /* ignore */ } }
   el.innerHTML = '<div class="rep-empty">' + repEsc(msg) + '</div>';
 }
+// 图表库以 defer 方式加载（避免 4.8MB 的 plotly 阻塞首屏）；库就绪后重绘排队中的图表
+window.__plotlyReady = function () {
+  if (typeof window === 'undefined' || !window.Plotly || typeof window.Plotly.react !== 'function') return;
+  Object.keys(REP_SPECS).forEach(function (id) {
+    var el = $(id), spec = REP_SPECS[id];
+    if (!el || !spec) return;
+    try { window.Plotly.react(el, spec.data, spec.layout, spec.config); } catch (e) { /* ignore */ }
+  });
+};
 function repShort(s, n) { s = String(s || ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
 
 // ── 图 1：叠加 loss 曲线（raw + 去偏置 EMA + 分组 mean±区间带）─────────────
