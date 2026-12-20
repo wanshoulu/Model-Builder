@@ -86,5 +86,11 @@
 - **进程树**：Linux 远端新增 `buildKillTreeUnixCommand`（`pgrep -P` 递归 `TERM`，兜底 `KILL`），避免 vLLM/llama-server 子进程成为孤儿；Windows 远端仍走原 PowerShell 击杀，本地 Windows 有 `killTreeWindows` 兜底。
 - **Playground 与接入**：服务卡片「复制端点」给出 `http://<host>:<port>/v1`，平台内「对话」走 `POST /services/:id/chat` 代理到 `127.0.0.1:<port>/v1/chat/completions`（payload 写入 `jobs/<runId>.chat.json`，`curl` 调用后清理），外部端点从平台直连 `/chat/completions` 并带 `Bearer` Key。
 - **前端**：「模型」页新增「推理服务」面板、新建服务弹窗（按引擎切换字段）、服务卡片（状态/引擎/服务器/端口/端点/错误）、对话弹窗、日志弹窗；模型卡片增加「部署服务」入口。
-- **安全边界**：vLLM / llama-server 监听 `0.0.0.0`、端点本身无鉴权，需在服务器安全组/防火墙上限制来源，或前面加反代鉴权；外部端点的 API Key 仅保存在平台 `data/model-training/services.json`，接口不回传明文。
-- 剩余未做：GGUF/量化导出、模型产物下载、服务并发/显存配额管理、端点 token 鉴权、服务指标时序（GPU 利用率/显存）与 SSE 日志。
+- **端点令牌**：本地引擎（vLLM / llama.cpp）创建时自动生成 48 位访问令牌，以 `--api-key` 传入引擎，平台健康探测与对话代理自动携带 `Authorization: Bearer <token>`；服务卡片提供「Token」按钮（`GET /api/model-training/services/:id/token`，需会话鉴权）复制令牌。`GET /services` 序列化仍隐藏 `apiKey`，只返回 `hasApiKey`。外部端点的 API Key 仅保存在平台 `data/model-training/services.json`，接口不回传明文。
+- **安全边界**：vLLM / llama-server 仍监听 `0.0.0.0`，已有 `--api-key` 鉴权，但公网暴露仍建议在安全组/反代层限制来源。
+- **冲突与配额**：`createService` / `restartService` 前检查同服务器 active（starting/running）服务端口冲突返回 409；同一服务器上运行中 vLLM 服务的 `gpuMemoryUtilization` 之和超过 1 返回 409（「显存配额超限」）。停止态不计入。
+- **GPU 指标**：状态探测命令尾部追加一次 `nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits`，`refreshService` 将结果快照写入服务记录 `gpus`（含时间戳 `gpuAt`），服务卡片显示利用率/显存/温度/功耗；属于每次刷新快照，不是时序库。
+- **日志**：服务日志弹窗每 5 秒自动轮询刷新（保持滚动贴底），非 SSE 长连接。
+- **训练服务器弹窗**：补齐 `cliPath`（LLaMA-Factory CLI 路径）、`rlcdRoot`（RLCD 脚本根目录）、`windowsShell`（Windows 远端走 PowerShell 委派），并修复编辑本机服务器时缺 `local:true` 的问题。
+- **测试**：`tests/model-serving.test.js` 39 项（新增第 9 节 9 项：令牌/冲突/配额/GPU 指标）；本机全量 257 passed, 0 failed（14 套件）。
+- 剩余未做：GGUF/量化导出、模型产物下载、SSE 流式日志、GPU 指标时序（跨刷新历史）、多用户/令牌轮换。

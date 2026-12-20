@@ -1592,12 +1592,24 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none;bor
       <div class="field wide">
         <label>远端工作目录</label>
         <input id="srvWorkdir" value="~/ai-harbor-training">
-        <div class="hint">数据集/配置/日志/产物的存放根目录</div>
+        <div class="hint">数据集/配置/日志/产物的存放根目录；Windows 远端请用正斜杠路径（如 D:/llm-training/ai-harbor-training）</div>
       </div>
       <div class="field wide">
         <label>python 解释器（可选）</label>
         <input id="srvPyBin" placeholder="如 /root/miniconda3/envs/lf/bin/python；留空则远端用 python3">
         <div class="hint">评估/对话/合成用的 python；conda 环境建议填完整路径（pythonBin）</div>
+      </div>
+      <div class="field wide">
+        <label>LLaMA-Factory CLI 路径（可选）</label>
+        <input id="srvCli" placeholder="如 /root/miniconda3/envs/lf/bin/llamafactory-cli；留空则用 PATH 中的 llamafactory-cli">
+        <div class="hint">Windows 训练机（如笔记本 A1000）建议填完整路径，如 D:/llm-training/venv/Scripts/llamafactory-cli.exe</div>
+      </div>
+      <div class="field wide">
+        <label>RLCD 脚本根目录（可选）</label>
+        <input id="srvRlcd" placeholder="仅 RLCD-GRPO 训练需要；指向目标机器上的 rlcd-lite 脚本目录">
+      </div>
+      <div class="field wide">
+        <label class="inline-check"><input type="checkbox" id="srvWinShell"> Windows 远端训练机（sshd 默认 shell 为 Git Bash，训练用 PowerShell 委派启动）</label>
       </div>
     </div>
     <div class="actions">
@@ -1772,6 +1784,7 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none;bor
       <div class="field">
         <label for="svcPort">端口（远端需空闲）</label>
         <input id="svcPort" type="number" min="1" max="65535" value="8000">
+        <div class="hint">启动后自动生成访问令牌（--api-key），可在服务卡片上点「Token」复制；调用时带 Authorization: Bearer &lt;token&gt;。同服务器端口冲突或 vLLM 显存占比之和超过 1 会被拒绝。</div>
       </div>
       <div id="svcVllmFields">
         <div class="field">
@@ -2030,7 +2043,7 @@ function renderServers() {
       '<div class="s-icon">' + (s.local ? ic('laptop') : ic('server')) + '</div>' +
       '<div class="s-main">' +
         '<div class="s-title">' + esc(s.name || s.host) + (s.local ? ' <span style="font-size:11px;color:var(--green);font-weight:600">本地模式</span>' : '') + '</div>' +
-        '<div class="s-meta">' + (s.local ? esc(s.remoteWorkdir || '') : esc(s.username + '@' + s.host + ':' + (s.port || 22))) + (s.gpus && s.gpus.length ? ' · ' + esc(s.gpus.join(' / ')) : '') + '</div>' +
+        '<div class="s-meta">' + (s.local ? esc(s.remoteWorkdir || '') : esc(s.username + '@' + s.host + ':' + (s.port || 22))) + (s.windowsShell ? ' · Windows' : '') + (s.gpus && s.gpus.length ? ' · ' + esc(s.gpus.join(' / ')) : '') + '</div>' +
       '</div>' +
       '<span class="s-status ' + statusCls + '">' + statusTxt + '</span>' +
       '<div class="s-ops">' +
@@ -2049,8 +2062,9 @@ function selectServer(id) {
 function openSrvModal() {
   state.editingSrvId = null;
   $('srvModalTitle').textContent = '添加训练服务器';
-  ['srvName', 'srvHost', 'srvPass', 'srvKey'].forEach(function (i) { $(i).value = ''; });
-  $('srvPort').value = 22; $('srvUser').value = ''; $('srvWorkdir').value = '~/ai-harbor-training'; $('srvPyBin').value = '';
+  ['srvName', 'srvHost', 'srvPass', 'srvKey', 'srvPyBin', 'srvCli', 'srvRlcd'].forEach(function (i) { $(i).value = ''; });
+  $('srvPort').value = 22; $('srvUser').value = ''; $('srvWorkdir').value = '~/ai-harbor-training';
+  $('srvWinShell').checked = false;
   $('srvTestResult').classList.add('hidden');
   openModal('srvModal');
 }
@@ -2084,10 +2098,15 @@ function editSrv(id) {
   $('srvKey').value = ''; $('srvKey').placeholder = s.hasPrivateKey ? '（私钥已保存，留空则不修改）' : '-----BEGIN OPENSSH PRIVATE KEY-----\n（粘贴私钥内容，优先于密码）';
   $('srvWorkdir').value = s.remoteWorkdir || '~/ai-harbor-training';
   $('srvPyBin').value = s.pythonBin || '';
+  $('srvCli').value = s.cliPath || '';
+  $('srvRlcd').value = s.rlcdRoot || '';
+  $('srvWinShell').checked = !!s.windowsShell;
   $('srvTestResult').classList.add('hidden');
   openModal('srvModal');
 }
 async function saveSrv() {
+  var existing = state.editingSrvId ? state.servers.find(function (x) { return x.id === state.editingSrvId; }) : null;
+  var isLocalEdit = !!(existing && existing.local);
   var p = {
     id: state.editingSrvId || undefined,
     name: $('srvName').value.trim() || ($('srvHost').value.trim()),
@@ -2098,8 +2117,12 @@ async function saveSrv() {
     privateKey: $('srvKey').value.trim() || undefined,
     remoteWorkdir: $('srvWorkdir').value.trim() || '~/ai-harbor-training',
     pythonBin: $('srvPyBin').value.trim() || undefined,
+    cliPath: $('srvCli').value.trim() || undefined,
+    rlcdRoot: $('srvRlcd').value.trim() || undefined,
+    windowsShell: $('srvWinShell').checked,
   };
-  if (!p.host || !p.username) { toast('主机和用户名必填', 'err'); return; }
+  if (isLocalEdit) { p.local = true; }
+  if (!isLocalEdit && (!p.host || !p.username)) { toast('主机和用户名必填', 'err'); return; }
   try {
     var data = await api('/servers', 'POST', p);
     closeModal('srvModal');
@@ -2116,13 +2139,21 @@ async function delSrv(id) {
   toast('已删除');
 }
 function srvPayloadFromModal() {
+  var existing = state.editingSrvId ? state.servers.find(function (x) { return x.id === state.editingSrvId; }) : null;
   return {
     id: state.editingSrvId || undefined,
+    local: !!(existing && existing.local) || undefined,
+    name: $('srvName').value.trim() || undefined,
     host: $('srvHost').value.trim(),
     port: parseInt($('srvPort').value, 10) || 22,
     username: $('srvUser').value.trim(),
     password: $('srvPass').value || undefined,
     privateKey: $('srvKey').value.trim() || undefined,
+    remoteWorkdir: $('srvWorkdir').value.trim() || undefined,
+    pythonBin: $('srvPyBin').value.trim() || undefined,
+    cliPath: $('srvCli').value.trim() || undefined,
+    rlcdRoot: $('srvRlcd').value.trim() || undefined,
+    windowsShell: $('srvWinShell').checked,
   };
 }
 async function testSrv() {
@@ -4287,6 +4318,7 @@ function renderServices() {
       ops += '<button class="btn btn-primary btn-sm" onclick="startSvc(\'' + s.id + '\')">' + ic('play') + '启动</button>';
     }
     if (s.engine !== 'external') ops += '<button class="btn btn-ghost btn-sm" onclick="openSvcLog(\'' + s.id + '\')">' + ic('terminal') + '日志</button>';
+    if (s.hasApiKey) ops += '<button class="btn btn-ghost btn-sm" onclick="copySvcToken(\'' + s.id + '\')">' + ic('copy') + 'Token</button>';
     ops += '<button class="btn btn-ghost btn-sm" onclick="copySvcEndpoint(\'' + s.id + '\')">' + ic('copy') + '复制端点</button>';
     ops += '<button class="btn btn-danger btn-sm" onclick="deleteSvc(\'' + s.id + '\')">' + ic('trash') + '删除</button>';
     return '<div class="model-item">' +
@@ -4298,6 +4330,12 @@ function renderServices() {
         '<div class="model-prov"><span>端点 <b>' + esc(svcEndpoint(s)) + '</b></span>' +
           (s.modelPath ? '<span>模型 <b>' + esc(s.modelPath) + '</b></span>' : '') +
           (s.port ? '<span>端口 <b>' + esc(s.port) + '</b></span>' : '') + '</div>' +
+        (s.gpus && s.gpus.length ? '<div class="model-prov">' + s.gpus.map(function (g) {
+          return '<span>GPU ' + esc(g.index) + ' <b>' + (g.utilizationPct != null ? esc(g.utilizationPct) + '%' : '—') + '</b></span>' +
+            '<span>显存 <b>' + (g.memoryUsedMiB != null && g.memoryTotalMiB != null ? esc(Math.round(g.memoryUsedMiB / 102.4) / 10) + '/' + esc(Math.round(g.memoryTotalMiB / 102.4) / 10) + ' GiB' : '—') + '</b></span>' +
+            (g.temperatureC != null ? '<span>温度 <b>' + esc(g.temperatureC) + '°C</b></span>' : '') +
+            (g.powerW != null ? '<span>功耗 <b>' + esc(g.powerW) + 'W</b></span>' : '');
+        }).join('') + '</div>' : '') +
         (s.error ? '<div class="note note-err model-error">' + esc(s.error) + '</div>' : '') +
       '</div>' +
       '<div class="s-ops">' + ops + '</div>' +
@@ -4392,15 +4430,27 @@ async function deleteSvc(id) {
     await loadServices();
   } catch (e) { toast(e.message, 'err'); }
 }
+var _svcLogTimer = null;
 function openSvcLog(id) {
   var s = (state.services || []).find(function (x) { return x.id === id; });
   $('svcLogName').textContent = s ? s.name : '';
   var box = $('svcLogBox');
   box.textContent = '加载中…';
   openModal('svcLogModal');
-  api('/services/' + id + '/log?lines=300').then(function (data) {
-    box.textContent = data.note || data.log || '(空)';
-  }).catch(function (e) { box.textContent = '加载失败：' + e.message; });
+  if (_svcLogTimer) { clearInterval(_svcLogTimer); _svcLogTimer = null; }
+  var first = true;
+  var load = function () {
+    if (!$('svcLogModal').classList.contains('open')) { clearInterval(_svcLogTimer); _svcLogTimer = null; return; }
+    api('/services/' + id + '/log?lines=300').then(function (data) {
+      var atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
+      box.textContent = data.note || data.log || '(空)';
+      if (atBottom) box.scrollTop = box.scrollHeight;
+    }).catch(function (e) {
+      if (first) box.textContent = '加载失败：' + e.message;
+    }).finally(function () { first = false; });
+  };
+  load();
+  _svcLogTimer = setInterval(load, 5000);
 }
 function openSvcChat(id) {
   state.svcChatId = id;
@@ -4436,6 +4486,16 @@ function copySvcEndpoint(id) {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(url).then(function () { toast('已复制：' + url); }).catch(function () { toast(url); });
   } else { toast(url); }
+}
+async function copySvcToken(id) {
+  try {
+    var data = await api('/services/' + encodeURIComponent(id) + '/token');
+    var token = data.apiKey || '';
+    if (!token) { toast('该服务未配置令牌'); return; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(token).then(function () { toast('已复制访问令牌（Authorization: Bearer <token>）'); }).catch(function () { toast(token); });
+    } else { toast(token); }
+  } catch (e) { toast('读取令牌失败：' + e.message, 'err'); }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

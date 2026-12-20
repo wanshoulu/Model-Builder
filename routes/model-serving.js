@@ -159,6 +159,7 @@ function buildServeCommand(svc, io) {
     parts.push(bin, 'serve', io.shq(modelPath));
     parts.push('--served-model-name', io.shq(served));
     parts.push('--host', '0.0.0.0', '--port', String(port));
+    if (svc.apiKey) parts.push('--api-key', io.shq(svc.apiKey));
     if (cfg.gpuMemoryUtilization) parts.push('--gpu-memory-utilization', String(cfg.gpuMemoryUtilization));
     if (cfg.tensorParallelSize && cfg.tensorParallelSize > 1) parts.push('--tensor-parallel-size', String(cfg.tensorParallelSize));
     if (cfg.maxModelLen) parts.push('--max-model-len', String(cfg.maxModelLen));
@@ -167,6 +168,7 @@ function buildServeCommand(svc, io) {
     const bin = svc.llamaServerBin || 'llama-server';
     parts.push(bin, '-m', io.shq(modelPath));
     parts.push('--host', '0.0.0.0', '--port', String(port), '--alias', io.shq(served));
+    if (svc.apiKey) parts.push('--api-key', io.shq(svc.apiKey));
     if (cfg.ctxSize) parts.push('--ctx-size', String(cfg.ctxSize));
     if (cfg.gpuLayers !== null && cfg.gpuLayers !== undefined) parts.push('-ngl', String(cfg.gpuLayers));
   } else {
@@ -181,7 +183,9 @@ function isExternal(svc) { return svc && svc.engine === 'external'; }
 function apiBaseOf(svc) { return String(svc.apiBase || '').replace(/\/+$/, ''); }
 
 function healthProbeCommand(svc, io) {
-  return 'curl -s -m 5 -o /dev/null -w \'HEALTH=%{http_code}\\n\' ' + io.shq('http://127.0.0.1:' + svc.port + '/v1/models');
+  let cmd = 'curl -s -m 5 -o /dev/null -w \'HEALTH=%{http_code}\\n\'';
+  if (svc.apiKey) cmd += ' -H ' + io.shq('Authorization: Bearer ' + svc.apiKey);
+  return cmd + ' ' + io.shq('http://127.0.0.1:' + svc.port + '/v1/models');
 }
 
 function statusProbeCommand(svc, io) {
@@ -190,7 +194,8 @@ function statusProbeCommand(svc, io) {
     'if [ -f run/' + runId + '.pid ] && kill -0 "$(cat run/' + runId + '.pid)" 2>/dev/null; then echo PID_ALIVE; else echo PID_DEAD; fi; ' +
     `[ -f logs/${runId}.exit ] && echo EXITCODE="$(cat logs/${runId}.exit)"; ` +
     healthProbeCommand(svc, io) + '; ' +
-    'echo __TAIL_BEGIN__; tail -n 20 logs/' + runId + '.log 2>/dev/null; echo __TAIL_END__';
+    'echo __TAIL_BEGIN__; tail -n 20 logs/' + runId + '.log 2>/dev/null; echo __TAIL_END__; ' +
+    'echo __GPU_BEGIN__; nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null; echo __GPU_END__';
 }
 
 function between(text, start, end) {
@@ -208,12 +213,35 @@ function parseProbe(out) {
   const exitM = /EXITCODE="?(-?\d+)"?/.exec(text);
   const healthM = /HEALTH=(\d{3})/.exec(text);
   const tail = between(text, '__TAIL_BEGIN__', '__TAIL_END__').trim();
+  const gpus = parseGpuLines(between(text, '__GPU_BEGIN__', '__GPU_END__'));
   return {
     pidAlive: pidAlive, pidDead: pidDead,
     exitCode: exitM ? parseInt(exitM[1], 10) : null,
     health: healthM ? parseInt(healthM[1], 10) : 0,
     tail: tail,
+    gpus: gpus,
   };
+}
+
+/** 解析 nvidia-smi --format=csv,noheader,nounits 的 6 列输出（跳过 N/A 等无效字段） */
+function parseGpuLines(text) {
+  const out = [];
+  String(text || '').split(/\r?\n/).forEach(function (line) {
+    const parts = line.split(',').map(function (x) { return x.trim(); });
+    if (parts.length < 6) return;
+    const num = function (s) { const n = Number(s); return Number.isFinite(n) ? n : null; };
+    const index = num(parts[0]);
+    if (index === null) return;
+    out.push({
+      index: index,
+      utilizationPct: num(parts[1]),
+      memoryUsedMiB: num(parts[2]),
+      memoryTotalMiB: num(parts[3]),
+      temperatureC: num(parts[4]),
+      powerW: num(parts[5]),
+    });
+  });
+  return out;
 }
 
 function lastLine(text) {
@@ -272,7 +300,10 @@ async function refreshService(opts) {
     return svc; // 远端不可达时保持原状态，等待下次对账
   }
   const probe = parseProbe(out && out.stdout);
-  const next = Object.assign({}, svc, { health: probe.health, lastCheckAt: Date.now(), lastTail: probe.tail.slice(0, 2000) });
+  const next = Object.assign({}, svc, {
+    health: probe.health, lastCheckAt: Date.now(), lastTail: probe.tail.slice(0, 2000),
+    gpus: probe.gpus.length ? probe.gpus : (svc.gpus || []), gpuAt: probe.gpus.length ? Date.now() : (svc.gpuAt || null),
+  });
   if (probe.health === 200) {
     next.status = 'running';
     next.error = null;
@@ -320,6 +351,8 @@ async function refreshService(opts) {
 function newServiceRecord(input, extra) {
   extra = extra || {};
   const id = extra.id || ('svc-' + crypto.randomBytes(6).toString('hex'));
+  // 本地引擎（vLLM / llama.cpp）默认自动生成端点访问令牌；external 沿用调用方输入的远端 Key
+  const apiKey = input.apiKey || (input.engine && input.engine !== 'external' ? crypto.randomBytes(24).toString('hex') : '');
   return {
     id: id,
     name: input.name,
@@ -331,7 +364,7 @@ function newServiceRecord(input, extra) {
     modelPath: input.modelPath || null,
     servedModelName: defaultServedName({ id: id, servedModelName: input.servedModelName || '' }),
     apiBase: input.apiBase || null,
-    apiKey: input.apiKey || '',
+    apiKey: apiKey,
     config: input.config || {},
     status: 'starting',
     error: null,
@@ -342,6 +375,39 @@ function newServiceRecord(input, extra) {
     finishedAt: null,
     lastCheckAt: null,
   };
+}
+
+/**
+ * 端口冲突与 vLLM 显存配额检查（同服务器、处于 starting/running 的服务参与计算）。
+ * 返回 null 表示通过，否则返回错误消息。
+ */
+function checkServiceConflicts(servicesFile, candidate, excludeId) {
+  if (!candidate || candidate.engine === 'external') return null;
+  const list = listServices(servicesFile).filter(function (s) {
+    return s && s.id !== excludeId && s.engine !== 'external' &&
+      s.serverId === candidate.serverId &&
+      (s.status === 'starting' || s.status === 'running');
+  });
+  const port = Number(candidate.port);
+  for (const s of list) {
+    if (Number(s.port) === port) {
+      return '端口 ' + port + ' 已被服务「' + (s.name || s.id) + '」占用，请换一个端口或先停止该服务';
+    }
+  }
+  if (candidate.engine === 'vllm') {
+    const utilOf = function (s) {
+      const c = s.config || {};
+      return (s.engine === 'vllm' && typeof c.gpuMemoryUtilization === 'number') ? c.gpuMemoryUtilization : 0;
+    };
+    const used = list.reduce(function (acc, s) { return acc + utilOf(s); }, 0);
+    const mine = utilOf(candidate);
+    if (used + mine > 1 + 1e-9) {
+      const fmt = function (n) { return String(Math.round(n * 100) / 100); };
+      return '显存配额超限：该服务器上运行中/启动中的 vLLM 服务已配置显存占比 ' + fmt(used) +
+        '，再加本服务 ' + fmt(mine) + ' 会超过 1.0（可调低 gpuMemoryUtilization 或先停止其它服务）';
+    }
+  }
+  return null;
 }
 
 /**
@@ -381,6 +447,8 @@ async function createService(opts) {
   const rec = newServiceRecord(Object.assign({}, val, {
     serverId: serverId || null, modelId: modelId || null, modelPath: modelPath || null,
   }), { serverLabel: serverLabel });
+  const conflict = checkServiceConflicts(servicesFile, rec, rec.id);
+  if (conflict) throw httpError(409, conflict);
   saveService(servicesFile, rec);
   try {
     if (val.engine === 'external') {
@@ -414,6 +482,8 @@ async function restartService(opts) {
   }
   if (!io) throw httpError(400, '训练服务器配置不存在');
   const next = Object.assign({}, svc, { status: 'starting', error: null, health: 0, startedAt: null, stoppedAt: null, finishedAt: null, lastCheckAt: null });
+  const conflict = checkServiceConflicts(servicesFile, next, svc.id);
+  if (conflict) throw httpError(409, conflict);
   saveService(servicesFile, next);
   try {
     await io.startDetached(runIdOf(next), buildServeCommand(next, io));
@@ -503,8 +573,10 @@ async function chatWithService(opts) {
   await io.write(chatFile, JSON.stringify(payload));
   let out;
   try {
-    const cmd = 'cd ' + io.wq(io.workdir) + ' && curl -s -m 170 -X POST ' + io.shq('http://127.0.0.1:' + svc.port + '/v1/chat/completions') +
-      ' -H \'Content-Type: application/json\' --data-binary @' + chatFile + '; rc=$?; rm -f ' + chatFile + '; exit $rc';
+    let cmd = 'cd ' + io.wq(io.workdir) + ' && curl -s -m 170 -X POST ' + io.shq('http://127.0.0.1:' + svc.port + '/v1/chat/completions') +
+      ' -H \'Content-Type: application/json\'';
+    if (svc.apiKey) cmd += ' -H ' + io.shq('Authorization: Bearer ' + svc.apiKey);
+    cmd += ' --data-binary @' + chatFile + '; rc=$?; rm -f ' + chatFile + '; exit $rc';
     out = await io.exec(cmd, CHAT_TIMEOUT_MS);
   } catch (e) {
     throw httpError(502, '调用推理服务失败：' + String((e && e.message) || e));
@@ -559,5 +631,11 @@ module.exports = {
   validateServiceInput, buildServeCommand, statusProbeCommand, parseProbe,
   newServiceRecord, createService, refreshService, restartService, stopService,
   chatWithService, buildChatPayload, extractContent, readServiceLog, deleteService,
-  probeExternal, isExternal, defaultServedName, ENGINES,
+  probeExternal, isExternal, defaultServedName, getServiceToken, checkServiceConflicts, parseGpuLines, ENGINES,
 };
+
+/** 返回可复制的端点令牌信息（仅在有权限的会话内调用） */
+function getServiceToken(svc) {
+  if (!svc) return { hasApiKey: false, apiKey: '' };
+  return { hasApiKey: !!svc.apiKey, apiKey: svc.apiKey || '' };
+}

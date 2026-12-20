@@ -299,6 +299,7 @@ function fakeService(over) {
     assert.strictEqual(MS.getService(servicesFile, 'svc-run1').status, 'stopped');
   });
   await check('restartService：运行中 → 409；已停止 → 重新 startDetached 并置 starting', async function () {
+    resetFile();
     const { io, calls } = makeIo();
     const running = fakeService({ id: 'svc-r2', status: 'running' });
     await assert.rejects(MS.restartService({ service: running, io: io, servicesFile: servicesFile }), /请先停止/);
@@ -397,6 +398,114 @@ function fakeService(over) {
     assert.strictEqual(out.totalLines, 0);
     assert.ok(/外部端点无本地日志/.test(out.note));
     assert.strictEqual(calls.exec.length, 0);
+  });
+
+  console.log('\n=== 9. 端点令牌 / 端口与显存冲突 / GPU 指标 ===');
+  await check('newServiceRecord：本地引擎自动生成 48 位令牌，external 保留输入 Key', async function () {
+    const vllm = MS.newServiceRecord({ name: 'a', engine: 'vllm', serverId: 'srv-1', port: 8000 }, {});
+    assert.strictEqual(/^[0-9a-f]{48}$/.test(vllm.apiKey), true);
+    const ext = MS.newServiceRecord({ name: 'b', engine: 'external', apiBase: 'http://x', apiKey: 'sk-1' }, {});
+    assert.strictEqual(ext.apiKey, 'sk-1');
+    const extNoKey = MS.newServiceRecord({ name: 'c', engine: 'external', apiBase: 'http://x' }, {});
+    assert.strictEqual(extNoKey.apiKey, '');
+  });
+  await check('buildServeCommand / healthProbeCommand 在带 apiKey 时加 --api-key 与 Bearer 头', async function () {
+    const { io } = makeIo();
+    const svc = fakeService({ apiKey: 'tok123', port: 8123 });
+    const cmd = MS.buildServeCommand(svc, io);
+    assert.ok(cmd.includes("--api-key 'tok123'"));
+    const llama = MS.buildServeCommand(fakeService({ engine: 'llamacpp', apiKey: 'tok123' }), io);
+    assert.ok(llama.includes("--api-key 'tok123'"));
+    const probe = MS.statusProbeCommand(svc, io);
+    assert.ok(probe.includes("Authorization: Bearer tok123"));
+    assert.ok(probe.includes('http://127.0.0.1:8123/v1/models'));
+    const noKey = MS.statusProbeCommand(fakeService({ port: 8123 }), io);
+    assert.ok(!noKey.includes('Authorization'));
+  });
+  await check('chatWithService 本地带令牌时 curl 带 Authorization 头', async function () {
+    const { io, calls } = makeIo({ execFn: async function () { return { code: 0, stdout: JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), stderr: '' }; } });
+    const svc = fakeService({ id: 'svc-chat2', status: 'running', port: 8123, apiKey: 'tok-abc' });
+    await MS.chatWithService({ service: svc, io: io, servicesFile: servicesFile, prompt: 'hi' });
+    assert.ok(calls.exec[0].cmd.includes('Authorization: Bearer tok-abc'));
+  });
+  await check('parseGpuLines / parseProbe 解析 nvidia-smi CSV（跳过 N/A）', async function () {
+    const gpus = MS.parseGpuLines('0, 37, 3200, 6144, 52, 45.5\n1, [N/A], 100, 200, [N/A], [N/A]\nbad\n');
+    assert.strictEqual(gpus.length, 2);
+    assert.strictEqual(gpus[0].utilizationPct, 37);
+    assert.strictEqual(gpus[0].memoryUsedMiB, 3200);
+    assert.strictEqual(gpus[0].powerW, 45.5);
+    assert.strictEqual(gpus[1].utilizationPct, null);
+    const p = MS.parseProbe('PID_ALIVE\nHEALTH=200\n__TAIL_BEGIN__\nx\n__TAIL_END__\n__GPU_BEGIN__\n0, 10, 100, 6144, 40, 20\n__GPU_END__\n');
+    assert.strictEqual(p.gpus.length, 1);
+    assert.strictEqual(p.gpus[0].memoryTotalMiB, 6144);
+    assert.strictEqual(MS.parseProbe('PID_DEAD').gpus.length, 0);
+  });
+  await check('refreshService 把 GPU 指标写入服务记录', async function () {
+    resetFile();
+    const { io } = makeIo({ execFn: async function () {
+      return { code: 0, stdout: 'PID_ALIVE\nHEALTH=200\n__TAIL_BEGIN__\nok\n__TAIL_END__\n__GPU_BEGIN__\n0, 25, 2048, 6144, 45, 30\n__GPU_END__\n', stderr: '' };
+    } });
+    const rec = MS.newServiceRecord({ name: 'gpu', engine: 'vllm', serverId: 'srv-1', port: 8000 }, {});
+    rec.status = 'starting';
+    MS.saveService(servicesFile, rec);
+    const next = await MS.refreshService({ service: rec, io: io, servicesFile: servicesFile });
+    assert.strictEqual(next.status, 'running');
+    assert.strictEqual(next.gpus.length, 1);
+    assert.strictEqual(next.gpus[0].utilizationPct, 25);
+    assert.ok(next.gpuAt > 0);
+  });
+  await check('checkServiceConflicts：同服务器同端口冲突、不同端口通过、已停止不计', async function () {
+    resetFile();
+    const a = MS.newServiceRecord({ name: 'A', engine: 'vllm', serverId: 'srv-1', port: 8000, config: { gpuMemoryUtilization: 0.6 } }, {});
+    a.status = 'running';
+    MS.saveService(servicesFile, a);
+    const b = MS.newServiceRecord({ name: 'B', engine: 'llamacpp', serverId: 'srv-1', port: 8000 }, {});
+    assert.ok(/端口 8000 已被服务/.test(MS.checkServiceConflicts(servicesFile, b, b.id)));
+    const c = MS.newServiceRecord({ name: 'C', engine: 'llamacpp', serverId: 'srv-1', port: 8001 }, {});
+    assert.strictEqual(MS.checkServiceConflicts(servicesFile, c, c.id), null);
+    const d = MS.newServiceRecord({ name: 'D', engine: 'llamacpp', serverId: 'srv-2', port: 8000 }, {});
+    assert.strictEqual(MS.checkServiceConflicts(servicesFile, d, d.id), null);
+    assert.strictEqual(MS.checkServiceConflicts(servicesFile, b, a.id), null);
+  });
+  await check('checkServiceConflicts：vLLM 显存占比之和超 1 拒绝，停止态不计入', async function () {
+    resetFile();
+    const a = MS.newServiceRecord({ name: 'A', engine: 'vllm', serverId: 'srv-1', port: 8000, config: { gpuMemoryUtilization: 0.6 } }, {});
+    a.status = 'running';
+    MS.saveService(servicesFile, a);
+    const b = MS.newServiceRecord({ name: 'B', engine: 'vllm', serverId: 'srv-1', port: 8001, config: { gpuMemoryUtilization: 0.5 } }, {});
+    assert.ok(/显存配额超限/.test(MS.checkServiceConflicts(servicesFile, b, b.id)));
+    const c = MS.newServiceRecord({ name: 'C', engine: 'vllm', serverId: 'srv-1', port: 8002, config: { gpuMemoryUtilization: 0.4 } }, {});
+    assert.strictEqual(MS.checkServiceConflicts(servicesFile, c, c.id), null);
+    a.status = 'stopped';
+    MS.saveService(servicesFile, a);
+    assert.strictEqual(MS.checkServiceConflicts(servicesFile, b, b.id), null);
+  });
+  await check('createService / restartService 在冲突时抛 409 且不启动进程', async function () {
+    resetFile();
+    const { io, calls } = makeIo();
+    const a = MS.newServiceRecord({ name: 'A', engine: 'vllm', serverId: 'srv-1', port: 8123 }, {});
+    a.status = 'running';
+    MS.saveService(servicesFile, a);
+    await assert.rejects(MS.createService({
+      input: { engine: 'vllm', name: 'B', serverId: 'srv-1', modelId: 'mdl-abc123', port: 8123 },
+      servicesFile: servicesFile, models: [fakeModel()], io: io, serverLabel: 'x',
+    }), function (e) { return e.statusCode === 409 && /端口 8123/.test(e.message); });
+    assert.strictEqual(calls.start.length, 0);
+    a.status = 'stopped';
+    MS.saveService(servicesFile, a);
+    const b = MS.newServiceRecord({ name: 'B', engine: 'vllm', serverId: 'srv-1', port: 8123 }, {});
+    b.status = 'running';
+    MS.saveService(servicesFile, b);
+    await assert.rejects(MS.restartService({ service: a, io: io, servicesFile: servicesFile }), function (e) { return e.statusCode === 409 && /端口 8123/.test(e.message); });
+    assert.strictEqual(calls.start.length, 0);
+  });
+  await check('getServiceToken 返回 apiKey 与 hasApiKey；sanitizeService 仍隐藏 apiKey', async function () {
+    const t = MS.getServiceToken({ apiKey: 'tok-x' });
+    assert.deepStrictEqual(t, { hasApiKey: true, apiKey: 'tok-x' });
+    assert.deepStrictEqual(MS.getServiceToken(null), { hasApiKey: false, apiKey: '' });
+    const s = MS.sanitizeService({ id: 'svc-1', apiKey: 'tok-x' });
+    assert.strictEqual(s.apiKey, undefined);
+    assert.strictEqual(s.hasApiKey, true);
   });
 
   cleanup();

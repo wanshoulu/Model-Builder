@@ -2839,7 +2839,7 @@ async function handleModelTrainingRequest(req, res) {
     }
   }
 
-  const serviceMatch = pathname.match(/^\/api\/model-training\/services\/([^\/]+)(?:\/(chat|log|stop|start|refresh))?$/);
+  const serviceMatch = pathname.match(/^\/api\/model-training\/services\/([^\/]+)(?:\/(chat|log|stop|start|refresh|token))?$/);
   if (serviceMatch) {
     const sid = serviceMatch[1];
     const sAction = serviceMatch[2];
@@ -2887,6 +2887,10 @@ async function handleModelTrainingRequest(req, res) {
         const lines = parseInt(u.searchParams.get('lines'), 10) || 300;
         const out = await MODEL_SERVING.readServiceLog({ service: svc, io: io, lines: lines });
         return sendJson(res, 200, Object.assign({ ok: true }, out));
+      }
+      if (sAction === 'token' && req.method === 'GET') {
+        const t = MODEL_SERVING.getServiceToken(svc);
+        return sendJson(res, 200, Object.assign({ ok: true, id: svc.id, engine: svc.engine }, t));
       }
       if (!sAction && req.method === 'DELETE') {
         const out = await MODEL_SERVING.deleteService({ service: svc, io: io, servicesFile: SERVICES_FILE });
