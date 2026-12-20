@@ -165,6 +165,7 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none;bor
 
 /* ── 按钮 ── */
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:var(--control-h);padding:0 14px;border-radius:var(--radius);border:1px solid transparent;font-size:13px;font-weight:600;line-height:1;white-space:nowrap;cursor:pointer;font-family:inherit;transition:background-color .15s,color .15s,border-color .15s,box-shadow .15s}
+a.btn{text-decoration:none}
 .btn:active:not(:disabled){transform:translateY(1px)}
 .btn:disabled{opacity:.55;cursor:not-allowed}
 .btn[aria-busy="true"]{opacity:.75;pointer-events:none}
@@ -4173,6 +4174,7 @@ function renderModels() {
       ops += '<button class="btn btn-primary btn-sm" onclick="openModelChat(\'' + m.id + '\')">' + ic('message') + '测试对话</button>';
       ops += '<button class="btn btn-ghost btn-sm" onclick="openSvcModal(\'' + m.id + '\')">' + ic('play') + '部署服务</button>';
       ops += '<button class="btn btn-ghost btn-sm" onclick="openModelFiles(\'' + m.id + '\')">' + ic('file') + '文件清单</button>';
+      ops += '<a class="btn btn-ghost btn-sm" href="/api/model-training/models/' + encodeURIComponent(m.id) + '/download" download>' + ic('download') + '下载</a>';
     } else if (m.status === 'exporting') {
       ops += '<button class="btn btn-ghost btn-sm" onclick="refreshModelOne(\'' + m.id + '\')">' + ic('refresh') + '刷新状态</button>';
     } else if (m.status === 'failed') {

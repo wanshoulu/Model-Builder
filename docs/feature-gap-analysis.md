@@ -76,6 +76,7 @@
 - **导出执行**：`POST /api/model-training/jobs/:id/export-run` 在训练服务器上生成合并导出 YAML 并以后台进程执行（`LLaMA-Factory export`），日志/退出码沿用训练任务的 `logs/`、`run/` 约定；进度通过 `GET /api/model-training/models/:id/refresh` 对账（文件落盘/进程状态）。
 - **模型注册表**：`data/model-training/models.json`，字段含 `baseModel`、`stage`、`finetuningType`、`provenance`（种子、LoRA rank、学习率、轮数、数据集/评估集指纹与评估指标）、`exportDir`、`fileCount`、`sizeBytes`。
 - **模型视图**：「模型」页签展示导出卡片、血缘参数、评估摘要；支持测试对话（远端加载模型）、文件清单（`/files`）、导出日志（`/log`）、删除（联动清理远端导出目录）、失败重试。
+- **产物下载**：`GET /api/model-training/models/:id/download` 将导出目录打包为 `tar.gz` 流式下载（本地经 Git Bash `tar -czf -`，远端经 SSH exec 输出到响应流；先校验目录存在，完成态才允许下载），模型卡片提供「下载」按钮。
 - 测试：`tests/model-registry.test.js`（fake io，无 SSH 依赖）；本机全量 218 项、服务器 201 项通过。
 
 ### P0-2 推理服务化（已完成 v1）
@@ -93,4 +94,4 @@
 - **日志**：服务日志弹窗每 5 秒自动轮询刷新（保持滚动贴底），非 SSE 长连接。
 - **训练服务器弹窗**：补齐 `cliPath`（LLaMA-Factory CLI 路径）、`rlcdRoot`（RLCD 脚本根目录）、`windowsShell`（Windows 远端走 PowerShell 委派），并修复编辑本机服务器时缺 `local:true` 的问题。
 - **测试**：`tests/model-serving.test.js` 39 项（新增第 9 节 9 项：令牌/冲突/配额/GPU 指标）；本机全量 257 passed, 0 failed（14 套件）。
-- 剩余未做：GGUF/量化导出、模型产物下载、SSE 流式日志、GPU 指标时序（跨刷新历史）、多用户/令牌轮换。
+- 剩余未做：GGUF/量化导出、SSE 流式日志、GPU 指标时序（跨刷新历史）、多用户/令牌轮换。

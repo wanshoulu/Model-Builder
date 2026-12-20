@@ -1533,6 +1533,67 @@ function buildModelIo(server) {
   };
 }
 
+/** 把模型导出目录打包为 tar.gz 流式下载（本地经 Git Bash tar，远端经 SSH exec 输出到 stdout） */
+async function streamModelArchive(server, model, res) {
+  const workdir = server.remoteWorkdir || '~/ai-harbor-training';
+  const dir = MODEL_REGISTRY.exportDirOf(model.jobId);
+  const baseName = String(model.name || model.id || 'model').replace(/[^\w\u4e00-\u9fa5.-]+/g, '_').slice(0, 80) || 'model';
+  const filename = baseName + '.tar.gz';
+  try {
+    const chk = await sshExec(server, 'cd ' + wq(workdir) + ' && [ -d ' + wq(dir) + ' ] && echo __ARCHIVE_OK__', 15000);
+    if (!/__ARCHIVE_OK__/.test(chk.stdout || '')) {
+      return sendJson(res, 404, { ok: false, error: '导出目录不存在或已被清理' });
+    }
+    const cmd = 'cd ' + wq(workdir) + ' && tar -czf - -C ' + wq(dir) + ' .';
+    res.writeHead(200, {
+      'Content-Type': 'application/gzip',
+      'Content-Disposition': 'attachment; filename="' + filename + '"; filename*=UTF-8\'\'' + encodeURIComponent(filename),
+      'Cache-Control': 'no-store',
+    });
+    if (isLocal(server)) {
+      const child = cp.spawn(BASH_EXE, ['-s'], { windowsHide: true });
+      let done = false;
+      const finish = function () { if (done) return; done = true; try { res.end(); } catch (e) {} };
+      child.stdout.on('data', function (d) { res.write(d); });
+      child.stderr.on('data', function () {});
+      child.on('error', function () { try { res.destroy(); } catch (e) {} });
+      child.on('close', finish);
+      child.stdin.write(cmd + '\n');
+      child.stdin.end();
+      return;
+    }
+    const conn = new Client();
+    let finished = false;
+    const done = function () {
+      if (finished) return; finished = true;
+      try { conn.end(); } catch (e) {}
+      try { res.end(); } catch (e) {}
+    };
+    conn.on('ready', function () {
+      conn.exec(cmd, { pty: false }, function (err, stream) {
+        if (err) { try { conn.end(); } catch (e) {} try { res.destroy(); } catch (e) {} return; }
+        stream.on('data', function (d) { res.write(d); });
+        stream.stderr.on('data', function () {});
+        stream.on('close', done);
+        stream.on('exit', function () { setTimeout(done, 300); });
+      });
+    }).on('error', function () { done(); }).connect({
+      host: server.host,
+      port: server.port || 22,
+      username: server.username,
+      password: decSecret(server.password) || undefined,
+      privateKey: decSecret(server.privateKey) || undefined,
+      readyTimeout: 15000,
+      keepaliveInterval: 10000,
+      hostHash: 'sha256',
+      hostVerifier: hostVerifierFor(server),
+    });
+  } catch (e) {
+    if (!res.headersSent) return sendJson(res, 502, { ok: false, error: e.message || '下载失败' });
+    try { res.destroy(); } catch (err) {}
+  }
+}
+
 async function handleModelTrainingRequest(req, res) {
   const pathname = req.pathname || req.url;
 
@@ -2728,7 +2789,7 @@ async function handleModelTrainingRequest(req, res) {
     return sendJson(res, 200, { ok: true, models: models });
   }
 
-  const modelMatch = pathname.match(/^\/api\/model-training\/models\/([^\/]+)(?:\/(chat|files|log|refresh))?$/);
+  const modelMatch = pathname.match(/^\/api\/model-training\/models\/([^\/]+)(?:\/(chat|files|log|refresh|download))?$/);
   if (modelMatch) {
     const modelId = modelMatch[1];
     const mAction = modelMatch[2];
@@ -2767,6 +2828,11 @@ async function handleModelTrainingRequest(req, res) {
         const lines = parseInt(u.searchParams.get('lines'), 10) || 300;
         const out = await MODEL_REGISTRY.readModelLog({ model: model, io: buildModelIo(mServer), lines: lines });
         return sendJson(res, 200, { ok: true, log: out.log, totalLines: out.totalLines });
+      }
+      if (mAction === 'download' && req.method === 'GET') {
+        if (!mServer) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        if (model.status !== 'completed') return sendJson(res, 400, { ok: false, error: '模型导出尚未完成，无法下载' });
+        return streamModelArchive(mServer, model, res);
       }
       if (!mAction && req.method === 'DELETE') {
         const io = mServer ? buildModelIo(mServer) : null;
