@@ -170,7 +170,10 @@ function resolvePyBin(server) {
     if (/^[A-Za-z]:[\\/]/.test(cli)) return dir + '/python.exe'; // Windows 本地 venv
     return dir + '/python';                                      // 远端 Linux / Git Bash
   }
-  return isLocal(s) ? 'python' : 'python3';
+  // 本机模式也按平台区分：Linux/macOS 上通常只有 python3（无 python 别名），
+  // 只有 Windows 本地（Git Bash）才优先 'python'。
+  if (isLocal(s)) return process.platform === 'win32' ? 'python' : 'python3';
+  return 'python3';
 }
 
 /**
