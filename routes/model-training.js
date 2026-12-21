@@ -992,6 +992,8 @@ function compactFunnel(f) {
       embedded: f.embeddingDedup.embedded, removed: f.embeddingDedup.removed,
       skipped: f.embeddingDedup.skipped,
     } : null,
+    dedupStrategy: f.dedupStrategy || 'drop',
+    mergedCount: f.mergedCount || 0,
     llmJudge: f.llmJudge ? {
       enabled: f.llmJudge.enabled, threshold: f.llmJudge.threshold,
       judged: f.llmJudge.judged, failed: f.llmJudge.failed, average: f.llmJudge.average,
@@ -1015,6 +1017,7 @@ function normalizeProvenance(p, ds) {
     // 子对象同样白名单：避免把 apiKey 之类藏进 rules 里写进 meta
     const RULE_KEYS = [
       'minScore', 'targetLang', 'minLen', 'maxLen', 'semanticThreshold',
+      'dedupStrategy',
       'llmJudge', 'judgeThreshold', 'judgeBackend', 'lang',
       'embeddingDedup', 'embeddingBackend', 'embeddingModel', 'embeddingThreshold',
       'templateId',
@@ -2070,7 +2073,7 @@ async function handleModelTrainingRequest(req, res) {
   if (pathname === '/api/model-training/settings/notifications' && req.method === 'GET') {
     return sendJson(res, 200, {
       ok: true, events: NOTIFY.EVENTS, types: NOTIFY.WEBHOOK_TYPES,
-      webhooks: NOTIFY.listWebhooks(), deliveries: NOTIFY.listDeliveries(),
+      webhooks: NOTIFY.listWebhooks(), deliveries: NOTIFY.listDeliveries(), email: NOTIFY.listEmail(),
     });
   }
   if (pathname === '/api/model-training/settings/notifications' && req.method === 'POST') {
@@ -2078,8 +2081,9 @@ async function handleModelTrainingRequest(req, res) {
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
     const p = body.data || {};
     try {
-      const webhooks = NOTIFY.saveWebhooks(p.webhooks);
-      return sendJson(res, 200, { ok: true, webhooks: webhooks });
+      const webhooks = p.webhooks !== undefined ? NOTIFY.saveWebhooks(p.webhooks) : NOTIFY.listWebhooks();
+      const email = p.email !== undefined ? NOTIFY.saveEmail(p.email) : NOTIFY.listEmail();
+      return sendJson(res, 200, { ok: true, webhooks: webhooks, email: email });
     } catch (e) {
       return sendJson(res, 400, { ok: false, error: String((e && e.message) || e) });
     }
@@ -2089,7 +2093,8 @@ async function handleModelTrainingRequest(req, res) {
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
     const id = String((body.data || {}).id || '');
     try {
-      const r = await NOTIFY.testWebhook(id);
+      const isEmail = String((body.data || {}).channel || '') === 'email';
+      const r = isEmail ? await NOTIFY.testEmail() : await NOTIFY.testWebhook(id);
       return sendJson(res, 200, { ok: !!r.ok, result: r, error: r.ok ? undefined : ('推送失败：' + (r.error || '未知')) });
     } catch (e) {
       return sendJson(res, 404, { ok: false, error: String((e && e.message) || e) });

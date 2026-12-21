@@ -1180,6 +1180,13 @@ a.btn{text-decoration:none}
           <select id="impLang"><option value="">不检查</option><option value="zh">中文</option><option value="en">英文</option><option value="ja">日文</option><option value="ko">韩文</option><option value="ru">俄文</option><option value="ar">阿拉伯文</option></select>
         </div>
         <div class="field wide"><label class="inline-check"><input type="checkbox" id="impSemFilter" checked> 语义去重（3-gram 近似，慢但更干净）</label></div>
+        <div class="field"><label>去重策略</label>
+          <select id="impDedupStrategy">
+            <option value="drop">删除重复样本（默认）</option>
+            <option value="merge">合并重复样本（保留首条并记录合并数）</option>
+          </select>
+          <div class="hint">作用于精确去重与 3-gram 语义去重；合并策略保留首条，报告记录每组被合并的样本数与下标</div>
+        </div>
         <div class="field wide"><label class="inline-check"><input type="checkbox" id="impEmbedFilter"> Embedding 语义去重（向量余弦，抓同义改写；需在高级质检配置后端）</label></div>
         <div class="field wide">
           <details id="impAdv">
@@ -1967,6 +1974,21 @@ a.btn{text-decoration:none}
     <div id="notifyList"></div>
     <div class="note">支持飞书、钉钉、企业微信、Slack 自定义机器人与通用 JSON。钉钉/飞书可填写加签密钥（自动在请求中附加 timestamp 与 HMAC-SHA256 sign）。推送失败只记录在下方「最近投递」，不影响主流程。Webhook 地址与密钥只显示是否已配置，留空表示保持不变。</div>
     <div style="margin:10px 0 0"><button class="btn btn-ghost btn-sm" onclick="addNotifyForm()"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-plus"/></svg>添加 Webhook</button></div>
+    <div class="section-title" style="margin-top:16px">邮件通知（SMTP）</div>
+    <div style="border:1px solid var(--border);border-radius:8px;padding:10px">
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+        <label class="inline-check"><input type="checkbox" id="emEnabled"> 启用邮件通知</label>
+        <button class="btn btn-ghost btn-sm" onclick="testEmailNotify()">发送测试邮件</button>
+      </div>
+      <div class="field"><label for="emHost">SMTP 主机</label><input id="emHost" type="text" placeholder="smtp.example.com"></div>
+      <div class="field"><label for="emPort">端口</label><input id="emPort" type="number" min="1" max="65535" placeholder="465 / 587 / 25"></div>
+      <div class="field"><label class="inline-check"><input type="checkbox" id="emSecure"> 直连 TLS（465 端口勾选；587 通常不勾选，自动 STARTTLS）</label></div>
+      <div class="field"><label for="emUser">用户名</label><input id="emUser" type="text" autocomplete="off" placeholder="选填"></div>
+      <div class="field"><label for="emPass">密码 / 授权码</label><input id="emPass" type="password" autocomplete="off" placeholder="留空保持不变"></div>
+      <div class="field"><label for="emFrom">发件人</label><input id="emFrom" type="text" placeholder="默认同用户名"></div>
+      <div class="field"><label for="emTo">收件人（逗号分隔，最多 20 个）</label><input id="emTo" type="text" placeholder="ops@example.com, oncall@example.com"></div>
+      <div id="emailEvents" style="display:flex;gap:10px;flex-wrap:wrap"></div>
+    </div>
     <div class="section-title" style="margin-top:16px">最近投递</div>
     <div id="notifyDeliveries" class="note" style="font-size:12px"></div>
     <div class="actions" style="margin-top:14px">
@@ -2628,6 +2650,7 @@ function openImportModal() {
   $('impPath').value = ''; $('impContent').value = '';
   $('impTargetKind').value = ''; $('impLang').value = '';
   $('impSemFilter').checked = true;
+  $('impDedupStrategy').value = 'drop';
   $('impMinScore').value = '0'; $('impJudge').checked = false;
   $('impJudgeBackend').value = 'cloud'; $('impJudgeLimit').value = '20'; $('impJudgeThreshold').value = '0.5';
   $('impEmbedFilter').checked = false; $('impEmbedBackend').value = 'cloud';
@@ -2644,6 +2667,7 @@ function impQualityParams() {
   var jt = parseFloat($('impJudgeThreshold').value);
   return {
     minScore: parseFloat($('impMinScore').value) || 0,
+    dedupStrategy: ($('impDedupStrategy') && $('impDedupStrategy').value) || 'drop',
     llmJudge: $('impJudge').checked,
     judgeBackend: $('impJudgeBackend').value,
     judgeModel: $('impJudgeModel').value.trim() || undefined,
@@ -2770,6 +2794,7 @@ async function analyzeImport() {
         '<b>布局嗅探</b>：' + esc(data.layout.layout) + '（置信度 ' + Math.round(data.layout.confidence * 100) + '%）— ' + esc(data.layout.reason) + '<br>' +
         '<b>质检漏斗（7 段）</b>：' + f.total + ' 条 → <b>' + f.passed + ' 条</b> 通过（' + (f.passRate * 100).toFixed(0) + '%）<br>' +
         f.stages.filter(s => s.removed > 0).map(s => '· ' + esc(s.stage) + ' 拦 ' + s.removed + ' 条：' + esc(s.reason)).join('<br>') +
+        (f.mergedCount ? '<br><b>去重策略</b>：合并（' + f.mergedCount + ' 条重复样本并入保留样本）' : '') +
         qHtml +
       '</div>' +
       (data.preview.length ? '<div class="hint">通过样本预览：' + esc(String((data.preview[0] || {}).instruction || JSON.stringify(data.preview[0]).slice(0, 80))) + '…</div>' : '');
@@ -6287,6 +6312,7 @@ function renderParallelChart(r) {
 // ── 通知设置（Webhook）──
 var _notifyDrafts = [];
 var _notifyEvents = [];
+var _emailCfg = null;
 var _notifyTypes = [];
 var _auditEvents = [];
 function auditEventLabel(id) {
@@ -6988,6 +7014,21 @@ async function openNotifyModal() {
     _notifyDrafts = (data.webhooks || []).map(function (w) {
       return { id: w.id, name: w.name || '', type: w.type || 'generic', urlMasked: w.urlMasked || '', urlInput: '', hasSecret: !!w.hasSecret, secretInput: '', events: w.events || [], enabled: w.enabled !== false };
     });
+    _emailCfg = data.email || null;
+    $('emEnabled').checked = !!(_emailCfg && _emailCfg.enabled);
+    $('emHost').value = (_emailCfg && _emailCfg.host) || '';
+    $('emPort').value = (_emailCfg && _emailCfg.port) || '';
+    $('emSecure').checked = !!(_emailCfg && _emailCfg.secure);
+    $('emUser').value = (_emailCfg && _emailCfg.user) || '';
+    $('emPass').value = '';
+    $('emPass').placeholder = (_emailCfg && _emailCfg.hasPassword) ? '密码已配置（留空保持不变）' : '留空表示不认证';
+    $('emFrom').value = (_emailCfg && _emailCfg.from) || '';
+    $('emTo').value = (_emailCfg && Array.isArray(_emailCfg.to)) ? _emailCfg.to.join(', ') : '';
+    var evs = _notifyEvents.map(function (e) {
+      var on = !_emailCfg || !_emailCfg.events || _emailCfg.events.indexOf(e.id) >= 0;
+      return '<label class="inline-check"><input type="checkbox" id="em-ev-' + e.id + '"' + (on ? ' checked' : '') + '> ' + esc(e.label) + '</label>';
+    }).join('');
+    $('emailEvents').innerHTML = evs;
     renderNotifyList();
     renderNotifyDeliveries(data.deliveries || []);
   } catch (e) { toast('通知设置加载失败：' + e.message, 'err'); }
@@ -7041,6 +7082,19 @@ function addNotifyForm() {
   _notifyDrafts.push({ id: '', name: '', type: 'generic', urlMasked: '', urlInput: '', hasSecret: false, secretInput: '', events: _notifyEvents.map(function (e) { return e.id; }), enabled: true });
   renderNotifyList();
 }
+function collectEmailDraft() {
+  return {
+    enabled: $('emEnabled').checked,
+    host: $('emHost').value.trim(),
+    port: parseInt($('emPort').value, 10) || 0,
+    secure: $('emSecure').checked,
+    user: $('emUser').value.trim(),
+    pass: $('emPass').value,
+    from: $('emFrom').value.trim(),
+    to: $('emTo').value.trim(),
+    events: _notifyEvents.filter(function (e) { var c = $('em-ev-' + e.id); return c && c.checked; }).map(function (e) { return e.id; }),
+  };
+}
 function removeNotifyDraft(i) {
   collectNotifyDrafts();
   _notifyDrafts.splice(i, 1);
@@ -7055,15 +7109,32 @@ async function submitNotify() {
       webhooks: _notifyDrafts.map(function (w) {
         return { id: w.id || undefined, name: w.name, type: w.type, url: w.urlInput || '', secret: w.secretInput || '', events: w.events, enabled: w.enabled };
       }),
+      email: collectEmailDraft(),
     });
     _notifyDrafts = (data.webhooks || []).map(function (w) {
       return { id: w.id, name: w.name, type: w.type, urlMasked: w.urlMasked, urlInput: '', hasSecret: !!w.hasSecret, secretInput: '', events: w.events, enabled: w.enabled };
     });
     renderNotifyList();
+    if (data.email) {
+      _emailCfg = data.email;
+      $('emPass').value = '';
+      $('emPass').placeholder = _emailCfg.hasPassword ? '密码已配置（留空保持不变）' : '留空表示不认证';
+    }
     toast('通知设置已保存');
     try { var d2 = await api('/settings/notifications'); renderNotifyDeliveries(d2.deliveries || []); } catch (e) {}
   } catch (e) { toast('保存失败：' + e.message, 'err'); }
   finally { btn.disabled = false; }
+}
+async function testEmailNotify() {
+  try {
+    var saved = await api('/settings/notifications', 'POST', { email: collectEmailDraft() });
+    _emailCfg = saved.email || _emailCfg;
+    $('emPass').value = '';
+    $('emPass').placeholder = (_emailCfg && _emailCfg.hasPassword) ? '密码已配置（留空保持不变）' : '留空表示不认证';
+    await api('/settings/notifications/test', 'POST', { channel: 'email' });
+    toast('测试邮件已发送');
+  } catch (e) { toast('测试邮件发送失败：' + e.message, 'err'); }
+  try { var d2 = await api('/settings/notifications'); renderNotifyDeliveries(d2.deliveries || []); } catch (e) {}
 }
 async function testNotifyDraft(i) {
   collectNotifyDrafts();

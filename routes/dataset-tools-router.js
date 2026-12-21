@@ -36,6 +36,7 @@ function buildFunnelOptions(p, sniff, targetKind) {
     targetLang: p.targetLang || null,
     minLen: p.minLen, maxLen: p.maxLen, minScore: p.minScore,
     semanticThreshold: p.semanticThreshold,
+    dedupStrategy: p.dedupStrategy === 'merge' ? 'merge' : 'drop',
     embedder: embedderFromParams(p),
     judge: createLlmJudge(Object.assign({}, p, { targetKind })),
     judgeLimit: p.judgeLimit, judgeBatchSize: p.judgeBatchSize, judgeThreshold: p.judgeThreshold,
@@ -46,6 +47,10 @@ function summarizeFunnel(funnel) {
     total: funnel.total, passed: funnel.passed, passRate: funnel.passRate,
     stages: funnel.stages, quality: funnel.quality || null, llmJudge: funnel.llmJudge || null,
     embeddingDedup: funnel.embeddingDedup || null,
+    dedupStrategy: funnel.dedupStrategy || 'drop',
+    mergedCount: funnel.mergedCount || 0,
+    merged: funnel.merged || [],
+    mergedTruncated: !!funnel.mergedTruncated,
   };
 }
 
@@ -296,6 +301,7 @@ async function handleDatasetToolsRequest(req, res) {
             minLen: p.minLen || null, maxLen: p.maxLen || null,
             minScore: Number(p.minScore) || 0,
             semanticThreshold: p.semanticThreshold || null,
+            dedupStrategy: p.dedupStrategy === 'merge' ? 'merge' : 'drop',
             llmJudge: !!p.llmJudge,
             embeddingDedup: !!p.embeddingDedup,
             embeddingBackend: p.embeddingDedup ? (p.embeddingBackend === 'remote' ? 'remote' : 'cloud') : null,

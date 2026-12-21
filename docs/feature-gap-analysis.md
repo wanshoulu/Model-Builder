@@ -95,7 +95,7 @@
 - **日志**：服务日志弹窗每 5 秒自动轮询刷新（保持滚动贴底），非 SSE 长连接。
 - **训练服务器弹窗**：补齐 `cliPath`（LLaMA-Factory CLI 路径）、`rlcdRoot`（RLCD 脚本根目录）、`windowsShell`（Windows 远端走 PowerShell 委派），并修复编辑本机服务器时缺 `local:true` 的问题。
 - **测试**：`tests/model-serving.test.js` 39 项（新增第 9 节 9 项：令牌/冲突/配额/GPU 指标）；本机全量 257 passed, 0 failed（14 套件）。
-- 剩余未做：GGUF 导出（llama.cpp 转换）、邮件通道、GPU/loss 时序可视化图表。
+- 剩余未做：GGUF 导出（llama.cpp 转换）、GPU/loss 时序可视化图表。
 
 ### P0-3 评估升级（已完成 v1）
 
@@ -116,7 +116,7 @@
 - **前端**：顶栏新增「通知」入口与通知设置弹窗（Webhook 列表、类型/地址/事件订阅/启用开关、保存、测试、删除、最近投递记录）。
 - **Webhook 签名**：`routes/notify.js` 支持钉钉 / 飞书加签密钥（`secret` 字段，对外仅返回 `hasSecret`，更新时留空沿用旧值）：钉钉在请求 URL 追加 `timestamp`（毫秒）与 `sign=Base64(HMAC-SHA256(secret, timestamp+"\n"+secret))`；飞书在请求体追加 `timestamp`（秒）与同样的 `sign`；`emit` 与测试通知均走 `prepareSend`。前端通知弹窗每个 Webhook 增加加签密钥输入（password，已配置时显示「留空保持不变」）。
 - **测试**：新增 `tests/notify.test.js` 12 项（载荷格式、事件文案、URL 掩码、配置校验与合并、本地真实 HTTP 发送/500/超时、事件路由与投递记录上限、测试通知、钉钉/飞书加签）；本机全量 290 passed, 0 failed（16 套件）。
-- 剩余未做：GPU/loss 时序可视化图表（仅最新采样展示）、SSE 鉴权不可用时降级轮询的自动切换检测（当前按浏览器 EventSource 能力判断）、邮件通道。
+- 剩余未做：GPU/loss 时序可视化图表（仅最新采样展示）、SSE 鉴权不可用时降级轮询的自动切换检测（当前按浏览器 EventSource 能力判断）。
 
 ### P1 协作与安全（已完成 v1：审计 + CSRF）
 
@@ -223,3 +223,23 @@
 - **前端**：偏好标注弹窗新增最少票数选择（1/2/3）+「冲突队列」按钮 + 摘要（冲突/待补票/已裁决/已定/总数）+ 冲突样本列表（票数明细与「裁定 A / 裁定 B / 裁定平局」按钮），裁决后刷新列表与队列。
 - **测试**：`tests/dataset-review.test.js` 增至 23 项（新增模块测试：冲突/待补票/已定统计、裁决写入、标注员再标不覆盖裁决、撤销裁决回退、导出尊重裁决、非法索引/选择/数据集 id 400；真实服务测试：偏好冲突队列、人工裁决、已裁决计数、列表展示裁决结果、未鉴权 401）；本机全量 394 passed, 0 failed（24 套件）。
 - 剩余未做：按标注员权限隔离（当前分派仅为软分配）、κ 多分类版本。
+
+### P0-4 可观测性（补充：SMTP 邮件通知通道）
+- **模块**：`routes/notify.js` 引入 `node:net` / `node:tls`，无新依赖实现最小 SMTP 客户端：
+  - `smtpConnect({host,port,secure,timeoutMs})`：直连 TLS（465）或明文 / STARTTLS 升级（25/587），多行响应解析，AUTH LOGIN，超时与连接错误统一拒绝。
+  - `sendMail(cfg, subject, text, {timeoutMs})`：EHLO → STARTTLS（服务端支持时自动升级）→ AUTH LOGIN → MAIL FROM → RCPT TO → DATA（UTF-8 base64，主题 RFC 2047 编码）→ QUIT；返回 `{ok,status,error}`，不抛错。
+  - `normalizeEmail(input, prev)`：`enabled / host / port / secure / user / pass / from / to / events`；`to` 支持逗号分隔或数组，最多 20 个合法邮箱；密码留空沿用旧值，最长 500；启用或有 host 时校验主机与收件人。`settleEmail` 对外只返回 `hasPassword`。
+  - `saveEmail / listEmail` 持久化到 `data/model-training/settings.json`（与 webhooks 同文件，写盘保留彼此字段）；`emit` 按事件订阅发送邮件（结果记入最近 50 条投递，`type:'email'`）；`testEmail` 使用已保存配置发送测试邮件。
+- **接口**：`GET /api/model-training/settings/notifications` 返回 `email`；`POST /api/model-training/settings/notifications` 支持 `email` 字段（未传 `webhooks` 时保留原 webhook 列表）；`POST /settings/notifications/test` 支持 `{channel:'email'}`。
+- **前端**：通知弹窗新增「邮件通知（SMTP）」区（启用开关、主机、端口、直连 TLS、用户名、密码/授权码（已配置显示「留空保持不变」）、发件人、收件人、事件订阅、发送测试邮件）。
+- **测试**：`tests/notify.test.js` 增至 14 项（新增模块测试：邮件配置归一化与校验、密码留空沿用与掩码；真实 SMTP 会话测试（内存假 SMTP 服务器：EHLO → AUTH LOGIN → MAIL FROM → RCPT TO → DATA → QUIT 全流程与内容断言）、邮件事件路由与 testEmail、SMTP 失败不抛出且不影响其他通道）；本机全量 404 passed, 0 failed（24 套件）；服务器全量 387 passed, 0 failed。
+- 剩余未做：无（SMTP 邮件通道已实现）。
+
+### P1 数据治理（补充 v1.5：去重策略 merge / 合并报告）
+- **模块**：`routes/dataset-tools.js` 的 `qualityFunnel` 新增 `opts.dedupStrategy`（`drop` 默认 / `merge`）：
+  - 精确去重（规范化后哈希）与 3-gram 语义去重改为记录每个保留样本的重复组；`merge` 策略保留首条样本，报告新增 `dedupStrategy`、`mergedCount`（被合并重复样本总数）、`merged`（`{stage, keptIndex, count, sourceIndexes}`，最多 500 组、每组最多 100 个下标，超出置 `mergedTruncated`），阶段条目带 `strategy:'merge'` 与 `merged` 计数；`drop` 行为与报告输出保持兼容（`mergedCount=0`、`merged=[]`）。
+  - `routes/dataset-tools-router.js`：`buildFunnelOptions` 传递 `dedupStrategy`（仅 `merge` 生效，其余按 `drop`）；`summarizeFunnel` 返回 `dedupStrategy / mergedCount / merged / mergedTruncated`；`/convert` 血缘 `rules.dedupStrategy` 记录策略。
+  - `routes/model-training.js`：`compactFunnel` 保留 `dedupStrategy / mergedCount`，`normalizeProvenance` 白名单新增 `dedupStrategy`。
+- **前端**：导入弹窗新增「去重策略」下拉（删除重复样本 / 合并重复样本），`impQualityParams()` 随 analyze / convert 一并提交；质检报告展示合并条数。
+- **测试**：`tests/synth-capabilities.test.js` 增至 11 项（新增 4 项：drop 默认、merge 精确去重合并组与下标、merge 语义去重合并组、无重复）；新增 `tests/dedup-merge.test.js` 6 项（模块 3 项 + 真实服务 3 项：analyze merge/drop 报告、convert 血缘 rules 与 funnel.mergedCount）；本机全量 412 passed, 0 failed（25 套件）。
+- 剩余未做：跨数据集去重、去重阈值自动推荐。

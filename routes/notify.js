@@ -12,12 +12,15 @@
 
 const http = require('node:http');
 const https = require('node:https');
+const net = require('node:net');
+const tls = require('node:tls');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const STORE = require('./json-store');
 
 const SETTINGS_FILE = path.join(__dirname, '..', 'data', 'model-training', 'settings.json');
 const DEFAULT_TIMEOUT_MS = 5000;
+const DEFAULT_SMTP_TIMEOUT_MS = 8000;
 const MAX_DELIVERIES = 50;
 
 const EVENTS = [
@@ -44,6 +47,7 @@ function readSettings() {
   return {
     webhooks: Array.isArray(s.webhooks) ? s.webhooks : [],
     deliveries: Array.isArray(s.deliveries) ? s.deliveries : [],
+    email: (s.email && typeof s.email === 'object' && !Array.isArray(s.email)) ? s.email : null,
   };
 }
 
@@ -93,7 +97,7 @@ function saveWebhooks(input) {
   const next = list.map(function (w) {
     return normalizeWebhook(w, w && w.id ? prevById[w.id] : null);
   });
-  const settings = { webhooks: next, deliveries: cur.deliveries };
+  const settings = { webhooks: next, deliveries: cur.deliveries, email: cur.email };
   STORE.writeJsonSync(SETTINGS_FILE, settings);
   return settleWebhooks(next);
 }
@@ -111,6 +115,55 @@ function settleWebhooks(list) {
 
 function listWebhooks() { return settleWebhooks(readSettings().webhooks); }
 function listDeliveries() { return readSettings().deliveries.slice(0, MAX_DELIVERIES); }
+
+/** 邮件通道配置归一化：SMTP 主机/端口/加密/账号/收件人/事件 */
+function normalizeEmail(input, prev) {
+  const o = input && typeof input === 'object' ? input : {};
+  const existing = prev || {};
+  const enabled = o.enabled === undefined ? !!existing.enabled : !!o.enabled;
+  const host = String(o.host == null ? (existing.host || '') : o.host).trim().slice(0, 200);
+  const port = Math.max(1, Math.min(parseInt(o.port, 10) || parseInt(existing.port, 10) || 0, 65535));
+  const secure = o.secure === undefined
+    ? (existing.secure !== undefined ? !!existing.secure : port === 465)
+    : !!o.secure;
+  const user = String(o.user == null ? (existing.user || '') : o.user).trim().slice(0, 200);
+  const passIn = o.pass == null ? '' : String(o.pass);
+  if (passIn.length > 500) throw new Error('邮箱密码过长（最多 500 字符）');
+  const pass = passIn || existing.pass || '';
+  const from = String(o.from == null ? (existing.from || '') : o.from).trim().slice(0, 200) || user || 'model-builder@localhost';
+  let toRaw = o.to == null ? existing.to : o.to;
+  if (Array.isArray(toRaw)) toRaw = toRaw.join(',');
+  const to = String(toRaw || '').split(/[,;\s]+/).map(function (s) { return s.trim(); })
+    .filter(function (s) { return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s); }).slice(0, 20);
+  let events = Array.isArray(o.events) ? o.events.filter(function (e) { return EVENT_IDS.indexOf(e) >= 0; }) : null;
+  if (!events || !events.length) events = (existing.events && existing.events.length) ? existing.events : EVENT_IDS.slice();
+  const finalPort = port || (secure ? 465 : 25);
+  if (enabled || host) {
+    if (!host) throw new Error('SMTP 主机不能为空');
+    if (/\s/.test(host)) throw new Error('SMTP 主机格式非法');
+    if (!to.length) throw new Error('收件人不能为空（需为合法邮箱地址）');
+  }
+  return { enabled: enabled, host: host, port: finalPort, secure: secure, user: user, pass: pass, from: from, to: to, events: events };
+}
+
+/** 对外视图：密码只返回是否已配置 */
+function settleEmail(e) {
+  if (!e) return null;
+  return {
+    enabled: !!e.enabled, host: e.host || '', port: e.port || 0, secure: !!e.secure,
+    user: e.user || '', hasPassword: !!e.pass, from: e.from || '',
+    to: Array.isArray(e.to) ? e.to.slice() : [], events: Array.isArray(e.events) ? e.events.slice() : [],
+  };
+}
+
+function listEmail() { return settleEmail(readSettings().email); }
+
+function saveEmail(input) {
+  const cur = readSettings();
+  const email = normalizeEmail(input, cur.email);
+  STORE.writeJsonSync(SETTINGS_FILE, { webhooks: cur.webhooks, deliveries: cur.deliveries, email: email });
+  return settleEmail(email);
+}
 
 function fmtNum(v, digits) {
   const n = Number(v);
@@ -237,6 +290,157 @@ function sendWebhook(url, payload, opts) {
   });
 }
 
+/**
+ * 最小 SMTP 客户端（net/tls，无外部依赖）：
+ * 支持直连 TLS（secure=true，如 465）与明文 / STARTTLS 升级（如 25 / 587），
+ * 支持 AUTH LOGIN（有 user 时）、多收件人、UTF-8 主题与正文（base64 编码）。
+ */
+function smtpConnect(opts) {
+  const host = opts.host, port = opts.port, secure = !!opts.secure;
+  const timeoutMs = Number(opts.timeoutMs) || DEFAULT_SMTP_TIMEOUT_MS;
+  return new Promise(function (resolve, reject) {
+    let socket = null, buf = '', lines = [], queue = [], waiter = null, failed = null, settled = false;
+
+    function fail(err) {
+      if (!failed) failed = err instanceof Error ? err : new Error(String(err));
+      if (waiter) { const w = waiter; waiter = null; w.reject(failed); }
+      if (!settled) { settled = true; reject(failed); }
+    }
+    function flush() {
+      while (true) {
+        const i = buf.indexOf('\n');
+        if (i < 0) break;
+        const line = buf.slice(0, i).replace(/\r$/, '');
+        buf = buf.slice(i + 1);
+        lines.push(line);
+        const m = line.match(/^(\d{3})([ -])/);
+        if (m && m[2] === ' ') {
+          const resp = { code: parseInt(m[1], 10), text: lines.join('\n') };
+          lines = [];
+          if (waiter) { const w = waiter; waiter = null; w.resolve(resp); }
+          else queue.push(resp);
+        }
+      }
+    }
+    function onData(c) { buf += c.toString('utf8'); flush(); }
+    function onError(e) { fail(e); }
+    function onTimeout() { fail(new Error('SMTP 超时（' + timeoutMs + 'ms）')); }
+    function onClose() { if (!failed) fail(new Error('SMTP 连接已关闭')); }
+    function bind(sock) {
+      socket = sock;
+      sock.setTimeout(timeoutMs);
+      sock.on('data', onData);
+      sock.on('error', onError);
+      sock.on('timeout', onTimeout);
+      sock.on('close', onClose);
+    }
+    function unbind(sock) {
+      sock.removeListener('data', onData);
+      sock.removeListener('error', onError);
+      sock.removeListener('timeout', onTimeout);
+      sock.removeListener('close', onClose);
+    }
+    function connected() {
+      if (settled) return;
+      settled = true;
+      resolve({
+        readResponse: function () {
+          if (queue.length) return Promise.resolve(queue.shift());
+          if (failed) return Promise.reject(failed);
+          return new Promise(function (res, rej) { waiter = { resolve: res, reject: rej }; });
+        },
+        send: function (line) {
+          if (failed) return Promise.reject(failed);
+          return new Promise(function (res, rej) {
+            try {
+              socket.write(line + '\r\n', function (err) { if (err) rej(err); else res(); });
+            } catch (e) { rej(e); }
+          });
+        },
+        cmd: async function (line) {
+          await this.send(line);
+          return this.readResponse();
+        },
+        upgradeTls: function () {
+          return new Promise(function (res, rej) {
+            const old = socket;
+            unbind(old);
+            const t = tls.connect({ socket: old, servername: host }, function () { bind(t); res(); });
+            t.once('error', function (e) { rej(e); });
+          });
+        },
+        close: function () { try { socket.end(); } catch (e) { /* ignore */ } },
+        destroy: function () { try { socket.destroy(); } catch (e) { /* ignore */ } },
+      });
+    }
+    let sock;
+    if (secure) sock = tls.connect({ host: host, port: port, servername: host }, connected);
+    else sock = net.connect({ host: host, port: port }, connected);
+    bind(sock);
+  });
+}
+
+/** 发送一封纯文本邮件；不抛错，返回 { ok, status, error } */
+async function sendMail(cfg, subject, text, opts) {
+  const o = opts || {};
+  const timeoutMs = Number(o.timeoutMs) || DEFAULT_SMTP_TIMEOUT_MS;
+  const port = cfg.port || (cfg.secure ? 465 : 25);
+  let client = null;
+  try {
+    client = await smtpConnect({ host: cfg.host, port: port, secure: !!cfg.secure, timeoutMs: timeoutMs });
+    const greet = await client.readResponse();
+    if (greet.code !== 220) throw new Error('SMTP 握手失败：' + greet.code);
+    let ehlo = await client.cmd('EHLO model-builder');
+    if (ehlo.code !== 250) throw new Error('SMTP EHLO 失败：' + ehlo.code);
+    if (!cfg.secure && /STARTTLS/i.test(ehlo.text)) {
+      const r = await client.cmd('STARTTLS');
+      if (r.code !== 220) throw new Error('SMTP STARTTLS 失败：' + r.code);
+      await client.upgradeTls();
+      ehlo = await client.cmd('EHLO model-builder');
+      if (ehlo.code !== 250) throw new Error('SMTP EHLO 失败：' + ehlo.code);
+    }
+    if (cfg.user) {
+      const a1 = await client.cmd('AUTH LOGIN');
+      if (a1.code !== 334) throw new Error('SMTP AUTH LOGIN 失败：' + a1.code);
+      const a2 = await client.cmd(Buffer.from(String(cfg.user), 'utf8').toString('base64'));
+      if (a2.code !== 334) throw new Error('SMTP 用户名认证失败：' + a2.code);
+      const a3 = await client.cmd(Buffer.from(String(cfg.pass || ''), 'utf8').toString('base64'));
+      if (a3.code !== 235) throw new Error('SMTP 认证失败：' + a3.code);
+    }
+    const from = cfg.from || cfg.user || 'model-builder@localhost';
+    const mf = await client.cmd('MAIL FROM:<' + from + '>');
+    if (mf.code !== 250) throw new Error('SMTP MAIL FROM 失败：' + mf.code);
+    for (const to of (cfg.to || [])) {
+      const rc = await client.cmd('RCPT TO:<' + to + '>');
+      if (rc.code !== 250 && rc.code !== 251) throw new Error('SMTP RCPT TO 失败：' + rc.code);
+    }
+    const dataResp = await client.cmd('DATA');
+    if (dataResp.code !== 354) throw new Error('SMTP DATA 失败：' + dataResp.code);
+    const b64 = Buffer.from(String(text || ''), 'utf8').toString('base64').replace(/(.{76})/g, '$1\r\n');
+    const message = [
+      'From: <' + from + '>',
+      'To: ' + (cfg.to || []).join(', '),
+      'Subject: =?UTF-8?B?' + Buffer.from(String(subject || ''), 'utf8').toString('base64') + '?=',
+      'Date: ' + new Date().toUTCString(),
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=UTF-8',
+      'Content-Transfer-Encoding: base64',
+      '',
+      b64,
+      '',
+    ].join('\r\n');
+    await client.send(message + '.');
+    const done = await client.readResponse();
+    if (done.code !== 250) throw new Error('SMTP 发送失败：' + done.code);
+    await client.cmd('QUIT').catch(function () {});
+    client.close();
+    return { ok: true, status: done.code, error: null };
+  } catch (e) {
+    if (client) { try { client.destroy(); } catch (err) { /* ignore */ } }
+    return { ok: false, status: 0, error: String((e && e.message) || e).slice(0, 300) };
+  }
+}
+
 function recordDeliveries(items) {
   if (!items || !items.length) return;
   try {
@@ -245,7 +449,7 @@ function recordDeliveries(items) {
       const deliveries = Array.isArray(s.deliveries) ? s.deliveries.slice() : [];
       items.forEach(function (it) { deliveries.unshift(it); });
       if (deliveries.length > MAX_DELIVERIES) deliveries.length = MAX_DELIVERIES;
-      return { webhooks: Array.isArray(s.webhooks) ? s.webhooks : [], deliveries: deliveries };
+      return { webhooks: Array.isArray(s.webhooks) ? s.webhooks : [], deliveries: deliveries, email: s.email };
     });
   } catch (e) { /* 记录失败不影响发送 */ }
 }
@@ -260,7 +464,10 @@ async function emit(event, data, opts) {
   const targets = settings.webhooks.filter(function (w) {
     return w && w.enabled !== false && Array.isArray(w.events) && w.events.indexOf(event) >= 0;
   });
-  if (!targets.length) return [];
+  const emailCfg = settings.email;
+  const emailOn = !!(emailCfg && emailCfg.enabled && emailCfg.host && Array.isArray(emailCfg.to) && emailCfg.to.length &&
+    Array.isArray(emailCfg.events) && emailCfg.events.indexOf(event) >= 0);
+  if (!targets.length && !emailOn) return [];
   const d = describeEvent(event, data);
   const results = await Promise.all(targets.map(async function (w) {
     const payload = formatPayload(w.type, event, d.title, d.text, data);
@@ -273,6 +480,14 @@ async function emit(event, data, opts) {
       title: d.title,
     };
   }));
+  if (emailOn) {
+    const r = await sendMail(emailCfg, '【Model Builder】' + d.title, d.title + '\n' + d.text, o);
+    results.push({
+      id: 'dl-' + crypto.randomBytes(4).toString('hex'), at: Date.now(), event: event,
+      webhookId: 'email', webhookName: '邮件通知', type: 'email', ok: !!r.ok,
+      status: r.status || 0, error: r.error ? String(r.error).slice(0, 300) : null, title: d.title,
+    });
+  }
   recordDeliveries(results);
   return results;
 }
@@ -295,9 +510,27 @@ async function testWebhook(id, opts) {
   return r;
 }
 
+/** 发送一封测试邮件（使用已保存的邮件配置，不要求订阅事件） */
+async function testEmail(opts) {
+  const email = readSettings().email;
+  if (!email || !email.host || !Array.isArray(email.to) || !email.to.length) {
+    throw new Error('邮件通知尚未配置（需要 SMTP 主机与收件人）');
+  }
+  const title = '测试通知';
+  const text = '这是一条来自 Model Builder 的测试邮件（配置已生效）。';
+  const r = await sendMail(email, '【Model Builder】' + title, title + '\n' + text, opts);
+  recordDeliveries([{
+    id: 'dl-' + crypto.randomBytes(4).toString('hex'), at: Date.now(), event: 'test',
+    webhookId: 'email', webhookName: '邮件通知', type: 'email', ok: !!r.ok,
+    status: r.status || 0, error: r.error ? String(r.error).slice(0, 300) : null, title: title,
+  }]);
+  return r;
+}
+
 module.exports = {
   SETTINGS_FILE, DEFAULT_TIMEOUT_MS, MAX_DELIVERIES,
   EVENTS, WEBHOOK_TYPES, maskUrl, readSettings, saveWebhooks, listWebhooks, listDeliveries,
   describeEvent, formatPayload, sendWebhook, emit, testWebhook,
   signDingTalkUrl, signFeishuPayload, prepareSend,
+  normalizeEmail, settleEmail, listEmail, saveEmail, sendMail, smtpConnect, testEmail,
 };

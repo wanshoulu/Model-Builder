@@ -168,22 +168,45 @@ function scoreSamples(samples, opts) {
 // ── 质检漏斗（确定性 6 段；第 7 段 LLM 裁判见 qualityFunnelAsync）──
 function qualityFunnel(samples, opts) {
   opts = opts || {};
-  const report = { stages: [], total: samples.length };
+  const strategy = opts.dedupStrategy === 'merge' ? 'merge' : 'drop';
+  const report = {
+    stages: [], total: samples.length,
+    dedupStrategy: strategy, merged: [], mergedCount: 0, mergedTruncated: false,
+  };
   let cur = samples.slice();
-  const drop = (stage, kept, reason) => {
-    report.stages.push({ stage, input: cur.length, removed: cur.length - kept.length, reason });
+  // 合并策略：把重复样本合并进首条（保留一条），记录被合并的原始下标与合并数
+  const addMerge = (stage, keptIndex, sourceIndexes) => {
+    report.mergedCount += sourceIndexes.length;
+    if (report.merged.length >= 500) { report.mergedTruncated = true; return; }
+    report.merged.push({
+      stage: stage, keptIndex: keptIndex, count: sourceIndexes.length,
+      sourceIndexes: sourceIndexes.slice(0, 100),
+    });
+  };
+  const drop = (stage, kept, reason, merges) => {
+    const entry = { stage, input: cur.length, removed: cur.length - kept.length, reason };
+    if (strategy === 'merge' && Array.isArray(merges)) {
+      entry.strategy = 'merge';
+      entry.merged = merges.reduce((a, m) => a + m.length, 0);
+    }
+    report.stages.push(entry);
     cur = kept;
   };
 
   // ① 精确去重（规范化后哈希——空格/大小写折叠）
   {
-    const seen = new Set();
-    const kept = [];
-    for (const s of cur) {
+    const seen = new Map();
+    const kept = [], merges = [];
+    for (let i = 0; i < cur.length; i++) {
+      const s = cur[i];
       const norm = JSON.stringify(s).toLowerCase().replace(/\s+/g, ' ');
-      if (!seen.has(norm)) { seen.add(norm); kept.push(s); }
+      if (!seen.has(norm)) { seen.set(norm, kept.length); kept.push(s); merges.push([]); }
+      else if (strategy === 'merge') merges[seen.get(norm)].push(i);
     }
-    drop('exact_dedup', kept, '规范化（小写+空白折叠）后完全相同的样本');
+    if (strategy === 'merge') merges.forEach((idx, k) => { if (idx.length) addMerge('exact_dedup', k, idx); });
+    drop('exact_dedup', kept,
+      '规范化（小写+空白折叠）后完全相同的样本' + (strategy === 'merge' ? '（合并策略：保留首条并记录合并数）' : ''),
+      merges);
   }
 
   // ② 长度过滤（指令/回答过短通常是退化样本，过长通常跑题）
@@ -246,13 +269,14 @@ function qualityFunnel(samples, opts) {
       return JSON.stringify(s);
     };
     const grams = cur.map(s => ngrams(fpText(s), 3));
-    const kept = [], keptGrams = [];
+    const kept = [], keptGrams = [], merges = [];
     // 倒排索引预筛：只对共享 ≥1 个 gram 的候选对计算 Jaccard（inter=0 时必为 0，跳过
     // 不改变结果）——不相似语料从 O(n²) 全对比降为近似线性，避免大库同步阻塞事件循环
     const gramIndex = new Map();
     for (let i = 0; i < cur.length; i++) {
       const a = grams[i];
       let dup = false;
+      let dupJ = -1;
       if (a.size) {
         const cand = new Set();
         for (const g of a) { const list = gramIndex.get(g); if (list) for (const j of list) cand.add(j); }
@@ -261,16 +285,21 @@ function qualityFunnel(samples, opts) {
           let inter = 0;
           for (const g of a) if (b.has(g)) inter++;
           const jaccard = inter / (a.size + b.size - inter);
-          if (jaccard >= threshold) { dup = true; break; }
+          if (jaccard >= threshold) { dup = true; dupJ = j; break; }
         }
       }
       if (!dup) {
-        kept.push(cur[i]); keptGrams.push(a);
+        kept.push(cur[i]); keptGrams.push(a); merges.push([]);
         const idx = keptGrams.length - 1;
         for (const g of a) { let list = gramIndex.get(g); if (!list) { list = []; gramIndex.set(g, list); } list.push(idx); }
+      } else if (strategy === 'merge' && dupJ >= 0) {
+        merges[dupJ].push(i);
       }
     }
-    drop('semantic_dedup', kept, `3-gram Jaccard ≥ ${threshold}（近似语义重复）`);
+    if (strategy === 'merge') merges.forEach((idx, k) => { if (idx.length) addMerge('semantic_dedup', k, idx); });
+    drop('semantic_dedup', kept,
+      `3-gram Jaccard ≥ ${threshold}（近似语义重复）` + (strategy === 'merge' ? '（合并策略：保留首条并记录合并数）' : ''),
+      merges);
   }
 
   // ⑤ 结构完整性（按目标 kind 检查必填字段——与工作台保存校验同源）

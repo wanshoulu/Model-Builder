@@ -18,3 +18,7 @@ training/saves/
 training/evals/
 __pycache__/
 *.pyc
+
+# 本地临时产物（SSH 密钥、记忆文件等），不入库
+.tmp-ssh/
+.memsearch/

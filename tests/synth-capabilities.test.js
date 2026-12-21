@@ -74,5 +74,69 @@ check('decision 模板支持 seeds 分支', function () {
   assert.ok(/禁止编造与种子无关的内容/.test(src), '含禁止编造约束');
 });
 
+console.log('=== 5. 去重策略：drop / merge ===');
+check('默认 drop 策略：重复样本被删除，无合并记录', function () {
+  const samples = [
+    { instruction: '查询账户余额', output: '请登录手机银行查看余额' },
+    { instruction: '查询账户余额', output: '请登录手机银行查看余额' },
+    { instruction: '如何修改预留手机号', output: '请携带身份证前往网点办理' },
+  ];
+  const r = qualityFunnel(samples);
+  assert.strictEqual(r.dedupStrategy, 'drop');
+  assert.strictEqual(r.samples.length, 2);
+  assert.strictEqual(r.mergedCount, 0);
+  assert.deepStrictEqual(r.merged, []);
+  const st = r.stages.find(s => s.stage === 'exact_dedup');
+  assert.strictEqual(st.removed, 1);
+  assert.strictEqual(st.strategy, undefined);
+});
+
+check('merge 策略：精确去重保留首条并记录合并数与来源下标', function () {
+  const samples = [
+    { instruction: '查询账户余额', output: '请登录手机银行查看余额' },
+    { instruction: '查询账户余额', output: '请登录手机银行查看余额' },
+    { instruction: '如何修改预留手机号', output: '请携带身份证前往网点办理' },
+  ];
+  const r = qualityFunnel(samples, { dedupStrategy: 'merge' });
+  assert.strictEqual(r.dedupStrategy, 'merge');
+  assert.strictEqual(r.samples.length, 2);
+  assert.strictEqual(r.mergedCount, 1);
+  assert.strictEqual(r.merged.length, 1);
+  assert.strictEqual(r.merged[0].stage, 'exact_dedup');
+  assert.strictEqual(r.merged[0].keptIndex, 0);
+  assert.strictEqual(r.merged[0].count, 1);
+  assert.deepStrictEqual(r.merged[0].sourceIndexes, [1]);
+  const st = r.stages.find(s => s.stage === 'exact_dedup');
+  assert.strictEqual(st.strategy, 'merge');
+  assert.strictEqual(st.merged, 1);
+  assert.strictEqual(r.samples[0].instruction, '查询账户余额');
+});
+
+check('merge 策略：语义去重记录合并组，保留首条', function () {
+  const samples = [
+    { instruction: '请帮我查询一下我的账户余额情况', output: '请登录手机银行查看账户余额' },
+    { instruction: '请帮我查询一下我的账户余额情况', output: '请登录手机银行查看账户余额。' },
+    { instruction: '大额存单如何提前支取', output: '按活期利率计息并携带身份证办理' },
+  ];
+  const r = qualityFunnel(samples, { dedupStrategy: 'merge', semanticThreshold: 0.85 });
+  assert.strictEqual(r.samples.length, 2);
+  assert.strictEqual(r.mergedCount, 1);
+  const m = r.merged.find(x => x.stage === 'semantic_dedup');
+  assert.ok(m, '应记录 semantic_dedup 合并组');
+  assert.strictEqual(m.keptIndex, 0);
+  assert.deepStrictEqual(m.sourceIndexes, [1]);
+  assert.strictEqual(r.stages.find(s => s.stage === 'semantic_dedup').merged, 1);
+});
+
+check('merge 策略：无重复时 mergedCount 为 0', function () {
+  const r = qualityFunnel([
+    { instruction: '查询账户余额', output: '请登录手机银行查看余额' },
+    { instruction: '如何修改预留手机号', output: '请携带身份证前往网点办理' },
+  ], { dedupStrategy: 'merge' });
+  assert.strictEqual(r.mergedCount, 0);
+  assert.strictEqual(r.merged.length, 0);
+  assert.strictEqual(r.samples.length, 2);
+});
+
 console.log('=== 结果：' + pass + ' passed, ' + fail + ' failed ===');
 process.exit(fail ? 1 : 0);
