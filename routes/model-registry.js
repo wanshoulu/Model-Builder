@@ -84,9 +84,9 @@ function validateExportableJob(job) {
 }
 
 /** 合并导出 YAML：与既有 /export 生成逻辑一致，但导出目录固定为 exports/<jobId> */
-function buildExportYaml(job) {
+function buildExportYaml(job, quantization) {
   const cfg = (job && job.config) || {};
-  return [
+  const lines = [
     '### model',
     'model_name_or_path: ' + JSON.stringify(cfg.modelName || ''),
     'adapter_name_or_path: saves/' + job.id,
@@ -98,7 +98,28 @@ function buildExportYaml(job) {
     'export_size: ' + EXPORT_SIZE,
     'export_device: cpu',
     'export_legacy_format: false',
-  ].join('\n') + '\n';
+  ];
+  if (quantization) {
+    lines.push('export_quantization_bit: ' + quantization.bit);
+    lines.push('export_quantization_dataset: ' + yamlScalar(quantization.dataset));
+    lines.push('export_quantization_nsamples: ' + quantization.nsamples);
+    lines.push('export_quantization_maxlen: ' + quantization.maxlen);
+  }
+  return lines.join('\n') + '\n';
+}
+
+/** 量化导出参数归一化：0/缺省=不量化；4/8=GPTQ 量化导出（需校准数据集） */
+function normalizeQuantization(opts) {
+  const o = opts || {};
+  const bit = parseInt(o.quantizationBit, 10) || 0;
+  if (bit !== 0 && bit !== 4 && bit !== 8) {
+    throw httpError(400, '量化位数仅支持 4 或 8（0 表示不量化）');
+  }
+  if (!bit) return null;
+  const dataset = String(o.quantizationDataset == null ? '' : o.quantizationDataset).trim().slice(0, 300) || 'data/c4_demo.jsonl';
+  const nsamples = Math.max(1, Math.min(parseInt(o.quantizationNsamples, 10) || 128, 4096));
+  const maxlen = Math.max(64, Math.min(parseInt(o.quantizationMaxlen, 10) || 1024, 8192));
+  return { bit: bit, dataset: dataset, nsamples: nsamples, maxlen: maxlen };
 }
 
 function provenanceOf(job) {
@@ -180,6 +201,7 @@ async function startExport(opts) {
   const job = opts.job, server = opts.server, io = opts.io, modelsFile = opts.modelsFile;
   const bad = validateExportableJob(job);
   if (bad) throw httpError(bad.statusCode, bad.message);
+  const quantization = normalizeQuantization(opts);
   if (!io) throw httpError(500, '导出执行环境未配置');
   const existing = readModels(modelsFile).filter(function (m) { return m && m.jobId === job.id; });
   if (existing.some(function (m) { return m.status === 'exporting'; })) {
@@ -200,12 +222,14 @@ async function startExport(opts) {
   model.provenance = provenanceOf(job);
   model.exportDir = exportDirOf(job.id);
   model.exportId = exportIdOf(job.id);
+  model.exportFormat = quantization ? ('quantized-' + quantization.bit) : 'merged';
+  model.quantization = quantization;
   saveModel(modelsFile, model);
 
   const runId = model.exportId;
   const wq = io.wq;
   try {
-    await io.write('jobs/' + job.id + '.export.yaml', buildExportYaml(job));
+    await io.write('jobs/' + job.id + '.export.yaml', buildExportYaml(job, quantization));
     await io.exec('cd ' + wq(io.workdir) + ' && mkdir -p exports logs run', 15000);
     const cmdLine = io.shq(io.cliBin) + ' export jobs/' + job.id + '.export.yaml';
     await io.startDetached(runId, cmdLine);
@@ -405,7 +429,7 @@ module.exports = {
   isSafeModelId,
   listModels, getModel, saveModel,
   exportIdOf, exportDirOf,
-  validateExportableJob, buildExportYaml, provenanceOf, newModelRecord,
+  validateExportableJob, buildExportYaml, normalizeQuantization, provenanceOf, newModelRecord,
   startExport, refreshModel, buildChatScript, chatWithModel,
   listModelFiles, readModelLog, deleteModel,
 };

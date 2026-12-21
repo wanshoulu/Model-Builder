@@ -1821,6 +1821,39 @@ a.btn{text-decoration:none}
   </div>
 </div>
 
+<div class="modal-mask" id="exportModal" role="dialog" aria-modal="true" aria-label="导出模型">
+  <div class="modal">
+    <h3>导出模型</h3>
+    <div class="field">
+      <label for="expQuant">导出方式</label>
+      <select id="expQuant" onchange="toggleExpQuant()">
+        <option value="0">不量化（合并 LoRA 为独立模型）</option>
+        <option value="4">4-bit 量化导出（GPTQ，需校准数据集）</option>
+        <option value="8">8-bit 量化导出（GPTQ，需校准数据集）</option>
+      </select>
+    </div>
+    <div id="expQuantFields" class="hidden">
+      <div class="field">
+        <label for="expDataset">量化校准数据集路径（训练服务器上的相对/绝对路径）</label>
+        <input id="expDataset" type="text" value="data/c4_demo.jsonl">
+      </div>
+      <div class="field">
+        <label for="expNsamples">校准样本数（1–4096）</label>
+        <input id="expNsamples" type="number" min="1" max="4096" value="128">
+      </div>
+      <div class="field">
+        <label for="expMaxlen">校准最大长度（64–8192）</label>
+        <input id="expMaxlen" type="number" min="64" max="8192" value="1024">
+      </div>
+      <div class="note">量化导出由 LLaMA-Factory 在训练服务器上执行，校准数据集需在训练服务器上存在；导出完成后模型卡片的导出方式会显示 quantized-4 / quantized-8。</div>
+    </div>
+    <div class="actions" style="margin-top:12px">
+      <button class="btn btn-primary" id="btnExportConfirm" onclick="exportModelConfirm()">开始导出</button>
+      <button class="btn btn-ghost" onclick="closeModal('exportModal')">取消</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal-mask" id="svcModal" role="dialog" aria-modal="true" aria-label="新建推理服务">
   <div class="modal">
     <h3>新建推理服务</h3>
@@ -4944,6 +4977,7 @@ function renderModels() {
       '<span>' + ic('server') + esc(m.serverLabel || '—') + '</span>',
       '<span>' + ic('settings') + esc((m.stage || 'sft') + ' · ' + (m.finetuningType || 'lora')) + '</span>',
       '<span>' + ic('package') + esc(m.datasetName || '—') + '</span>',
+      '<span title="' + esc(m.quantization && m.quantization.dataset ? ('校准数据集：' + m.quantization.dataset + ' · 样本数 ' + m.quantization.nsamples) : '') + '">' + ic('settings') + esc(m.exportFormat === 'quantized-4' || m.exportFormat === 'quantized-8' ? ('量化导出 · ' + m.exportFormat.replace('quantized-', '') + '-bit') : '合并导出') + '</span>',
       '<span>' + ic('clock') + esc(m.createdAt ? new Date(m.createdAt).toLocaleString() : '—') + '</span>',
       m.fileCount ? '<span>' + ic('folder') + esc(m.fileCount + ' 个文件 · ' + fmtBytes(m.sizeBytes)) + '</span>' : ''
     ].join('');
@@ -4979,9 +5013,30 @@ function renderModels() {
     '</div>';
   }).join('');
 }
-async function exportModel(jobId) {
+var _exportJobId = '';
+function exportModel(jobId) {
+  _exportJobId = jobId;
+  $('expQuant').value = '0';
+  $('expDataset').value = 'data/c4_demo.jsonl';
+  $('expNsamples').value = '128';
+  $('expMaxlen').value = '1024';
+  toggleExpQuant();
+  openModal('exportModal');
+}
+function toggleExpQuant() {
+  var q = $('expQuant').value !== '0';
+  $('expQuantFields').classList.toggle('hidden', !q);
+}
+async function exportModelConfirm() {
+  var body = { quantizationBit: parseInt($('expQuant').value, 10) || 0 };
+  if (body.quantizationBit) {
+    body.quantizationDataset = $('expDataset').value.trim();
+    body.quantizationNsamples = parseInt($('expNsamples').value, 10) || 128;
+    body.quantizationMaxlen = parseInt($('expMaxlen').value, 10) || 1024;
+  }
   try {
-    var data = await api('/jobs/' + jobId + '/export-run', 'POST');
+    var data = await api('/jobs/' + _exportJobId + '/export-run', 'POST', body);
+    closeModal('exportModal');
     toast('已开始导出：' + ((data.model && data.model.exportDir) || ''));
     await loadModels();
   } catch (e) { toast(e.message, 'err'); }

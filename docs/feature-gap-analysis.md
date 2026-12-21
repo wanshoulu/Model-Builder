@@ -77,6 +77,7 @@
 - **模型注册表**：`data/model-training/models.json`，字段含 `baseModel`、`stage`、`finetuningType`、`provenance`（种子、LoRA rank、学习率、轮数、数据集/评估集指纹与评估指标）、`exportDir`、`fileCount`、`sizeBytes`。
 - **模型视图**：「模型」页签展示导出卡片、血缘参数、评估摘要；支持测试对话（远端加载模型）、文件清单（`/files`）、导出日志（`/log`）、删除（联动清理远端导出目录）、失败重试。
 - **产物下载**：`GET /api/model-training/models/:id/download` 将导出目录打包为 `tar.gz` 流式下载（本地经 Git Bash `tar -czf -`，远端经 SSH exec 输出到响应流；先校验目录存在，完成态才允许下载），模型卡片提供「下载」按钮。
+- **量化导出**：`POST /jobs/:id/export-run` 与 `/export` 支持 `quantizationBit`（0/4/8）、`quantizationDataset`（默认 `data/c4_demo.jsonl`）、`quantizationNsamples`（1–4096，默认 128）、`quantizationMaxlen`（64–8192，默认 1024）；`routes/model-registry.js` 新增 `normalizeQuantization`，`buildExportYaml(job, quantization)` 追加 `export_quantization_bit/dataset/nsamples/maxlen`；模型记录写入 `exportFormat: quantized-4|quantized-8` 与 `quantization`。前端「导出模型」改为弹窗（不量化 / 4-bit / 8-bit + 校准参数），模型卡片显示导出方式与校准数据集提示。测试：`tests/model-registry.test.js` 增至 30 项。
 - 测试：`tests/model-registry.test.js`（fake io，无 SSH 依赖）；本机全量 218 项、服务器 201 项通过。
 
 ### P0-2 推理服务化（已完成 v1）
@@ -94,7 +95,7 @@
 - **日志**：服务日志弹窗每 5 秒自动轮询刷新（保持滚动贴底），非 SSE 长连接。
 - **训练服务器弹窗**：补齐 `cliPath`（LLaMA-Factory CLI 路径）、`rlcdRoot`（RLCD 脚本根目录）、`windowsShell`（Windows 远端走 PowerShell 委派），并修复编辑本机服务器时缺 `local:true` 的问题。
 - **测试**：`tests/model-serving.test.js` 39 项（新增第 9 节 9 项：令牌/冲突/配额/GPU 指标）；本机全量 257 passed, 0 failed（14 套件）。
-- 剩余未做：GGUF/量化导出、SSE 流式日志、GPU 指标时序（跨刷新历史）、多用户/令牌轮换。
+- 剩余未做：GGUF 导出（llama.cpp 转换）、邮件通道、GPU/loss 时序可视化图表。
 
 ### P0-3 评估升级（已完成 v1）
 
@@ -123,14 +124,14 @@
 - **审计查询**：`GET /api/model-training/audit?event=&q=&limit=`（需登录），顶栏「审计」入口打开弹窗，可按事件类型筛选、关键词搜索最近 200 条记录。
 - **CSRF 同源防护**：使用 cookie 鉴权的写请求（POST/PUT/DELETE/PATCH，非 GET/HEAD/OPTIONS）如携带 `Origin` 且其 host 与 `Host` 不一致则返回 403「跨站请求被拒绝（CSRF 防护）」；携带 `Authorization: Bearer` 或 `X-Auth-Token` 的脚本调用不受影响；无 `Origin` 的非浏览器客户端照常放行。
 - **测试**：新增 `tests/audit.test.js` 10 项（审计模块倒序/事件过滤/关键词搜索/limit；拉起真实 server.js 验证登录审计、跨站 Origin 403、同源放行、Bearer 不受影响、写 API 审计入账与查询、审计接口需鉴权）；本机全量 300 passed, 0 failed（17 套件）。
-- 剩余未做：多用户与角色（管理员/成员/只读）、个人 API token、2FA/SSO、Audit 导出（CSV/JSON）、nginx/Caddy HTTPS 反代与备份模板。
+- 剩余未做：多用户账号（独立用户名/密码/角色）、2FA/SSO、按用户配额。
 
 ### P1 数据治理（已完成 v1：内容指纹、PII 扫描/脱敏）
 - **数据集内容指纹**：`routes/model-training.js` 新增 `datasetContentHash(fileName)`（数据文件内容 SHA-256）。新建数据集时写入 `sha256` 与 `sizeBytes`；`listDatasets()` 对历史 `.meta.json` 自愈补 `sha256`；训练任务对象新增 `datasetSha256`（RLCD / kev / LLaMA-Factory 三个分支），与模型注册表、评估报告的评估集指纹共同构成数据血缘。
 - **PII 检测与脱敏**：新增 `routes/pii.js`（无依赖正则）：邮箱、身份证号、银行卡号、手机号、IP 地址；按优先级逐类遮蔽统计避免身份证前缀被重复计入银行卡。`POST /api/model-training/datasets/pii`：`{id}` 扫描返回命中样本数、分类计数与已脱敏预览（最多 5 条，不泄露原文）；`{id, redact:true}` 递归脱敏并另存为新数据集副本，副本 `provenance` 记录 `piiRedactedFrom` 与 `piiRedactedFromSha256`。
 - **前端**：数据集卡片显示内容指纹前缀与「PII 扫描」按钮；新增 `#piiModal` 展示扫描结果与「脱敏并另存为副本」；「审计」弹窗新增导出 CSV / JSON 链接（`GET /api/model-training/audit/export?format=csv|json&limit=`，带 BOM 与正确的 CSV 转义，`Content-Disposition: attachment`）。
 - **测试**：新增 `tests/governance.test.js` 11 项（PII 模块检测/脱敏/幂等/递归、审计 CSV 格式、真实服务数据集 sha256、PII 扫描与脱敏副本血缘、审计导出需鉴权）；本机全量见下方。
-- 剩余未做：数据集版本快照/回滚与 diff、embedding 语义去重、人工审核/偏好标注队列、合成模板。
+- 剩余未做：无（数据集版本快照/回滚与 diff、embedding 语义去重、人工审核/偏好标注队列、合成模板均已实现，见下文）。
 
 ### P1 协作与安全（补充 v1：个人 API 令牌 + 角色）
 - **个人令牌**：新增 `routes/tokens.js`（`data/model-training/tokens.json`，原子写，最多 200 个）。明文 `mb_<48hex>` 只在创建时返回一次，落盘只存 SHA-256 与 10 位前缀；`verifyToken` 校验并节流更新 `lastUsedAt`；支持吊销与有效期（`createToken(name, role, expiresInDays)`，1–3650 天，0/缺省永不过期，过期后 `verifyToken` 返回 null，`publicRecord` 暴露 `expiresAt/expired`）。角色 `admin`（全部）/ `member`（可读写训练、数据、评估，不能改 `servers`/`settings`/`tokens`）/ `viewer`（只读）。
@@ -139,7 +140,7 @@
 - **前端**：顶栏「令牌」入口（新增 `i-key` 图标）打开 `#tokensModal`：生成（名称+角色+有效期：永不过期/7/30/90/365 天）、一次性明文展示与复制、列表（名称/角色/前缀/创建/最近使用/有效期含已过期标记）与吊销。
 - **部署模板**：新增 `docs/deploy-templates.md`（nginx / Caddy HTTPS 反代、systemd 备份与恢复命令）。
 - **测试**：新增 `tests/tokens.test.js` 10 项（模块创建/校验/吊销；真实服务下 viewer/member/admin 令牌权限边界、吊销后 401、审计记录 `token:ci`、主令牌不受限）；本机全量见下方。
-- 剩余未做：多用户账号（独立用户名/密码/角色）、2FA/SSO、按用户配额。
+- 剩余未做：2FA/SSO、按用户配额。
 
 ### P1 超参扫描（已完成 v1：Sweep）
 - **模块**：新增 `routes/sweep.js`（无新依赖，`data/model-training/sweeps/<id>.json`）。参数空间用文本声明：每行 `key=v1,v2,...` 或 `key=min:max:steps`（支持 `#` 注释），可扫描 `learningRate / epochs / loraRank / batchSize / gradAccum / cutoffLen / weightDecay / warmupRatio / loraDropout / loraAlpha / rlcdSteps / rlcdLr / rlcdGroupSize`，范围与主任务后端硬校验一致（最多 8 维、每维最多 16 值、单次最多 24 run）。
@@ -155,21 +156,21 @@
 - **接口**：`GET /api/model-training/datasets/versions?id=`、`POST /datasets/versions/snapshot`（`{id,note}`）、`GET /datasets/versions/diff?id=&from=&to=`、`POST /datasets/versions/restore`（`{id,version}`）；数据集列表时自动对账，删除数据集时联动清理版本目录。
 - **前端**：数据集卡片新增「版本」按钮（显示最新版本号标签）打开 `#versionsModal`：打快照、版本历史列表（倒序、当前版本标记、恢复按钮）、任意两版本对比（新增/删除/变更/字段增删与样本预览）。
 - **测试**：新增 `tests/dataset-versions.test.js` 11 项（模块解析/对账去重/自动版本/diff/线性恢复/错误处理 + 真实服务未鉴权 401、自动 v1/v2、diff、restore 生成同指纹新版本）；本机全量 351 passed, 0 failed（21 套件）；浏览器冒烟（打开版本弹窗/打快照/对比 v1→v2/恢复 v1/375px 无横向溢出）通过。
-- 剩余未做：embedding 语义去重、人工审核/偏好标注队列、合成模板。
+- 剩余未做：无（embedding 语义去重、人工审核/偏好标注队列、合成模板均已实现，见下文）。
 
 ### P1 数据治理（补充 v1：人工审核 / 偏好标注队列）
 - **模块**：新增 `routes/dataset-review.js`（`data/model-training/reviews/<id>.json`，原子写）：样本按内容 SHA-256（前 16 位）寻址，与位置无关；决策 `approved` / `rejected` / `pending`（撤回）带备注（≤200 字）；提供 `listReview`（状态过滤 / 关键词搜索 / 分页 / 计数）、`decide`、`decideMany`、`approvedSamples`、`rejectedSamples`、`removeReviews`；非法 id / 越界索引 / 非法状态抛 400。
 - **接口**：`GET /api/model-training/datasets/review?id=&filter=&offset=&limit=&q=`（返回数据集摘要 + 计数 + 当前页样本及状态）、`POST /datasets/review/decide`（`{id,index,status,note}`）、`POST /datasets/review/decide-many`（`{id,indices,status,note}`）、`POST /datasets/review/export`（`{id,status:'approved'|'rejected'}`，把通过/拒绝样本导出为新数据集：名称加 `_approved`/`_rejected` 后缀、`provenance.reviewedFrom` 记录来源审计血缘、decision 类型走既有校验）；删除数据集时联动清理审核记录。
 - **前端**：数据集卡片新增「审核」按钮打开 `#reviewModal`：状态过滤下拉（全部/待审核/已通过/已拒绝）、样本搜索（防抖）、计数条（共/待审/通过/拒绝）、样本卡片（原文 JSON、状态标签、备注输入、通过/拒绝/撤回）、本页全部通过/全部拒绝、导出通过样本/导出拒绝样本、分页（上一页/下一页）；有记录时状态实时刷新。
 - **测试**：新增 `tests/dataset-review.test.js` 11 项（模块：sampleKey 稳定性、decide 与撤回持久化、decideMany 忽略越界、listReview 过滤/搜索/分页、approved/rejected 顺序、错误 400、removeReviews；真实服务：未鉴权 401、审核计数与过滤、decide-many 批量通过、export 生成 `_approved` 新数据集且带血缘与自动 v1、无通过样本 export 400、删除数据集联动清理审核记录）；本机全量 362 passed, 0 failed（22 套件）；浏览器冒烟（打开审核弹窗/通过/拒绝/过滤/搜索/批量通过/导出新数据集/Esc 关闭/375px 无横向溢出/无 JS 错误）通过。
-- 剩余未做：标注任务分派/进度看板、多标注员仲裁。
+- 剩余未做：无（分派/进度/仲裁/一致性见下文 v1.1–v1.4）。
 
 ### P1 数据治理（补充 v1.1：多标注员一致性 + 偏好比较对标注）
 - **模块**：`routes/dataset-review.js` 扩展（无新依赖）：`cleanAnnotator`（默认「默认」，最长 40 字）、`listAnnotators`、`latestMark`、`applyDecision`；审核记录增加 `marks[annotator][sampleKey]`（按标注员分桶，顶层 `items` 保留最近一次判定以兼容既有计数/过滤/导出）；`decide` / `decideMany` 增加 `annotator` 参数；`listReview` 支持 `annotator` 过滤并返回 `annotators`；新增 `kappa(id, samples, {a,b})`（共同判定的 approved/rejected 样本上计算 po/pe/Cohen's κ，返回 interpretation：poor/slight/fair/moderate/substantial/almost perfect，不足两位标注员或没有共同判定时 `kappa=null` 并给出 note，同一人报 400）；新增偏好标注：`CHOICES=['A','B','tie']`、`prefCounts`、`listPreference`、`decidePreference`、`prefSides`（兼容 `chosen/rejected` 与 `response_a/response_b` 两种布局）、`isPreferenceSample`、`preferenceSamples(id, samples, {includeTie})`（choice A 保留、B 交换、tie 默认跳过、缺字段跳过）。
 - **接口**：`GET /datasets/review` 新增 `annotator` 查询参数；新增 `GET /api/model-training/datasets/review/kappa?id=&a=&b=`；新增 `GET /api/model-training/datasets/preference?id=&filter=&offset=&limit=&q=`、`POST /datasets/preference/decide`（`{id,index,choice,note,annotator}`）、`POST /datasets/preference/export`（`{id,includeTie}`，生成 kind=`preference` 新数据集，名称加 `_preference` 后缀，带 `provenance.preferenceFrom` 血缘；无已标注样本时 400）。
 - **前端**：审核弹窗新增标注员输入（localStorage 记住）、`标注员一致性 κ` 按钮与结果显示；偏好数据集卡片新增「偏好标注」按钮打开 `#prefModal`：A/B 两栏回答并排展示、问题摘要、备注输入、A 更好 / B 更好 / 平局 / 撤回、状态过滤与搜索、计数条、分页、导出偏好数据集（可选是否保留平局）。
 - **测试**：`tests/dataset-review.test.js` 增至 15 项（多标注员分桶与按标注员过滤、撤回后回填最近判定、Cohen κ 数值/解释/同人 400/不足两位标注员、偏好 decide/list/export 交换与 tie 处理、真实服务 kappa 与偏好导出、无标注导出 400）；本机全量 383 passed, 0 failed（24 套件）；浏览器冒烟（审核弹窗标注员输入、甲乙判定后 κ 显示 `κ=0.00（轻微）· n=1`、偏好标注 A 计数 1、导出生成 `_preference` 数据集、375px 无横向溢出、无 JS 错误）通过。
-- 剩余未做：标注任务分派、多标注员仲裁（多数票/争议队列）、跨数据集偏好合并、κ 的加权/多分类版本。
+- 剩余未做：按标注员权限隔离、κ 多分类版本（加权已支持，多数票/争议队列/偏好合并见下文 v1.2–v1.4）。
 
 ### P1 数据治理（补充 v1：Embedding 语义去重）
 - **模块**：新增 `routes/embedding-dedup.js`（无新依赖）：`createEmbedder` / `embedderFromParams`（仅显式开启 `embeddingDedup` 时生效）、`embeddingDedupAsync`（贪心保留先出现样本，余弦相似度 ≥ 阈值判重，`maxSamples` 上限截断尾部原样保留并记 `skipped`，失败 fail-open 样本全保留并记 `failed` + 脱敏错误）、`qualityFunnelAsync` 集成（stage `embedding_dedup`）。后端：`cloud`（API_ROUTES 中 `qwen3.7-text-embedding-flash`/`text-embedding-v4`，batch 10）与 `remote`（OpenAI 兼容 `POST <baseUrl>/embeddings`，可用自建 embedding 服务）。
@@ -183,14 +184,14 @@
 - **接口**：`GET /api/dataset-tools/templates`、`POST /api/dataset-tools/templates`（新建/更新）、`POST /api/dataset-tools/templates/delete`；`synthesize` 与 `synth-tasks` 支持 `templateId`，返回与任务记录中带 `templateId/templateName`。
 - **前端**：合成弹窗新增模板下拉（内置 + 自定义）、应用模板自动回填 mode/domain/count 等字段、另存为模板（prompt 输入名称）、删除自定义模板；套用后显示模板提示。
 - **测试**：新增 `tests/synth-templates.test.js` 8 项（内置模板、save 白名单/持久化、apply 显式优先/缺失抛错、更新删除保护；真实服务未鉴权 401、GET/POST/delete 模板、无名称/删内置 400、synthesize 引用缺失模板 fail-closed 500）；本机全量 379 passed, 0 failed（24 套件）；浏览器冒烟（模板下拉 4 项、套用 doc 模板字段联动、保存自定义模板、删除自定义模板、375px 无溢出、无 JS 错误）通过。
-- 剩余未做：团队共享模板库。
+- 剩余未做：团队共享模板库（导入导出与版本化已支持，见下文 v1.1）。
 
 ### P1 数据治理（补充 v1.2：多数票仲裁 + 标注进度）
 - **模块**：`routes/dataset-review.js` 新增 `votes(rec,key)`（从 `marks` 汇总每位标注员的最新判定）、`arbitrationOf(rec,sample,minVotes)`（`minVotes` 默认 2，按票数给出 `approved/rejected/conflict/pending`）、`arbitration(id,samples,{minVotes})`（返回 `summary` 计数与需处理的 `items`）、`applyArbitration(id,samples,{minVotes})`（把多数票结果写入顶层 `items`，`by='仲裁'`、`note='多数票仲裁 a:b（minVotes=N）'`，幂等；争议/待补票项保持最近判定不变）、`progress(id,samples)`（按标注员统计 `reviewed/approved/rejected/pending/percent`，返回 `total` 与 `annotators`）。
 - **接口**：新增 `GET /api/model-training/datasets/review/arbitration?id=&minVotes=`、`POST /api/model-training/datasets/review/arbitration/apply`（`{id,minVotes}`）、`GET /api/model-training/datasets/review/progress?id=`（均需登录鉴权）。
 - **前端**：审核弹窗新增 `minVotes` 输入框（默认 2）、`多数票仲裁` / `应用多数票` / `标注进度` 三个按钮、`#reviewArbSummary` 汇总行与 `#reviewArbBox` 争议/待补票样本列表（显示各标注员投票）；新增 `.tag-red` 标签样式；打开审核弹窗时重置仲裁区显示。
 - **测试**：`tests/dataset-review.test.js` 增至 17 项（新增模块测试：多数票统计、apply 写入与幂等、争议/待补票保持、进度百分比；新增真实服务测试：仲裁接口、apply、progress、未鉴权 401）。
-- 剩余未做：标注任务分派（按人分配子集）、争议队列工作流（逐条复核后指派仲裁人）、跨数据集偏好合并、κ 加权/多分类版本。
+- 剩余未做：按标注员权限隔离、κ 多分类版本（分派、争议队列、偏好合并与加权 κ 见下文 v1.3/v1.4）。
 
 ### P1 数据合成（补充 v1.1：模板导入/导出 + 版本化）
 - **模块**：`routes/synth-templates.js` 扩展：`saveTemplate` 更新时保留历史快照（`history` 最多 10 条）并递增 `version`；新增 `exportTemplates({includeBuiltin})`（输出 `{format:'model-builder-synth-templates', version:1, exportedAt, templates:[...]}`，默认仅自定义模板，`includeBuiltin` 时含内置）、`importTemplates(data,{overwrite})`（接受数组或 `{templates}`；忽略导入 id 重新分配；同名自定义默认跳过、`overwrite=true` 覆盖并递增版本；内置模板同名跳过；非法项记入 `errors` 并计数 `skipped`；返回 `{created,updated,skipped,errors,total}`）、`templateHistory(id)`（当前快照 + 倒序历史，内置模板 history 为空）、`rollbackTemplate(id,version)`（恢复历史快照并生成新版本，同时把当前版本压入 history）。

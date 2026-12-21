@@ -3422,6 +3422,9 @@ async function handleModelTrainingRequest(req, res) {
       const workdir = server.remoteWorkdir || '~/ai-harbor-training';
       const cfg = job.config || {};
       const exportName = (job.name || jobId).replace(/[^\w\u4e00-\u9fa5-]/g, '_');
+      let qOpts = {};
+      try { const bq = await parseRequestBody(req); qOpts = (bq && bq.data) || {}; } catch (e) { qOpts = {}; }
+      const quantization = MODEL_REGISTRY.normalizeQuantization(qOpts);
       const exportYaml = [
         '### model',
         'model_name_or_path: ' + JSON.stringify(cfg.modelName || ''),
@@ -3434,7 +3437,12 @@ async function handleModelTrainingRequest(req, res) {
         'export_size: 2',
         'export_device: cpu',
         'export_legacy_format: false',
-      ].join('\n') + '\n';
+      ].concat(quantization ? [
+        'export_quantization_bit: ' + quantization.bit,
+        'export_quantization_dataset: ' + yamlScalar(quantization.dataset),
+        'export_quantization_nsamples: ' + quantization.nsamples,
+        'export_quantization_maxlen: ' + quantization.maxlen,
+      ] : []).join('\n') + '\n';
       try {
         // 历史缺陷：导出命令硬编码 llamafactory-cli，配了自定义 cliPath 的服务器导出必挂
         const cliBinExport = server.cliPath || 'llamafactory-cli';
@@ -3456,8 +3464,14 @@ async function handleModelTrainingRequest(req, res) {
       const serverE = findServer(job.serverId);
       if (!serverE) return sendJson(res, 400, { ok: false, error: 'server config missing' });
       try {
+        const bodyQ = await parseRequestBody(req);
+        const q = (bodyQ && bodyQ.data) || {};
         const model = await MODEL_REGISTRY.startExport({
           job: job, server: serverE, io: buildModelIo(serverE), modelsFile: MODELS_FILE,
+          quantizationBit: q.quantizationBit,
+          quantizationDataset: q.quantizationDataset,
+          quantizationNsamples: q.quantizationNsamples,
+          quantizationMaxlen: q.quantizationMaxlen,
         });
         return sendJson(res, 200, { ok: true, model: model });
       } catch (e) {

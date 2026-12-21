@@ -102,6 +102,24 @@ function makeIo(opts) {
     assert.ok(y.indexOf('finetuning_type: lora') >= 0);
     assert.ok(y.indexOf('model_name_or_path: "Qwen/Qwen2.5-7B-Instruct"') >= 0);
   });
+  await check('量化导出：normalizeQuantization 校验与 buildExportYaml 追加 GPTQ 字段', async function () {
+    assert.strictEqual(MR.normalizeQuantization({}), null);
+    assert.strictEqual(MR.normalizeQuantization({ quantizationBit: 0 }), null);
+    const q4 = MR.normalizeQuantization({ quantizationBit: 4 });
+    assert.deepStrictEqual(q4, { bit: 4, dataset: 'data/c4_demo.jsonl', nsamples: 128, maxlen: 1024 });
+    const q8 = MR.normalizeQuantization({ quantizationBit: 8, quantizationDataset: 'data/my.jsonl', quantizationNsamples: 99999, quantizationMaxlen: 99999 });
+    assert.strictEqual(q8.bit, 8);
+    assert.strictEqual(q8.dataset, 'data/my.jsonl');
+    assert.strictEqual(q8.nsamples, 4096);
+    assert.strictEqual(q8.maxlen, 8192);
+    assert.throws(function () { MR.normalizeQuantization({ quantizationBit: 3 }); }, function (e) { return e.statusCode === 400 && /仅支持 4 或 8/.test(e.message); });
+    const y = MR.buildExportYaml(fakeJob(), q4);
+    assert.ok(y.indexOf('export_quantization_bit: 4') >= 0);
+    assert.ok(y.indexOf('export_quantization_dataset: "data/c4_demo.jsonl"') >= 0);
+    assert.ok(y.indexOf('export_quantization_nsamples: 128') >= 0);
+    assert.ok(y.indexOf('export_quantization_maxlen: 1024') >= 0);
+    assert.ok(MR.buildExportYaml(fakeJob(), null).indexOf('export_quantization_bit') < 0);
+  });
   await check('模型记录携带配置血缘与评估摘要（不含 details 大字段）', async function () {
     const m = MR.newModelRecord(fakeJob(), { id: 'srv-1', username: 'ubuntu', host: '10.0.0.1' });
     assert.ok(MR.isSafeModelId(m.id));
@@ -145,6 +163,23 @@ function makeIo(opts) {
     assert.strictEqual(fake.calls.start[0].runId, 'job-abc123-exp');
     assert.ok(fake.calls.start[0].cmdLine.indexOf("export jobs/job-abc123.export.yaml") >= 0);
     assert.strictEqual(MR.getModel(modelsFile, model.id).status, 'exporting');
+  });
+  await check('量化导出 startExport：记录 exportFormat/quantization 且 YAML 带 GPTQ 参数', async function () {
+    const cur = MR.listModels(modelsFile)[0];
+    MR.saveModel(modelsFile, Object.assign({}, cur, { status: 'failed' }));
+    const fake = makeIo();
+    const model = await MR.startExport({
+      job: fakeJob(), server: { id: 'srv-1' }, io: fake.io, modelsFile: modelsFile,
+      quantizationBit: 8, quantizationDataset: 'data/calib.jsonl', quantizationNsamples: 64, quantizationMaxlen: 512,
+    });
+    assert.strictEqual(model.status, 'exporting');
+    assert.strictEqual(model.exportFormat, 'quantized-8');
+    assert.deepStrictEqual(model.quantization, { bit: 8, dataset: 'data/calib.jsonl', nsamples: 64, maxlen: 512 });
+    const yaml = fake.calls.write[0].content;
+    assert.ok(yaml.indexOf('export_quantization_bit: 8') >= 0);
+    assert.ok(yaml.indexOf('export_quantization_dataset: "data/calib.jsonl"') >= 0);
+    assert.ok(yaml.indexOf('export_quantization_nsamples: 64') >= 0);
+    assert.ok(yaml.indexOf('export_quantization_maxlen: 512') >= 0);
   });
   await check('导出中重复点击返回 409，不重复启动', async function () {
     const fake = makeIo();
