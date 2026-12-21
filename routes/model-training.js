@@ -54,6 +54,7 @@ const PII = require('./pii');
 const TOKENS = require('./tokens');
 const SWEEP = require('./sweep');
 const DV = require('./dataset-versions');
+const DR = require('./dataset-review');
 
 const STORE_DIR = path.join(__dirname, '..', 'data', 'model-training');
 const SERVERS_FILE = path.join(STORE_DIR, 'servers.json');
@@ -2561,6 +2562,99 @@ async function handleModelTrainingRequest(req, res) {
     writeJson(path.join(DATASETS_DIR, nd.id + '.meta.json'), Object.assign({}, nd, { samples: undefined, count: nd.samples.length }));
     return sendJson(res, 200, { ok: true, id: ds.id, scan: scan, redactedDataset: { id: nd.id, name: nd.name, count: nd.samples.length, sha256: nd.sha256 } });
   }
+  // ── 数据集人工审核 / 偏好标注队列 ──
+  if (pathname === '/api/model-training/datasets/review' && req.method === 'GET') {
+    const qu = new URL(req.url, 'http://localhost');
+    const id = qu.searchParams.get('id');
+    if (!isSafeId(id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    const r = DR.listReview(id, samples, {
+      filter: qu.searchParams.get('filter') || 'all',
+      offset: qu.searchParams.get('offset') || 0,
+      limit: qu.searchParams.get('limit') || 50,
+      q: qu.searchParams.get('q') || '',
+    });
+    return sendJson(res, 200, {
+      ok: true,
+      dataset: { id: ds.id, name: ds.name, kind: ds.kind, count: ds.count },
+      review: r,
+    });
+  }
+  if (pathname === '/api/model-training/datasets/review/decide' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    if (!isSafeId(p.id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === p.id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(p.id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    try {
+      const r = DR.decide(p.id, samples, p.index, p.status, p.note);
+      return sendJson(res, 200, { ok: true, review: r });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
+  }
+  if (pathname === '/api/model-training/datasets/review/decide-many' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    if (!isSafeId(p.id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === p.id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(p.id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    const r = DR.decideMany(p.id, samples, p.indices || [], p.status, p.note);
+    return sendJson(res, 200, { ok: true, review: r });
+  }
+  if (pathname === '/api/model-training/datasets/review/export' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    if (!isSafeId(p.id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === p.id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(p.id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    const wantStatus = p.status === 'rejected' ? 'rejected' : 'approved';
+    const picked = wantStatus === 'rejected' ? DR.rejectedSamples(p.id, samples) : DR.approvedSamples(p.id, samples);
+    if (!picked.length) {
+      return sendJson(res, 400, { ok: false, error: wantStatus === 'rejected' ? '没有已拒绝的样本' : '没有已通过审核的样本' });
+    }
+    if (ds.kind === 'decision') {
+      const err = validateDecisionSamples(picked);
+      if (err) return sendJson(res, 400, { ok: false, error: err });
+    }
+    const suffix = wantStatus === 'rejected' ? '_rejected' : '_approved';
+    const baseName = String(ds.name || ds.id).slice(0, 64 - suffix.length);
+    const nd = {
+      id: newId('ds'),
+      name: (baseName + suffix).slice(0, 64),
+      kind: ds.kind || 'sft',
+      formatting: ds.formatting || 'alpaca',
+      samples: picked,
+      fileName: '',
+      createdAt: Date.now(),
+      description: '由「' + ds.name + '」人工审核导出（' + (wantStatus === 'rejected' ? '拒绝' : '通过') + ' ' + picked.length + ' 条）',
+      provenance: Object.assign({}, ds.provenance || {}, {
+        source: 'manual', reviewedFrom: ds.id,
+        reviewedFromSha256: ds.sha256 || datasetContentHash(ds.fileName),
+        reviewedStatus: wantStatus,
+      }),
+    };
+    nd.fileName = nd.id + (nd.kind === 'decision' ? '.jsonl' : '.json');
+    if (nd.kind === 'decision') {
+      fs.writeFileSync(path.join(DATASETS_DIR, nd.fileName), nd.samples.map(s => JSON.stringify(s)).join('\n') + '\n', 'utf8');
+    } else {
+      writeJson(path.join(DATASETS_DIR, nd.fileName), nd.samples);
+    }
+    nd.sha256 = datasetContentHash(nd.fileName);
+    try { nd.sizeBytes = fs.statSync(path.join(DATASETS_DIR, nd.fileName)).size; } catch (e) { nd.sizeBytes = 0; }
+    writeJson(path.join(DATASETS_DIR, nd.id + '.meta.json'), Object.assign({}, nd, { samples: undefined, count: nd.samples.length }));
+    return sendJson(res, 200, { ok: true, dataset: { id: nd.id, name: nd.name, kind: nd.kind, count: nd.samples.length, sha256: nd.sha256 } });
+  }
   if (pathname === '/api/model-training/datasets/delete' && req.method === 'POST') {
     const body = await parseRequestBody(req);
     const id = (body.data || {}).id;
@@ -2576,6 +2670,7 @@ async function handleModelTrainingRequest(req, res) {
       try { fs.unlinkSync(path.join(DATASETS_DIR, f)); } catch (e) {}
     }
     try { DV.removeVersions(id); } catch (e) {}
+    try { DR.removeReviews(id); } catch (e) {}
     return sendJson(res, 200, { ok: true });
   }
   if (pathname === '/api/model-training/datasets/preview' && req.method === 'POST') {

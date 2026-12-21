@@ -248,6 +248,11 @@ a.btn{text-decoration:none}
 .kind-tag.preference{background:var(--violet-soft);color:var(--violet)}
 .kind-tag.pretrain{background:var(--amber-soft);color:var(--amber)}
 .kind-tag.decision{background:var(--green-soft);color:var(--green)}
+.rv-item{display:flex;flex-direction:column;gap:8px;border:1.5px solid var(--border);border-radius:var(--radius-md);padding:12px 14px;margin-bottom:10px;background:var(--card)}
+.rv-item .rv-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.rv-item .rv-sample{font-size:12px;color:var(--text2);background:var(--soft);border-radius:var(--radius);padding:8px 12px;word-break:break-word;line-height:1.6}
+.rv-item .rv-ops{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.rv-item .rv-ops input{flex:1;min-width:120px}
 
 /* ── 任务列表 ── */
 .job-item{border:1px solid var(--border);border-radius:var(--radius-md);padding:16px 18px;margin-bottom:12px;background:var(--card)}
@@ -2015,6 +2020,32 @@ a.btn{text-decoration:none}
   </div>
 </div>
 
+<div class="modal-mask" id="reviewModal" role="dialog" aria-modal="true" aria-labelledby="reviewModalTitle">
+  <div class="modal" style="width:min(880px,94vw)">
+    <h3 id="reviewModalTitle">人工审核 <span id="reviewDsName" style="font-size:12px;color:var(--text3);font-weight:400"></span></h3>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+      <select id="reviewFilter" aria-label="审核状态过滤" style="width:120px" onchange="_reviewOffset=0;loadReview()">
+        <option value="all">全部</option><option value="pending">待审核</option><option value="approved">已通过</option><option value="rejected">已拒绝</option>
+      </select>
+      <input id="reviewSearch" placeholder="搜索样本内容…" style="flex:1;min-width:140px" aria-label="搜索样本" oninput="reviewSearchDebounce()">
+      <span id="reviewCounts" class="note" style="margin:0;border:0;padding:0;background:none"></span>
+      <button class="btn btn-ghost btn-sm" onclick="closeModal('reviewModal')">关闭</button>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      <button class="btn btn-ghost btn-sm" onclick="reviewApproveAll()">本页全部通过</button>
+      <button class="btn btn-ghost btn-sm" onclick="reviewRejectAll()">本页全部拒绝</button>
+      <button class="btn btn-primary btn-sm" onclick="reviewExport('approved')">导出通过样本</button>
+      <button class="btn btn-ghost btn-sm" onclick="reviewExport('rejected')">导出拒绝样本</button>
+    </div>
+    <div id="reviewList" style="max-height:46vh;overflow:auto"></div>
+    <div style="display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:8px">
+      <button class="btn btn-ghost btn-sm" id="reviewPrev" onclick="reviewPage(-1)">上一页</button>
+      <span id="reviewPageInfo" class="note" style="margin:0;border:0;padding:0;background:none"></span>
+      <button class="btn btn-ghost btn-sm" id="reviewNext" onclick="reviewPage(1)">下一页</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal-mask" id="tokensModal" role="dialog" aria-modal="true" aria-labelledby="tokensModalTitle">
   <div class="modal" style="width:min(780px,94vw)">
     <h3 id="tokensModalTitle">个人 API 令牌 <span style="font-size:12px;color:var(--text3);font-weight:400">用于脚本/CI 调用，明文只显示一次；主令牌仍可在 .env 配置</span></h3>
@@ -2404,6 +2435,7 @@ function renderDatasets() {
       '<div class="s-ops">' +
         '<button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();previewDs(\'' + d.id + '\')">预览</button>' +
         '<button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();openVersionsDs(\'' + d.id + '\')">版本' + (d.latestVersion ? ' <span class="tag tag-blue">v' + d.latestVersion + '</span>' : '') + '</button>' +
+        '<button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();openReviewDs(\'' + d.id + '\')">审核</button>' +
         '<button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();piiScanDs(\'' + d.id + '\')">PII 扫描</button>' +
         '<button class="btn btn-danger btn-sm" onclick="event.stopPropagation();delDs(\'' + d.id + '\')">删除</button>' +
       '</div>' +
@@ -6091,6 +6123,110 @@ async function restoreDsVersion(version) {
     await loadVersions();
     await loadDatasets();
   } catch (e) { toast('恢复失败：' + e.message, 'err'); }
+}
+// ── 数据集人工审核 / 偏好标注队列 ──
+var _reviewDsId = '';
+var _reviewOffset = 0;
+var _reviewLimit = 20;
+var _reviewMatched = 0;
+var _reviewItems = [];
+var _reviewTimer = null;
+async function openReviewDs(id) {
+  _reviewDsId = id;
+  _reviewOffset = 0;
+  $('reviewFilter').value = 'all';
+  $('reviewSearch').value = '';
+  $('reviewList').innerHTML = '<div class="note">加载中…</div>';
+  openModal('reviewModal');
+  await loadReview();
+}
+async function loadReview() {
+  if (!_reviewDsId) return;
+  var filter = $('reviewFilter').value;
+  var q = $('reviewSearch').value.trim();
+  var qs = 'id=' + encodeURIComponent(_reviewDsId) + '&filter=' + encodeURIComponent(filter) + '&offset=' + _reviewOffset + '&limit=' + _reviewLimit + (q ? '&q=' + encodeURIComponent(q) : '');
+  try {
+    renderReview(await api('/datasets/review?' + qs, 'GET'));
+  } catch (e) {
+    $('reviewList').innerHTML = '<div class="note">加载失败：' + esc(e.message) + '</div>';
+  }
+}
+function renderReview(data) {
+  var rv = data.review || {};
+  var c = rv.counts || {};
+  $('reviewDsName').textContent = data.dataset ? (data.dataset.name || data.dataset.id) : '';
+  $('reviewCounts').textContent = '共 ' + (c.total || 0) + ' 条 · 待审 ' + (c.pending || 0) + ' · 通过 ' + (c.approved || 0) + ' · 拒绝 ' + (c.rejected || 0);
+  _reviewMatched = rv.matched || 0;
+  _reviewItems = rv.items || [];
+  var box = $('reviewList');
+  if (!_reviewItems.length) {
+    box.innerHTML = '<div class="empty">' + ic('chart', 'e-icon') + '没有符合条件的样本</div>';
+  } else {
+    box.innerHTML = _reviewItems.map(function (it) {
+      var st = it.status || 'pending';
+      var tagCls = st === 'approved' ? 'tag-green' : (st === 'rejected' ? 'tag-red' : 'tag-neutral');
+      var stName = st === 'approved' ? '已通过' : (st === 'rejected' ? '已拒绝' : '待审核');
+      return '<div class="rv-item">' +
+        '<div class="rv-head">' +
+          '<span class="tag ' + tagCls + '">' + stName + '</span>' +
+          '<span class="note" style="margin:0;border:0;padding:0;background:none">#' + (it.index + 1) + '</span>' +
+        '</div>' +
+        '<div class="rv-sample">' + esc(JSON.stringify(it.sample)) + '</div>' +
+        '<div class="rv-ops">' +
+          '<input id="rvNote-' + it.index + '" placeholder="备注（可选）" value="' + esc(it.note || '') + '" aria-label="审核备注">' +
+          '<button class="btn btn-primary btn-sm" onclick="reviewDecide(' + it.index + ',\'approved\')">通过</button>' +
+          '<button class="btn btn-danger btn-sm" onclick="reviewDecide(' + it.index + ',\'rejected\')">拒绝</button>' +
+          (st !== 'pending' ? '<button class="btn btn-ghost btn-sm" onclick="reviewDecide(' + it.index + ',\'pending\')">撤回</button>' : '') +
+        '</div>' +
+      '</div>';
+    }).join('');
+  }
+  var from = _reviewMatched ? _reviewOffset + 1 : 0;
+  var to = Math.min(_reviewOffset + _reviewLimit, _reviewMatched);
+  $('reviewPageInfo').textContent = from + '–' + to + ' / ' + _reviewMatched;
+  $('reviewPrev').disabled = _reviewOffset <= 0;
+  $('reviewNext').disabled = _reviewOffset + _reviewLimit >= _reviewMatched;
+}
+async function reviewDecide(index, status) {
+  if (!_reviewDsId) return;
+  var noteEl = $('rvNote-' + index);
+  var note = noteEl ? noteEl.value.trim() : '';
+  try {
+    await api('/datasets/review/decide', 'POST', { id: _reviewDsId, index: index, status: status, note: note });
+    await loadReview();
+  } catch (e) { toast('审核失败：' + e.message, 'err'); }
+}
+async function reviewDecideMany(status) {
+  if (!_reviewDsId || !_reviewItems.length) return;
+  var indices = _reviewItems.map(function (it) { return it.index; });
+  try {
+    var data = await api('/datasets/review/decide-many', 'POST', { id: _reviewDsId, indices: indices, status: status, note: '' });
+    var changed = (data.review && data.review.changed) || 0;
+    toast('本页 ' + changed + ' 条已更新');
+    await loadReview();
+  } catch (e) { toast('批量审核失败：' + e.message, 'err'); }
+}
+function reviewApproveAll() { if (confirm('把本页 ' + _reviewItems.length + ' 条样本全部标记为通过？')) reviewDecideMany('approved'); }
+function reviewRejectAll() { if (confirm('把本页 ' + _reviewItems.length + ' 条样本全部标记为拒绝？')) reviewDecideMany('rejected'); }
+async function reviewExport(status) {
+  if (!_reviewDsId) return;
+  try {
+    var data = await api('/datasets/review/export', 'POST', { id: _reviewDsId, status: status });
+    toast('已导出 ' + (data.dataset ? data.dataset.count : 0) + ' 条样本为新数据集');
+    closeModal('reviewModal');
+    await loadDatasets();
+  } catch (e) { toast('导出失败：' + e.message, 'err'); }
+}
+function reviewPage(delta) {
+  var next = _reviewOffset + delta * _reviewLimit;
+  if (next < 0) next = 0;
+  if (delta > 0 && next >= _reviewMatched) return;
+  _reviewOffset = next;
+  loadReview();
+}
+function reviewSearchDebounce() {
+  if (_reviewTimer) clearTimeout(_reviewTimer);
+  _reviewTimer = setTimeout(function () { _reviewOffset = 0; loadReview(); }, 300);
 }
 // ── 个人 API 令牌 ──
 async function openTokensModal() {

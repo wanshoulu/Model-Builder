@@ -155,3 +155,10 @@
 - **前端**：数据集卡片新增「版本」按钮（显示最新版本号标签）打开 `#versionsModal`：打快照、版本历史列表（倒序、当前版本标记、恢复按钮）、任意两版本对比（新增/删除/变更/字段增删与样本预览）。
 - **测试**：新增 `tests/dataset-versions.test.js` 11 项（模块解析/对账去重/自动版本/diff/线性恢复/错误处理 + 真实服务未鉴权 401、自动 v1/v2、diff、restore 生成同指纹新版本）；本机全量 351 passed, 0 failed（21 套件）；浏览器冒烟（打开版本弹窗/打快照/对比 v1→v2/恢复 v1/375px 无横向溢出）通过。
 - 剩余未做：embedding 语义去重、人工审核/偏好标注队列、合成模板。
+
+### P1 数据治理（补充 v1：人工审核 / 偏好标注队列）
+- **模块**：新增 `routes/dataset-review.js`（`data/model-training/reviews/<id>.json`，原子写）：样本按内容 SHA-256（前 16 位）寻址，与位置无关；决策 `approved` / `rejected` / `pending`（撤回）带备注（≤200 字）；提供 `listReview`（状态过滤 / 关键词搜索 / 分页 / 计数）、`decide`、`decideMany`、`approvedSamples`、`rejectedSamples`、`removeReviews`；非法 id / 越界索引 / 非法状态抛 400。
+- **接口**：`GET /api/model-training/datasets/review?id=&filter=&offset=&limit=&q=`（返回数据集摘要 + 计数 + 当前页样本及状态）、`POST /datasets/review/decide`（`{id,index,status,note}`）、`POST /datasets/review/decide-many`（`{id,indices,status,note}`）、`POST /datasets/review/export`（`{id,status:'approved'|'rejected'}`，把通过/拒绝样本导出为新数据集：名称加 `_approved`/`_rejected` 后缀、`provenance.reviewedFrom` 记录来源审计血缘、decision 类型走既有校验）；删除数据集时联动清理审核记录。
+- **前端**：数据集卡片新增「审核」按钮打开 `#reviewModal`：状态过滤下拉（全部/待审核/已通过/已拒绝）、样本搜索（防抖）、计数条（共/待审/通过/拒绝）、样本卡片（原文 JSON、状态标签、备注输入、通过/拒绝/撤回）、本页全部通过/全部拒绝、导出通过样本/导出拒绝样本、分页（上一页/下一页）；有记录时状态实时刷新。
+- **测试**：新增 `tests/dataset-review.test.js` 11 项（模块：sampleKey 稳定性、decide 与撤回持久化、decideMany 忽略越界、listReview 过滤/搜索/分页、approved/rejected 顺序、错误 400、removeReviews；真实服务：未鉴权 401、审核计数与过滤、decide-many 批量通过、export 生成 `_approved` 新数据集且带血缘与自动 v1、无通过样本 export 400、删除数据集联动清理审核记录）；本机全量 362 passed, 0 failed（22 套件）；浏览器冒烟（打开审核弹窗/通过/拒绝/过滤/搜索/批量通过/导出新数据集/Esc 关闭/375px 无横向溢出/无 JS 错误）通过。
+- 剩余未做：embedding 语义去重、合成模板、多标注员一致性（Cohen's kappa）、偏好比较对标注（A/B pair）。
