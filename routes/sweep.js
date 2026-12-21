@@ -312,6 +312,52 @@ function cancelSweep(id, dir) {
   return s;
 }
 
+function pauseSweep(id, dir) {
+  const s = getSweep(id, dir);
+  if (!s) return null;
+  if (s.status === 'cancelled' || s.status === 'completed' || s.status === 'paused') return s;
+  s.status = 'paused';
+  s.pausedAt = Date.now();
+  saveSweep(s, dir);
+  return s;
+}
+
+function resumeSweep(id, dir) {
+  const s = getSweep(id, dir);
+  if (!s) return null;
+  if (s.status !== 'paused') return s;
+  const runs = s.runs || [];
+  const allTerminal = runs.every(function (r) {
+    return r.status === 'completed' || r.status === 'failed' || r.status === 'stopped' || r.status === 'cancelled';
+  });
+  const hasRunning = runs.some(function (r) { return r.status === 'running'; });
+  s.status = allTerminal ? 'completed' : (hasRunning ? 'running' : 'queued');
+  if (allTerminal) s.finishedAt = Date.now();
+  delete s.pausedAt;
+  saveSweep(s, dir);
+  return s;
+}
+
+function bestRun(sweep, jobs) {
+  if (!sweep || !Array.isArray(jobs) || !jobs.length) return null;
+  const map = {};
+  jobs.forEach(function (j) { if (j && j.id) map[j.id] = j; });
+  let best = null;
+  for (const r of sweep.runs || []) {
+    if (!r.jobId || r.status !== 'completed') continue;
+    const j = map[r.jobId];
+    const m = j && j.evaluation && j.evaluation.metrics;
+    if (!m) continue;
+    let key = null, val = null;
+    if (m.taskType === 'classification' && Number.isFinite(m.accuracy)) { key = 'accuracy'; val = m.accuracy; }
+    else if (m.taskType === 'generation' && Number.isFinite(m.exactMatch)) { key = 'exactMatch'; val = m.exactMatch; }
+    else if (Number.isFinite(m.accuracy)) { key = 'accuracy'; val = m.accuracy; }
+    if (key == null) continue;
+    if (!best || val > best.value) best = { index: r.index, jobId: r.jobId, metric: key, value: val };
+  }
+  return best;
+}
+
 const RUN_FROM_JOB = { running: 'running', completed: 'completed', failed: 'failed', stopped: 'stopped' };
 
 function syncWithJobs(sweep, jobs) {
@@ -342,20 +388,20 @@ function syncWithJobs(sweep, jobs) {
   const terminal = (sweep.runs || []).every(function (r) {
     return r.status === 'completed' || r.status === 'failed' || r.status === 'stopped' || r.status === 'cancelled';
   });
-  if (terminal && sweep.status !== 'cancelled' && sweep.status !== 'completed') {
+  if (terminal && sweep.status !== 'cancelled' && sweep.status !== 'completed' && sweep.status !== 'paused') {
     sweep.status = 'completed'; sweep.finishedAt = Date.now(); changed = true;
   }
   return changed;
 }
 
 function pickNextRun(sweep) {
-  if (!sweep || sweep.status === 'cancelled' || sweep.status === 'completed') return null;
+  if (!sweep || sweep.status === 'cancelled' || sweep.status === 'completed' || sweep.status === 'paused') return null;
   const hasRunning = (sweep.runs || []).some(function (r) { return r.status === 'running'; });
   if (hasRunning) return null;
   return (sweep.runs || []).find(function (r) { return r.status === 'pending'; }) || null;
 }
 
-function summarize(sweep) {
+function summarize(sweep, jobs) {
   if (!sweep) return null;
   const runs = sweep.runs || [];
   const progress = { total: runs.length, pending: 0, running: 0, completed: 0, failed: 0, stopped: 0, cancelled: 0 };
@@ -372,6 +418,7 @@ function summarize(sweep) {
   }
   o.progress = progress;
   o.currentJobId = cur ? cur.jobId : null;
+  o.bestRun = bestRun(sweep, jobs);
   return o;
 }
 
@@ -379,5 +426,6 @@ module.exports = {
   DEFAULT_DIR, PARAMS, MAX_RUNS, MAX_RUNS_HARD, MAX_KEYS, MAX_VALUES,
   parseSpaceText, normalizeSpace, expandRuns,
   createSweep, getSweep, listSweeps, saveSweep, deleteSweep, cancelSweep,
+  pauseSweep, resumeSweep, bestRun,
   syncWithJobs, pickNextRun, summarize,
 };

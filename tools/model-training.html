@@ -645,6 +645,7 @@ a.btn{text-decoration:none}
 <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></symbol>
 <symbol id="i-plug" viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2M15 8V2"/><path d="M18 8v5a6 6 0 0 1-12 0V8z"/></symbol>
 <symbol id="i-play" viewBox="0 0 24 24"><path d="m6 3 14 9-14 9V3z"/></symbol>
+<symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 4v16M15 4v16"/></symbol>
 <symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol>
 <symbol id="i-package" viewBox="0 0 24 24"><path d="m7.5 4.3 9 5.2"/><path d="M21 8a2 2 0 0 0-1-1.7l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.7l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></symbol>
 <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6M14 11v6"/></symbol>
@@ -4780,7 +4781,7 @@ function renderSweeps() {
     wrap.innerHTML = '<div class="empty">' + ic('package', 'e-icon') + '还没有超参扫描<br>点右上角「新建扫描」定义参数空间，平台会依次提交训练任务</div>';
     return;
   }
-  var stMap = { queued: ['warn', '排队中'], running: ['warn', '运行中'], completed: ['ok', '已完成'], cancelled: ['unknown', '已取消'] };
+  var stMap = { queued: ['warn', '排队中'], running: ['warn', '运行中'], paused: ['unknown', '已暂停'], completed: ['ok', '已完成'], cancelled: ['unknown', '已取消'] };
   var rStatus = { pending: ['unknown', '待运行'], running: ['warn', '运行中'], completed: ['ok', '完成'], failed: ['bad', '失败'], stopped: ['unknown', '已停止'], cancelled: ['unknown', '已取消'] };
   wrap.innerHTML = list.map(function (s) {
     var p = s.progress || {};
@@ -4789,17 +4790,23 @@ function renderSweeps() {
     var server = (state.servers || []).find(function (x) { return x.id === s.serverId; });
     var ds = (state.datasets || []).find(function (x) { return x.id === s.datasetId; });
     var active = s.status === 'running' || s.status === 'queued';
+    var paused = s.status === 'paused';
     var canLaunch = active && (p.pending || 0) > 0 && !(p.running || 0);
+    var best = s.bestRun || null;
     var ops = '';
     if (canLaunch) ops += '<button class="btn btn-ghost btn-sm" onclick="launchSweep(\'' + s.id + '\')">' + ic('play') + '开始下一次</button>';
+    if (active) ops += '<button class="btn btn-ghost btn-sm" onclick="pauseSweep(\'' + s.id + '\')">' + ic('pause') + '暂停</button>';
+    if (paused) ops += '<button class="btn btn-primary btn-sm" onclick="resumeSweep(\'' + s.id + '\')">' + ic('play') + '继续</button>';
     if (active) ops += '<button class="btn btn-danger btn-sm" onclick="cancelSweep(\'' + s.id + '\')">取消</button>';
     else ops += '<button class="btn btn-danger btn-sm" onclick="deleteSweep(\'' + s.id + '\')">删除</button>';
     var runsHtml = (s.runs || []).map(function (r) {
       var rt = rStatus[r.status] || ['unknown', r.status || '未知'];
+      var isBest = !!(best && best.index === r.index);
       return '<div class="sweep-run">' +
         '<span class="sweep-run-no">#' + (r.index + 1) + '</span>' +
         '<span class="sweep-run-params">' + esc(sweepParamText(r.params)) + '</span>' +
         '<span class="s-status ' + rt[0] + '">' + rt[1] + '</span>' +
+        (isBest ? '<span class="kind-tag">最优</span>' : '') +
         (r.jobId ? '<button class="btn btn-ghost btn-sm" onclick="openSweepJob(\'' + r.jobId + '\')">查看任务</button>' : '') +
         (r.error ? '<span class="sweep-run-err" title="' + esc(r.error) + '">' + esc(r.error.length > 40 ? r.error.slice(0, 40) + '…' : r.error) + '</span>' : '') +
         '</div>';
@@ -4819,6 +4826,7 @@ function renderSweeps() {
         '<div class="model-prov">' +
           '<span>进度 <b>' + (p.done || 0) + ' / ' + (p.total || 0) + '</b></span>' +
           '<span>运行中 <b>' + (p.running || 0) + '</b></span>' +
+          (best ? '<span>最优 <b>#' + (best.index + 1) + ' ' + esc(best.metric) + '=' + esc(Number(best.value).toFixed(4)) + '</b></span>' : '') +
           (s.currentJobId ? '<span>当前任务 <b>' + esc(s.currentJobId) + '</b></span>' : '') +
         '</div>' +
         '<div class="sweep-runs">' + runsHtml + '</div>' +
@@ -4877,6 +4885,14 @@ async function submitSweep() {
 async function cancelSweep(id) {
   if (!confirm('取消该扫描？会同时停止当前正在运行的子任务，剩余参数组合不再执行。')) return;
   try { await api('/sweeps/' + id + '/cancel', 'POST'); toast('扫描已取消'); await loadSweeps(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function pauseSweep(id) {
+  try { await api('/sweeps/' + id + '/pause', 'POST'); toast('扫描已暂停，当前运行中的子任务会继续完成，剩余参数组合不再自动启动'); await loadSweeps(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function resumeSweep(id) {
+  try { await api('/sweeps/' + id + '/resume', 'POST'); toast('扫描已继续'); await loadSweeps(); }
   catch (e) { toast(e.message, 'err'); }
 }
 async function launchSweep(id) {

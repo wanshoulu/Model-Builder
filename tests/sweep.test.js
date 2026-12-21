@@ -191,6 +191,61 @@ function request(port, method, p, opts) {
     assert.strictEqual(SWEEP.deleteSweep('../evil', moduleDir), false);
   });
 
+  await check('pauseSweep / resumeSweep：暂停不启动下一 run，全部终态时保持 paused，恢复后继续', async function () {
+    const r = SWEEP.createSweep({ name: 'pause', serverId: 's', datasetId: 'd', modelName: 'm', template: 'qwen', space: 'loraRank=8,16,32' }, moduleDir);
+    const s = r.sweep;
+    s.runs[0].status = 'running'; s.runs[0].jobId = 'job-p1';
+    SWEEP.saveSweep(s, moduleDir);
+    const p = SWEEP.pauseSweep(s.id, moduleDir);
+    assert.strictEqual(p.status, 'paused');
+    assert.ok(p.pausedAt > 0);
+    assert.strictEqual(SWEEP.pickNextRun(p), null, '暂停时不应再挑下一个 run');
+    // 暂停期间当前子任务结束：不自动 completed，保持 paused
+    SWEEP.syncWithJobs(p, [{ id: 'job-p1', status: 'completed', finishedAt: 111 }]);
+    assert.strictEqual(p.runs[0].status, 'completed');
+    assert.strictEqual(p.status, 'paused', '暂停中全部子任务结束也应保持 paused');
+    SWEEP.saveSweep(p, moduleDir);
+    const resumed = SWEEP.resumeSweep(s.id, moduleDir);
+    assert.strictEqual(resumed.status, 'queued');
+    assert.strictEqual(resumed.pausedAt, undefined);
+    assert.strictEqual(SWEEP.pickNextRun(resumed).index, 1);
+    // 暂停后全部终态再恢复 → completed
+    resumed.runs[1].status = 'completed'; resumed.runs[2].status = 'failed';
+    SWEEP.saveSweep(resumed, moduleDir);
+    const p2 = SWEEP.pauseSweep(s.id, moduleDir);
+    assert.strictEqual(p2.status, 'paused');
+    const resumed2 = SWEEP.resumeSweep(s.id, moduleDir);
+    assert.strictEqual(resumed2.status, 'completed');
+    // 已取消/已完成再暂停：状态不变
+    assert.strictEqual(SWEEP.pauseSweep(s.id, moduleDir).status, 'completed');
+  });
+  await check('bestRun：按任务类型选主指标（classification→accuracy，generation→exactMatch）', async function () {
+    const r = SWEEP.createSweep({ name: 'best', serverId: 's', datasetId: 'd', modelName: 'm', template: 'qwen', space: 'loraRank=8,16,32' }, moduleDir);
+    const s = r.sweep;
+    s.runs.forEach(function (run, i) { run.status = 'completed'; run.jobId = 'job-b' + i; });
+    const jobs = [
+      { id: 'job-b0', evaluation: { metrics: { taskType: 'classification', accuracy: 0.61 } } },
+      { id: 'job-b1', evaluation: { metrics: { taskType: 'generation', exactMatch: 0.72, rougeL: 0.8 } } },
+      { id: 'job-b2', evaluation: { metrics: { taskType: 'classification', accuracy: 0.83 } } },
+    ];
+    const best = SWEEP.bestRun(s, jobs);
+    assert.ok(best);
+    assert.strictEqual(best.index, 2);
+    assert.strictEqual(best.jobId, 'job-b2');
+    assert.strictEqual(best.metric, 'accuracy');
+    assert.strictEqual(best.value, 0.83);
+    assert.strictEqual(SWEEP.summarize(s, jobs).bestRun.index, 2);
+    assert.strictEqual(SWEEP.summarize(s).bestRun, null, '无 jobs 时不报错');
+    // 只有生成任务时按 exactMatch 比较
+    const genJobs = [
+      { id: 'job-b1', evaluation: { metrics: { taskType: 'generation', exactMatch: 0.72, rougeL: 0.9 } } },
+    ];
+    const s2 = SWEEP.createSweep({ name: 'best2', serverId: 's', datasetId: 'd', modelName: 'm', template: 'qwen', space: 'loraRank=8' }, moduleDir);
+    s2.sweep.runs[0].status = 'completed'; s2.sweep.runs[0].jobId = 'job-b1';
+    const gb = SWEEP.bestRun(s2.sweep, genJobs);
+    assert.ok(gb && gb.metric === 'exactMatch' && gb.value === 0.72);
+  });
+
   console.log('=== 3. 真实服务：鉴权、校验与本地扫参调度 ===');
   const port = 4100 + Math.floor(Math.random() * 300);
   const TOKEN = 'sweep-test-token-1234567890';
@@ -295,6 +350,40 @@ function request(port, method, p, opts) {
       assert.strictEqual(r.status, 200);
       const j = JSON.parse(r.body);
       assert.ok(j.ok && j.sweep && j.sweep.id === sweepId);
+    });
+
+    await check('暂停/继续扫描：暂停后当前子任务结束后不启动下一个，继续后恢复调度', async function () {
+      const r = await api('POST', '/api/model-training/sweeps', {
+        name: 'pause-api-test', serverId: serverId, datasetId: datasetId,
+        modelName: 'Qwen2.5-7B-Instruct', template: 'qwen', stage: 'sft', finetuningType: 'lora',
+        space: 'learningRate=1e-4,2e-4,3e-4', maxRuns: 3, method: 'grid',
+      });
+      assert.strictEqual(r.status, 200, r.body);
+      const s0 = JSON.parse(r.body).sweep;
+      assert.ok(s0.runs[0].jobId, '第 1 个 run 应已启动');
+      const p = await api('POST', '/api/model-training/sweeps/' + s0.id + '/pause', {});
+      assert.strictEqual(p.status, 200, p.body);
+      assert.strictEqual(JSON.parse(p.body).sweep.status, 'paused');
+      for (let i = 0; i < 60; i++) {
+        await api('GET', '/api/model-training/jobs');
+        const s = JSON.parse((await api('GET', '/api/model-training/sweeps/' + s0.id)).body).sweep;
+        if (s.runs[0].status === 'failed') break;
+        await sleep(200);
+      }
+      const mid = JSON.parse((await api('GET', '/api/model-training/sweeps/' + s0.id)).body).sweep;
+      assert.strictEqual(mid.status, 'paused');
+      assert.strictEqual(mid.runs[0].status, 'failed');
+      assert.strictEqual(mid.runs[1].status, 'pending', '暂停期间不应启动下一个 run');
+      assert.strictEqual(mid.runs[1].jobId, null);
+      const res = await api('POST', '/api/model-training/sweeps/' + s0.id + '/resume', {});
+      assert.strictEqual(res.status, 200, res.body);
+      const after = JSON.parse(res.body).sweep;
+      assert.ok(after.status === 'running' || after.status === 'queued', '恢复后应重新调度：' + after.status);
+      assert.ok(after.runs[1].jobId, '恢复后应启动第 2 个 run');
+      await api('POST', '/api/model-training/sweeps/' + s0.id + '/cancel', {});
+      await api('POST', '/api/model-training/sweeps/' + s0.id + '/delete', {});
+      const jobs = JSON.parse((await api('GET', '/api/model-training/jobs?limit=200')).body).jobs;
+      for (const j of jobs.filter(x => x.config && x.config.sweepId === s0.id)) await api('POST', '/api/model-training/jobs/' + j.id + '/delete', {});
     });
 
     await check('取消扫描：pending 全部取消、不再启动新子任务、可删除', async function () {

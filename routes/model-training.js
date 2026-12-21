@@ -1714,7 +1714,7 @@ async function tickSweeps() {
       if (sweep.status === 'cancelled') continue;
       let jobs = listJobs();
       let changed = SWEEP.syncWithJobs(sweep, jobs);
-      if (sweep.status === 'completed') {
+      if (sweep.status === 'completed' || sweep.status === 'paused') {
         if (changed) SWEEP.saveSweep(sweep, SWEEPS_DIR);
         continue;
       }
@@ -3161,7 +3161,7 @@ async function handleModelTrainingRequest(req, res) {
   // ── 超参扫描（Sweep）v1 ──
   if (pathname === '/api/model-training/sweeps' && req.method === 'GET') {
     await tickSweeps();
-    return sendJson(res, 200, { ok: true, sweeps: SWEEP.listSweeps(SWEEPS_DIR).map(SWEEP.summarize) });
+    return sendJson(res, 200, { ok: true, sweeps: SWEEP.listSweeps(SWEEPS_DIR).map(function (s) { return SWEEP.summarize(s, listJobs()); }) });
   }
   if (pathname === '/api/model-training/sweeps' && req.method === 'POST') {
     const body = await parseRequestBody(req);
@@ -3175,9 +3175,9 @@ async function handleModelTrainingRequest(req, res) {
     if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
     await tickSweeps();
     const fresh = SWEEP.getSweep(r.sweep.id, SWEEPS_DIR) || r.sweep;
-    return sendJson(res, 200, { ok: true, sweep: SWEEP.summarize(fresh) });
+    return sendJson(res, 200, { ok: true, sweep: SWEEP.summarize(fresh, listJobs()) });
   }
-  const sweepMatch = pathname.match(/^\/api\/model-training\/sweeps\/([^\/]+)(?:\/(cancel|delete|launch))?$/);
+  const sweepMatch = pathname.match(/^\/api\/model-training\/sweeps\/([^\/]+)(?:\/(cancel|delete|launch|pause|resume))?$/);
   if (sweepMatch) {
     const sweepId = sweepMatch[1];
     const sAction = sweepMatch[2];
@@ -3187,7 +3187,7 @@ async function handleModelTrainingRequest(req, res) {
     if (!sAction && req.method === 'GET') {
       await tickSweeps();
       const fresh = SWEEP.getSweep(sweepId, SWEEPS_DIR) || sweep;
-      return sendJson(res, 200, { ok: true, sweep: SWEEP.summarize(fresh) });
+      return sendJson(res, 200, { ok: true, sweep: SWEEP.summarize(fresh, listJobs()) });
     }
     if (sAction === 'cancel' && req.method === 'POST') {
       const runningRun = (sweep.runs || []).find(function (r) { return r.status === 'running' && r.jobId; });
@@ -3210,7 +3210,17 @@ async function handleModelTrainingRequest(req, res) {
           cur = SWEEP.getSweep(sweepId, SWEEPS_DIR) || cur;
         }
       }
-      return sendJson(res, 200, { ok: true, sweep: SWEEP.summarize(cur) });
+      return sendJson(res, 200, { ok: true, sweep: SWEEP.summarize(cur, listJobs()) });
+    }
+    if (sAction === 'pause' && req.method === 'POST') {
+      const cur = SWEEP.pauseSweep(sweepId, SWEEPS_DIR);
+      return sendJson(res, 200, { ok: true, sweep: SWEEP.summarize(cur, listJobs()) });
+    }
+    if (sAction === 'resume' && req.method === 'POST') {
+      const cur = SWEEP.resumeSweep(sweepId, SWEEPS_DIR);
+      await tickSweeps();
+      const fresh = SWEEP.getSweep(sweepId, SWEEPS_DIR) || cur;
+      return sendJson(res, 200, { ok: true, sweep: SWEEP.summarize(fresh, listJobs()) });
     }
     if (sAction === 'delete' && req.method === 'POST') {
       if ((sweep.runs || []).some(function (r) { return r.status === 'running'; })) {
@@ -3222,7 +3232,7 @@ async function handleModelTrainingRequest(req, res) {
     if (sAction === 'launch' && req.method === 'POST') {
       await tickSweeps();
       const fresh = SWEEP.getSweep(sweepId, SWEEPS_DIR) || sweep;
-      return sendJson(res, 200, { ok: true, sweep: SWEEP.summarize(fresh) });
+      return sendJson(res, 200, { ok: true, sweep: SWEEP.summarize(fresh, listJobs()) });
     }
   }
 
