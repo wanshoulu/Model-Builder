@@ -2808,6 +2808,34 @@ async function handleModelTrainingRequest(req, res) {
       return sendJson(res, 200, { ok: true, kappa: k });
     } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
   }
+  if (pathname === '/api/model-training/datasets/preference/conflicts' && req.method === 'GET') {
+    const qu = new URL(req.url, 'http://localhost');
+    const id = qu.searchParams.get('id');
+    if (!isSafeId(id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    try {
+      const minVotes = Number(qu.searchParams.get('minVotes')) || 2;
+      const conflicts = DR.prefConflicts(id, samples, { minVotes });
+      return sendJson(res, 200, { ok: true, conflicts: conflicts });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
+  }
+  if (pathname === '/api/model-training/datasets/preference/resolve' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    if (!isSafeId(p.id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === p.id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(p.id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    try {
+      const resolve = DR.resolvePreferenceConflict(p.id, samples, p.index, p.choice, p.note, p.annotator);
+      return sendJson(res, 200, { ok: true, resolve: resolve });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
+  }
   if (pathname === '/api/model-training/datasets/preference/merge' && req.method === 'POST') {
     const body = await parseRequestBody(req);
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });

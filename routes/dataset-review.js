@@ -83,9 +83,11 @@ function loadReview(id) {
   if (!data.prefMarks || typeof data.prefMarks !== 'object' || Array.isArray(data.prefMarks)) data.prefMarks = {};
   if (!data.assign || typeof data.assign !== 'object' || Array.isArray(data.assign)) data.assign = {};
   if (!data.resolutions || typeof data.resolutions !== 'object' || Array.isArray(data.resolutions)) data.resolutions = {};
+  if (!data.prefResolutions || typeof data.prefResolutions !== 'object' || Array.isArray(data.prefResolutions)) data.prefResolutions = {};
   return {
     id: id, updatedAt: Number(data.updatedAt) || 0, items: data.items, marks: data.marks,
     prefs: data.prefs, prefMarks: data.prefMarks, assign: data.assign, resolutions: data.resolutions,
+    prefResolutions: data.prefResolutions,
   };
 }
 
@@ -425,17 +427,111 @@ function decidePreference(id, samples, index, choice, note, annotator) {
   if (choice === 'pending') {
     delete rec.prefMarks[who][key];
     if (!Object.keys(rec.prefMarks[who]).length) delete rec.prefMarks[who];
+    if (rec.prefResolutions[key]) {
+      rec.prefs[key] = Object.assign({ resolved: true }, rec.prefResolutions[key]);
+    } else {
+      let best = null;
+      Object.keys(rec.prefMarks).forEach(function (w) {
+        const m = rec.prefMarks[w] && rec.prefMarks[w][key];
+        if (m && CHOICES.indexOf(m.choice) >= 0 && (!best || (Number(m.at) || 0) >= (Number(best.at) || 0))) best = Object.assign({ by: w }, m);
+      });
+      if (best) rec.prefs[key] = best;
+      else delete rec.prefs[key];
+    }
+  } else {
+    const entry = { choice: choice, note: cleanNote, at: Date.now(), by: who };
+    rec.prefMarks[who][key] = { choice: choice, note: cleanNote, at: entry.at };
+    if (rec.prefResolutions[key]) rec.prefs[key] = Object.assign({ resolved: true }, rec.prefResolutions[key]);
+    else rec.prefs[key] = entry;
+  }
+  saveReview(rec);
+  return { id: id, index: i, key: key, choice: choice, note: cleanNote, by: who, counts: prefCounts(list, rec) };
+}
+
+/** 汇总某偏好样本在所有标注员处的 A/B/tie 票数 */
+function prefVotes(rec, key) {
+  const out = { A: 0, B: 0, tie: 0, total: 0, annotators: [] };
+  Object.keys(rec.prefMarks || {}).forEach(function (who) {
+    const m = rec.prefMarks[who] && rec.prefMarks[who][key];
+    if (!m || CHOICES.indexOf(m.choice) < 0) return;
+    out[m.choice]++;
+    out.total++;
+    out.annotators.push({ who: who, choice: m.choice, note: m.note || '', at: m.at || 0 });
+  });
+  return out;
+}
+
+function prefArbitrationOf(rec, sample) {
+  const key = sampleKey(sample);
+  const v = prefVotes(rec, key);
+  const minVotes = Math.max(1, Math.min(Number(rec._minVotes) || 2, 9));
+  const res = rec.prefResolutions ? rec.prefResolutions[key] : null;
+  if (res && CHOICES.indexOf(res.choice) >= 0) {
+    return { key: key, votes: v, n: v.total, minVotes: minVotes, result: res.choice, resolved: true, resolution: res };
+  }
+  let result = 'pending';
+  if (v.total >= minVotes) {
+    const max = Math.max(v.A, v.B, v.tie);
+    const winners = ['A', 'B', 'tie'].filter(function (c) { return v[c] === max; });
+    result = winners.length === 1 ? winners[0] : 'conflict';
+  }
+  return { key: key, votes: v, n: v.total, minVotes: minVotes, result: result, resolved: false };
+}
+
+/**
+ * 偏好标注争议队列：票数达到 minVotes 但最高票并列（conflict）的样本，以及票数不足（pending）的样本。
+ * 已有人工裁决（prefResolutions）的样本不再出现，单独计入 summary.resolved。
+ */
+function prefConflicts(id, samples, opts) {
+  if (!isSafeId(id)) throw httpError(400, '非法数据集 id');
+  opts = opts || {};
+  const rec = loadReview(id);
+  rec._minVotes = opts.minVotes != null ? opts.minVotes : 2;
+  const list = Array.isArray(samples) ? samples : [];
+  const items = [];
+  const summary = { total: list.length, conflict: 0, pending: 0, resolved: 0, decided: 0 };
+  list.forEach(function (sample, index) {
+    const a = prefArbitrationOf(rec, sample);
+    if (a.resolved) { summary.resolved++; summary.decided++; return; }
+    if (a.result === 'conflict') summary.conflict++;
+    else if (a.result === 'pending') summary.pending++;
+    else { summary.decided++; return; }
+    items.push({
+      index: index, key: a.key, sample: sample, result: a.result,
+      A: a.votes.A, B: a.votes.B, tie: a.votes.tie, total: a.votes.total,
+      votes: a.votes.annotators,
+    });
+  });
+  return { id: id, minVotes: Math.max(1, Math.min(Number(opts.minVotes) || 2, 9)), summary: summary, items: items };
+}
+
+/**
+ * 人工裁决一条偏好争议/待补票样本：写入 prefResolutions[key]（优先于票数），同时同步 prefMarks 顶层 prefs。
+ * choice: A | B | tie | pending（pending = 撤销裁决，回到按票数判定）。
+ */
+function resolvePreferenceConflict(id, samples, index, choice, note, annotator) {
+  if (!isSafeId(id)) throw httpError(400, '非法数据集 id');
+  const list = Array.isArray(samples) ? samples : [];
+  const i = Number(index);
+  if (!Number.isInteger(i) || i < 0 || i >= list.length) throw httpError(400, '样本索引越界');
+  if (choice !== 'pending' && CHOICES.indexOf(choice) < 0) throw httpError(400, '非法裁决选择（A / B / tie / pending）');
+  const who = cleanAnnotator(annotator || '仲裁人');
+  const key = sampleKey(list[i]);
+  const rec = loadReview(id);
+  const cleanNote = String(note == null ? '' : note).slice(0, MAX_NOTE);
+  if (choice === 'pending') {
+    delete rec.prefResolutions[key];
     let best = null;
-    Object.keys(rec.prefMarks).forEach(function (w) {
+    Object.keys(rec.prefMarks || {}).forEach(function (w) {
       const m = rec.prefMarks[w] && rec.prefMarks[w][key];
       if (m && CHOICES.indexOf(m.choice) >= 0 && (!best || (Number(m.at) || 0) >= (Number(best.at) || 0))) best = Object.assign({ by: w }, m);
     });
     if (best) rec.prefs[key] = best;
     else delete rec.prefs[key];
   } else {
-    const entry = { choice: choice, note: cleanNote, at: Date.now(), by: who };
-    rec.prefMarks[who][key] = { choice: choice, note: cleanNote, at: entry.at };
-    rec.prefs[key] = entry;
+    const entry = { choice: choice, note: cleanNote || '偏好裁决', at: Date.now(), by: who };
+    rec.prefResolutions[key] = entry;
+    rec.prefs[key] = Object.assign({ resolved: true }, entry);
   }
   saveReview(rec);
   return { id: id, index: i, key: key, choice: choice, note: cleanNote, by: who, counts: prefCounts(list, rec) };
@@ -785,6 +881,7 @@ module.exports = {
   approvedSamples, rejectedSamples, removeReviews,
   listAnnotators, kappa, prefKappa,
   prefCounts, listPreference, decidePreference, preferenceSamples, prefSides, isPreferenceSample,
+  prefVotes, prefArbitrationOf, prefConflicts, resolvePreferenceConflict,
   votes, arbitration, applyArbitration, progress,
   assignReview, unassignReview, conflicts, resolveConflict, mergePreferences,
 };

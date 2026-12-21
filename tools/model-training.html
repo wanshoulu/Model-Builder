@@ -2135,6 +2135,14 @@ a.btn{text-decoration:none}
       <span id="prefKappa" class="note" style="margin:0;border:0;padding:0;background:none"></span>
     </div>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      <select id="prefMinVotes" aria-label="最少票数" style="width:110px" onchange="showPrefConflicts()">
+        <option value="1">最少 1 票</option><option value="2" selected>最少 2 票</option><option value="3">最少 3 票</option>
+      </select>
+      <button class="btn btn-ghost btn-sm" onclick="showPrefConflicts()">冲突队列</button>
+      <span id="prefConfSummary" class="note" style="margin:0;border:0;padding:0;background:none"></span>
+    </div>
+    <div id="prefConflictBox" class="hidden" style="max-height:22vh;overflow:auto;margin-bottom:8px"></div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
       <span class="note" style="margin:0;border:0;padding:0;background:none">合并偏好：</span>
       <span id="prefMergeList" style="display:flex;gap:8px;flex-wrap:wrap"></span>
       <input id="prefMergeName" placeholder="合并后名称（可选）" style="width:150px" aria-label="合并后名称">
@@ -6665,6 +6673,9 @@ async function openPrefDs(id) {
   $('prefFilter').value = 'all';
   $('prefSearch').value = '';
   $('prefKappa').textContent = '';
+  $('prefConfSummary').textContent = '';
+  $('prefConflictBox').classList.add('hidden');
+  $('prefConflictBox').innerHTML = '';
   $('prefMergeName').value = '';
   $('prefList').innerHTML = '<div class="note">加载中…</div>';
   restoreReviewAnnotator();
@@ -6697,6 +6708,43 @@ async function showPrefKappa() {
     var names = { 'poor': '差', 'slight': '轻微', 'fair': '一般', 'moderate': '中等', 'substantial': '较强', 'almost perfect': '几乎完全一致' };
     el.textContent = 'κ=' + Number(k.kappa).toFixed(2) + '（' + (names[k.interpretation] || k.interpretation) + '）· n=' + k.n + ' · 一致率 ' + Math.round((k.po || 0) * 100) + '% · ' + k.a + ' vs ' + k.b;
   } catch (e) { el.textContent = '计算失败：' + e.message; }
+}
+async function showPrefConflicts() {
+  if (!_prefDsId) return;
+  var box = $('prefConflictBox');
+  var sum = $('prefConfSummary');
+  sum.textContent = '加载中…';
+  try {
+    var minVotes = $('prefMinVotes') ? Number($('prefMinVotes').value) : 2;
+    var data = await api('/datasets/preference/conflicts?id=' + encodeURIComponent(_prefDsId) + '&minVotes=' + minVotes, 'GET');
+    var cf = data.conflicts || {};
+    var s = cf.summary || {};
+    sum.textContent = '冲突 ' + (s.conflict || 0) + ' · 待补票 ' + (s.pending || 0) + ' · 已裁决 ' + (s.resolved || 0) + ' · 已定 ' + (s.decided || 0) + ' / 共 ' + (s.total || 0);
+    box.classList.remove('hidden');
+    var items = cf.items || [];
+    if (!items.length) { box.innerHTML = '<div class="note">当前没有冲突或待补票的偏好样本</div>'; return; }
+    box.innerHTML = items.map(function (it) {
+      var sides = prefSides(it.sample) || { a: '', b: '' };
+      var votes = (it.votes || []).map(function (v) { return esc(v.who) + '→' + v.choice; }).join('，') || '无标注';
+      return '<div class="rv-item">' +
+        '<div class="rv-head"><span class="tag ' + (it.result === 'conflict' ? 'tag-red' : 'tag-neutral') + '">' + (it.result === 'conflict' ? '票数并列' : '待补票') + '</span>' +
+        '<span class="note" style="margin:0;border:0;padding:0;background:none">#' + (it.index + 1) + ' · A ' + it.A + ' / B ' + it.B + ' / 平局 ' + it.tie + ' · ' + votes + '</span></div>' +
+        '<div class="rv-sample">' + esc((sides.a || '').slice(0, 160)) + ' ||| ' + esc((sides.b || '').slice(0, 160)) + '</div>' +
+        '<div class="rv-ops">' +
+          '<button class="btn btn-primary btn-sm" onclick="resolvePrefConflict(' + it.index + ',\'A\')">裁定 A</button>' +
+          '<button class="btn btn-primary btn-sm" onclick="resolvePrefConflict(' + it.index + ',\'B\')">裁定 B</button>' +
+          '<button class="btn btn-ghost btn-sm" onclick="resolvePrefConflict(' + it.index + ',\'tie\')">裁定平局</button>' +
+        '</div></div>';
+    }).join('');
+  } catch (e) { sum.textContent = '加载失败：' + e.message; }
+}
+async function resolvePrefConflict(index, choice) {
+  if (!_prefDsId) return;
+  try {
+    await api('/datasets/preference/resolve', 'POST', { id: _prefDsId, index: index, choice: choice, annotator: prefAnnotator() });
+    await loadPref();
+    await showPrefConflicts();
+  } catch (e) { toast('裁决失败：' + e.message, 'err'); }
 }
 async function mergePrefs() {
   var cbs = Array.prototype.slice.call(document.querySelectorAll('#prefMergeList .prefMergeCb:checked'));

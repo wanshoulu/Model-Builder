@@ -375,6 +375,54 @@ function request(port, method, p, opts) {
     } finally { DR.removeReviews(id1); DR.removeReviews(id2); }
   });
 
+  await check('v1.4 偏好冲突仲裁：prefConflicts / resolvePreferenceConflict', async function () {
+    const ps = [
+      { instruction: 'c1', chosen: 'a1', rejected: 'b1' },
+      { instruction: 'c2', chosen: 'a2', rejected: 'b2' },
+      { instruction: 'c3', chosen: 'a3', rejected: 'b3' },
+    ];
+    const pid = dsId + '-prefc';
+    try {
+      DR.decidePreference(pid, ps, 0, 'A', '', '甲');
+      DR.decidePreference(pid, ps, 0, 'B', '', '乙');
+      DR.decidePreference(pid, ps, 1, 'A', '', '甲');
+      DR.decidePreference(pid, ps, 1, 'A', '', '乙');
+      DR.decidePreference(pid, ps, 2, 'B', '', '甲');
+      let cf = DR.prefConflicts(pid, ps, { minVotes: 2 });
+      assert.strictEqual(cf.summary.conflict, 1);
+      assert.strictEqual(cf.summary.pending, 1);
+      assert.strictEqual(cf.summary.decided, 1);
+      assert.strictEqual(cf.items.length, 2);
+      const c0 = cf.items.find(function (i) { return i.index === 0; });
+      assert.strictEqual(c0.A, 1);
+      assert.strictEqual(c0.B, 1);
+      assert.strictEqual(c0.votes.length, 2);
+      const rs = DR.resolvePreferenceConflict(pid, ps, 0, 'B', '人工裁决', '丙');
+      assert.strictEqual(rs.choice, 'B');
+      cf = DR.prefConflicts(pid, ps, { minVotes: 2 });
+      assert.strictEqual(cf.summary.conflict, 0);
+      assert.strictEqual(cf.summary.resolved, 1);
+      assert.strictEqual(DR.listPreference(pid, ps, {}).items.find(function (i) { return i.index === 0; }).choice, 'B');
+      // 标注员再标不覆盖裁决
+      DR.decidePreference(pid, ps, 0, 'A', '', '乙');
+      assert.strictEqual(DR.listPreference(pid, ps, {}).items.find(function (i) { return i.index === 0; }).choice, 'B');
+      // 撤销裁决 → 回到按票数判定（甲乙均 A → decided）
+      DR.resolvePreferenceConflict(pid, ps, 0, 'pending', '', '丙');
+      cf = DR.prefConflicts(pid, ps, { minVotes: 2 });
+      assert.strictEqual(cf.summary.resolved, 0);
+      assert.strictEqual(cf.summary.conflict, 0);
+      assert.strictEqual(cf.summary.decided, 2);
+      // 导出尊重裁决
+      DR.resolvePreferenceConflict(pid, ps, 0, 'B', '', '丙');
+      const ex = DR.preferenceSamples(pid, ps, {});
+      assert.strictEqual(ex.samples[0].chosen, 'b1');
+      // 非法参数
+      assert.throws(function () { DR.resolvePreferenceConflict(pid, ps, 99, 'A'); }, function (e) { return e.status === 400; });
+      assert.throws(function () { DR.resolvePreferenceConflict(pid, ps, 0, 'X'); }, function (e) { return e.status === 400; });
+      assert.throws(function () { DR.prefConflicts('../x', ps); }, function (e) { return e.status === 400; });
+    } finally { DR.removeReviews(pid); }
+  });
+
   await check('错误处理：非法 id / 索引越界 / 非法状态', async function () {
     assert.throws(function () { DR.loadReview('../x'); }, function (e) { return e.status === 400; });
     assert.throws(function () { DR.decide(dsId, samples, 99, 'approved', ''); }, function (e) { return e.status === 400; });
@@ -584,6 +632,28 @@ function request(port, method, p, opts) {
       assert.strictEqual(mj.dataset.count, 2);
       assert.strictEqual(mj.stats.duplicates, 1);
       assert.strictEqual(mj.dataset.kind, 'preference');
+      // 偏好冲突仲裁：票数并列 → 人工裁决 → 导出尊重裁决
+      const pr3 = await api('POST', '/api/model-training/datasets', { name: '偏好冲突_' + stamp, kind: 'preference', samples: [
+        { instruction: 'q4', chosen: 'c4', rejected: 'r4' }, { instruction: 'q5', chosen: 'c5', rejected: 'r5' },
+      ] });
+      const pid3 = JSON.parse(pr3.body).dataset.id;
+      await api('POST', '/api/model-training/datasets/preference/decide', { id: pid3, index: 0, choice: 'A', annotator: '甲' });
+      await api('POST', '/api/model-training/datasets/preference/decide', { id: pid3, index: 0, choice: 'B', annotator: '乙' });
+      await api('POST', '/api/model-training/datasets/preference/decide', { id: pid3, index: 1, choice: 'A', annotator: '甲' });
+      const pcf = await api('GET', '/api/model-training/datasets/preference/conflicts?id=' + pid3 + '&minVotes=2');
+      assert.strictEqual(pcf.status, 200, pcf.body);
+      const pcfj = JSON.parse(pcf.body).conflicts;
+      assert.strictEqual(pcfj.summary.conflict, 1);
+      assert.strictEqual(pcfj.summary.pending, 1);
+      const prs = await api('POST', '/api/model-training/datasets/preference/resolve', { id: pid3, index: 0, choice: 'B', note: '人工', annotator: '丙' });
+      assert.strictEqual(prs.status, 200, prs.body);
+      assert.strictEqual(JSON.parse(prs.body).resolve.choice, 'B');
+      const pcf2 = await api('GET', '/api/model-training/datasets/preference/conflicts?id=' + pid3 + '&minVotes=2');
+      assert.strictEqual(JSON.parse(pcf2.body).conflicts.summary.resolved, 1);
+      const plist = await api('GET', '/api/model-training/datasets/preference?id=' + pid3);
+      assert.strictEqual(JSON.parse(plist.body).preference.items.find(function (i) { return i.index === 0; }).choice, 'B');
+      assert.strictEqual((await request(port, 'GET', '/api/model-training/datasets/preference/conflicts?id=' + pid3)).status, 401);
+      await api('POST', '/api/model-training/datasets/delete', { id: pid3 });
       // 未鉴权
       assert.strictEqual((await request(port, 'GET', '/api/model-training/datasets/review/conflicts?id=' + sid)).status, 401);
       await api('POST', '/api/model-training/datasets/delete', { id: pid1 });

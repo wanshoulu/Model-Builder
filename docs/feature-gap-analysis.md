@@ -208,4 +208,16 @@
 - **接口**：新增 `POST /datasets/review/assign`、`POST /datasets/review/unassign`、`GET /datasets/review/conflicts?id=&minVotes=`、`POST /datasets/review/resolve`、`GET /datasets/preference/kappa?id=&a=&b=&weighted=`、`POST /datasets/preference/merge`（均需登录鉴权）；`GET /datasets/review` 支持 `filter=assigned`。
 - **前端**：审核弹窗新增标注员分派输入 + 模式选择（all/round-robin）+「分派」「清空分派」按钮、`minVotes`、争议队列按钮与人工裁决按钮；进度展示含分派量；偏好弹窗新增标注员输入（localStorage 记住）、κ 计算（含加权选择）与跨数据集合并区（勾选偏好数据集、合并名称、是否保留平局）。
 - **测试**：`tests/dataset-review.test.js` 增至 22 项（新增模块测试：分派 all/round-robin/assigned 过滤/进度分派量、空标注员 400、争议队列与人工裁决/撤销/幂等、偏好多人 κ 与加权、跨数据集偏好合并去重与 includeTie；新增真实服务测试：assign/unassign/conflicts/resolve、preference kappa/merge、未鉴权 401）；本机全量 393 passed, 0 failed（24 套件）；浏览器 CDP 冒烟通过（审核弹窗分派、争议 1/待补票 3、裁决后已裁决 1、偏好 κ=1.00、合并 1 条、375px 无横向溢出、无 JS 错误；测试数据已清理）。
-- 剩余未做：按标注员权限隔离（当前分派仅为软分配）、κ 多分类版本、偏好标注冲突仲裁队列。
+- 剩余未做：按标注员权限隔离（当前分派仅为软分配）、κ 多分类版本。
+
+### P1 数据治理（补充 v1.4：偏好标注冲突仲裁队列）
+- **模块**：`routes/dataset-review.js` 扩展：
+  - 审核记录新增 `prefResolutions`（`{key:{choice,note,at,by}}`），人工裁决优先于票数；`decidePreference` 在存在裁决时保留裁决，只更新各标注员 `prefMarks`，待标注员撤回后仍回退到裁决。
+  - `prefVotes(rec, key)`：汇总某偏好样本各标注员的 A/B/tie 票数与标注员明细（`{A,B,tie,total,annotators:[{who,choice,note,at}]}`）。
+  - `prefArbitrationOf(rec, sample)`：裁决优先 → 否则按 `minVotes`（默认 2，范围 1–9）判定：票数不足为 `pending`，最高票唯一为 `A/B/tie`，最高票并列（或并列中含 tie）为 `conflict`。
+  - `prefConflicts(id, samples, {minVotes})`：返回 `{id, minVotes, summary:{total,conflict,pending,resolved,decided}, items:[{index,key,sample,result,A,B,tie,total,votes}]}`。
+  - `resolvePreferenceConflict(id, samples, index, choice, note, annotator)`：`choice=A|B|tie|pending`，写入 `prefResolutions[key]` 并同步 `prefs[key]`（带 `resolved:true`）；`pending` 撤销裁决并回退到最新 `prefMark` 或删除；非法索引/选择抛 400。
+- **接口**：新增 `GET /api/model-training/datasets/preference/conflicts?id=&minVotes=`、`POST /api/model-training/datasets/preference/resolve`（`{id,index,choice,note,annotator}`），均需登录鉴权；导出与合并尊重人工裁决。
+- **前端**：偏好标注弹窗新增最少票数选择（1/2/3）+「冲突队列」按钮 + 摘要（冲突/待补票/已裁决/已定/总数）+ 冲突样本列表（票数明细与「裁定 A / 裁定 B / 裁定平局」按钮），裁决后刷新列表与队列。
+- **测试**：`tests/dataset-review.test.js` 增至 23 项（新增模块测试：冲突/待补票/已定统计、裁决写入、标注员再标不覆盖裁决、撤销裁决回退、导出尊重裁决、非法索引/选择/数据集 id 400；真实服务测试：偏好冲突队列、人工裁决、已裁决计数、列表展示裁决结果、未鉴权 401）；本机全量 394 passed, 0 failed（24 套件）。
+- 剩余未做：按标注员权限隔离（当前分派仅为软分配）、κ 多分类版本。
