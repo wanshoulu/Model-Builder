@@ -68,11 +68,14 @@ function normalizeWebhook(w, prev) {
   const type = TYPE_IDS.indexOf(o.type) >= 0 ? o.type : 'generic';
   let events = Array.isArray(o.events) ? o.events.filter(function (e) { return EVENT_IDS.indexOf(e) >= 0; }) : null;
   if (!events || !events.length) events = EVENT_IDS.slice();
+  const secretIn = o.secret == null ? '' : String(o.secret).trim();
+  if (secretIn && secretIn.length > 200) throw new Error('加签密钥过长（最多 200 字符）');
   return {
     id: (o.id && /^[A-Za-z0-9._-]{1,64}$/.test(String(o.id))) ? String(o.id) : (existing.id || 'wh-' + crypto.randomBytes(4).toString('hex')),
     name: String(o.name == null ? (existing.name || '') : o.name).trim().slice(0, 60) || '未命名 webhook',
     type: type,
     url: url || existing.url,
+    secret: secretIn || existing.secret || '',
     events: events,
     enabled: o.enabled === undefined ? true : !!o.enabled,
     createdAt: existing.createdAt || Date.now(),
@@ -100,6 +103,7 @@ function settleWebhooks(list) {
   return list.map(function (w) {
     return {
       id: w.id, name: w.name, type: w.type, urlMasked: maskUrl(w.url),
+      hasSecret: !!w.secret,
       events: w.events, enabled: w.enabled, createdAt: w.createdAt, updatedAt: w.updatedAt,
     };
   });
@@ -165,6 +169,33 @@ function formatPayload(type, event, title, text, data) {
   if (type === 'dingtalk' || type === 'wechat') return { msgtype: 'text', text: { content: content } };
   if (type === 'slack') return { text: content };
   return { event: event, title: title, text: text, data: data || {}, at: new Date().toISOString() };
+}
+
+/** 钉钉加签：URL 追加 timestamp（毫秒）与 sign=Base64(HMAC-SHA256(secret, timestamp+"\n"+secret)) */
+function signDingTalkUrl(url, secret, timestamp) {
+  const ts = String(timestamp == null ? Date.now() : timestamp);
+  const sign = crypto.createHmac('sha256', String(secret)).update(ts + '\n' + String(secret), 'utf8').digest('base64');
+  const u = new URL(url);
+  u.searchParams.set('timestamp', ts);
+  u.searchParams.set('sign', sign);
+  return u.toString();
+}
+
+/** 飞书加签：请求体追加 timestamp（秒）与 sign=Base64(HMAC-SHA256(secret, timestamp+"\n"+secret)) */
+function signFeishuPayload(payload, secret, timestamp) {
+  const ts = String(Math.floor((timestamp == null ? Date.now() : Number(timestamp)) / 1000));
+  const sign = crypto.createHmac('sha256', String(secret)).update(ts + '\n' + String(secret), 'utf8').digest('base64');
+  return Object.assign({}, payload, { timestamp: ts, sign: sign });
+}
+
+/** 按 webhook 配置对请求做签名（钉钉签名进 URL，飞书签名进请求体） */
+function prepareSend(w, payload, timestamp) {
+  let url = w.url, body = payload;
+  if (w.secret) {
+    if (w.type === 'dingtalk') url = signDingTalkUrl(w.url, w.secret, timestamp);
+    else if (w.type === 'feishu') body = signFeishuPayload(payload, w.secret, timestamp);
+  }
+  return { url: url, payload: body };
 }
 
 /** 发送一次 HTTP POST（JSON），不抛错，返回 { ok, status, error } */
@@ -233,7 +264,8 @@ async function emit(event, data, opts) {
   const d = describeEvent(event, data);
   const results = await Promise.all(targets.map(async function (w) {
     const payload = formatPayload(w.type, event, d.title, d.text, data);
-    const r = await sendWebhook(w.url, payload, o);
+    const prep = prepareSend(w, payload);
+    const r = await sendWebhook(prep.url, prep.payload, o);
     return {
       id: 'dl-' + crypto.randomBytes(4).toString('hex'),
       at: Date.now(), event: event, webhookId: w.id, webhookName: w.name,
@@ -253,7 +285,8 @@ async function testWebhook(id, opts) {
   const title = '测试通知';
   const text = '这是一条来自 Model Builder 的测试通知（配置已生效）。';
   const payload = formatPayload(w.type, 'test', title, text, { test: true });
-  const r = await sendWebhook(w.url, payload, opts);
+  const prep = prepareSend(w, payload);
+  const r = await sendWebhook(prep.url, prep.payload, opts);
   recordDeliveries([{
     id: 'dl-' + crypto.randomBytes(4).toString('hex'), at: Date.now(), event: 'test',
     webhookId: w.id, webhookName: w.name, type: w.type, ok: !!r.ok,
@@ -266,4 +299,5 @@ module.exports = {
   SETTINGS_FILE, DEFAULT_TIMEOUT_MS, MAX_DELIVERIES,
   EVENTS, WEBHOOK_TYPES, maskUrl, readSettings, saveWebhooks, listWebhooks, listDeliveries,
   describeEvent, formatPayload, sendWebhook, emit, testWebhook,
+  signDingTalkUrl, signFeishuPayload, prepareSend,
 };

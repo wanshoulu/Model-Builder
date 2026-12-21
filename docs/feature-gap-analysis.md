@@ -113,8 +113,9 @@
 - **SSE 实时日志**：`GET /api/model-training/jobs/:id/stream` 与 `GET /api/model-training/services/:id/stream`（`text/event-stream`，2 秒对账一次，仅在内容变化时推送 `event: job|service`，无变化发注释心跳；终态自动关闭）。任务日志页签与服务日志弹窗优先走 `EventSource`，不可用时回退到手动/5 秒轮询刷新。
 - **GPU 指标时序入 run**：`refreshJobStatus` 对账日志命令追加一次 `nvidia-smi`（`GPUSAMPLE:` 前缀），解析为 `{index, utilizationPct, memoryUsedMiB, memoryTotalMiB, temperatureC, powerW}`，写入 `job.gpuHistory`（最多 300 个时间点）；任务详情「概览」展示最新 GPU 采样（利用率/显存/温度/功耗）。
 - **前端**：顶栏新增「通知」入口与通知设置弹窗（Webhook 列表、类型/地址/事件订阅/启用开关、保存、测试、删除、最近投递记录）。
-- **测试**：新增 `tests/notify.test.js` 10 项（载荷格式、事件文案、URL 掩码、配置校验与合并、本地真实 HTTP 发送/500/超时、事件路由与投递记录上限、测试通知）；本机全量 290 passed, 0 failed（16 套件）。
-- 剩余未做：GPU/loss 时序可视化图表（仅最新采样展示）、SSE 鉴权不可用时降级轮询的自动切换检测（当前按浏览器 EventSource 能力判断）、Webhook 签名校验（钉钉/飞书加签）与邮件通道。
+- **Webhook 签名**：`routes/notify.js` 支持钉钉 / 飞书加签密钥（`secret` 字段，对外仅返回 `hasSecret`，更新时留空沿用旧值）：钉钉在请求 URL 追加 `timestamp`（毫秒）与 `sign=Base64(HMAC-SHA256(secret, timestamp+"\n"+secret))`；飞书在请求体追加 `timestamp`（秒）与同样的 `sign`；`emit` 与测试通知均走 `prepareSend`。前端通知弹窗每个 Webhook 增加加签密钥输入（password，已配置时显示「留空保持不变」）。
+- **测试**：新增 `tests/notify.test.js` 12 项（载荷格式、事件文案、URL 掩码、配置校验与合并、本地真实 HTTP 发送/500/超时、事件路由与投递记录上限、测试通知、钉钉/飞书加签）；本机全量 290 passed, 0 failed（16 套件）。
+- 剩余未做：GPU/loss 时序可视化图表（仅最新采样展示）、SSE 鉴权不可用时降级轮询的自动切换检测（当前按浏览器 EventSource 能力判断）、邮件通道。
 
 ### P1 协作与安全（已完成 v1：审计 + CSRF）
 

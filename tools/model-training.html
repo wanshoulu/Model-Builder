@@ -1932,7 +1932,7 @@ a.btn{text-decoration:none}
   <div class="modal" style="width:min(780px,94vw)">
     <h3 id="notifyModalTitle">通知设置 <span style="font-size:12px;color:var(--text3);font-weight:400">Webhook 推送训练 / 评估 / 推理服务事件</span></h3>
     <div id="notifyList"></div>
-    <div class="note">支持飞书、钉钉、企业微信、Slack 自定义机器人与通用 JSON。推送失败只记录在下方「最近投递」，不影响主流程。Webhook 地址只显示末 4 位，留空表示保持不变。</div>
+    <div class="note">支持飞书、钉钉、企业微信、Slack 自定义机器人与通用 JSON。钉钉/飞书可填写加签密钥（自动在请求中附加 timestamp 与 HMAC-SHA256 sign）。推送失败只记录在下方「最近投递」，不影响主流程。Webhook 地址与密钥只显示是否已配置，留空表示保持不变。</div>
     <div style="margin:10px 0 0"><button class="btn btn-ghost btn-sm" onclick="addNotifyForm()"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-plus"/></svg>添加 Webhook</button></div>
     <div class="section-title" style="margin-top:16px">最近投递</div>
     <div id="notifyDeliveries" class="note" style="font-size:12px"></div>
@@ -6931,7 +6931,7 @@ async function openNotifyModal() {
     _notifyEvents = data.events || [];
     _notifyTypes = data.types || [];
     _notifyDrafts = (data.webhooks || []).map(function (w) {
-      return { id: w.id, name: w.name || '', type: w.type || 'generic', urlMasked: w.urlMasked || '', urlInput: '', events: w.events || [], enabled: w.enabled !== false };
+      return { id: w.id, name: w.name || '', type: w.type || 'generic', urlMasked: w.urlMasked || '', urlInput: '', hasSecret: !!w.hasSecret, secretInput: '', events: w.events || [], enabled: w.enabled !== false };
     });
     renderNotifyList();
     renderNotifyDeliveries(data.deliveries || []);
@@ -6957,6 +6957,7 @@ function renderNotifyList() {
         '<button class="btn btn-danger btn-sm" onclick="removeNotifyDraft(' + i + ')">删除</button>' +
       '</div>' +
       '<div style="margin-top:8px"><input id="nw-url-' + i + '" type="url" placeholder="' + (w.urlMasked ? ('已配置 ' + esc(w.urlMasked) + '（留空保持不变）') : 'https://…') + '" style="width:100%" aria-label="Webhook 地址"></div>' +
+      '<div style="margin-top:8px"><input id="nw-secret-' + i + '" type="password" autocomplete="off" placeholder="' + (w.hasSecret ? '加签密钥已配置（留空保持不变）' : '钉钉/飞书加签密钥（选填）') + '" style="width:100%" aria-label="加签密钥"></div>' +
       '<div style="margin-top:8px;display:flex;gap:10px;flex-wrap:wrap">' + evs + '</div>' +
     '</div>';
   }).join('');
@@ -6976,12 +6977,13 @@ function collectNotifyDrafts() {
     var typ = $('nw-type-' + i); if (typ) w.type = typ.value;
     var en = $('nw-en-' + i); if (en) w.enabled = en.checked;
     var url = $('nw-url-' + i); if (url) w.urlInput = url.value.trim();
+    var sec = $('nw-secret-' + i); if (sec) w.secretInput = sec.value.trim();
     w.events = _notifyEvents.filter(function (e) { var c = $('nw-ev-' + i + '-' + e.id); return c && c.checked; }).map(function (e) { return e.id; });
   });
 }
 function addNotifyForm() {
   collectNotifyDrafts();
-  _notifyDrafts.push({ id: '', name: '', type: 'generic', urlMasked: '', urlInput: '', events: _notifyEvents.map(function (e) { return e.id; }), enabled: true });
+  _notifyDrafts.push({ id: '', name: '', type: 'generic', urlMasked: '', urlInput: '', hasSecret: false, secretInput: '', events: _notifyEvents.map(function (e) { return e.id; }), enabled: true });
   renderNotifyList();
 }
 function removeNotifyDraft(i) {
@@ -6996,11 +6998,11 @@ async function submitNotify() {
   try {
     var data = await api('/settings/notifications', 'POST', {
       webhooks: _notifyDrafts.map(function (w) {
-        return { id: w.id || undefined, name: w.name, type: w.type, url: w.urlInput || '', events: w.events, enabled: w.enabled };
+        return { id: w.id || undefined, name: w.name, type: w.type, url: w.urlInput || '', secret: w.secretInput || '', events: w.events, enabled: w.enabled };
       }),
     });
     _notifyDrafts = (data.webhooks || []).map(function (w) {
-      return { id: w.id, name: w.name, type: w.type, urlMasked: w.urlMasked, urlInput: '', events: w.events, enabled: w.enabled };
+      return { id: w.id, name: w.name, type: w.type, urlMasked: w.urlMasked, urlInput: '', hasSecret: !!w.hasSecret, secretInput: '', events: w.events, enabled: w.enabled };
     });
     renderNotifyList();
     toast('通知设置已保存');

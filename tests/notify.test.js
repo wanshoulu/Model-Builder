@@ -119,6 +119,37 @@ function readBody(req) {
     assert.ok(saved3[0].events.length === N.EVENTS.length);
   });
 
+  await check('Webhook 加签：钉钉 URL 签名 / 飞书请求体签名 / 密钥掩码与沿用', async function () {
+    const crypto = require('node:crypto');
+    const ts = 1700000000000;
+    const u = N.signDingTalkUrl('https://oapi.dingtalk.com/robot/send?access_token=abc', 'SECxyz', ts);
+    const pu = new URL(u);
+    assert.strictEqual(pu.searchParams.get('access_token'), 'abc');
+    assert.strictEqual(pu.searchParams.get('timestamp'), String(ts));
+    const expectSign = crypto.createHmac('sha256', 'SECxyz').update(ts + '\n' + 'SECxyz').digest('base64');
+    assert.strictEqual(pu.searchParams.get('sign'), expectSign);
+    const fp = N.signFeishuPayload({ msg_type: 'text', content: { text: 'hi' } }, 'SECxyz', ts);
+    const tsSec = String(Math.floor(ts / 1000));
+    assert.strictEqual(fp.timestamp, tsSec);
+    assert.strictEqual(fp.sign, crypto.createHmac('sha256', 'SECxyz').update(tsSec + '\n' + 'SECxyz').digest('base64'));
+    assert.strictEqual(fp.msg_type, 'text');
+    const pd = N.prepareSend({ type: 'dingtalk', url: 'https://oapi.dingtalk.com/robot/send?access_token=abc', secret: 'SECxyz' }, {}, ts);
+    assert.ok(pd.url.indexOf('sign=') > 0);
+    const pf = N.prepareSend({ type: 'feishu', url: 'https://open.feishu.cn/hook', secret: 'SECxyz' }, { msg_type: 'text' }, ts);
+    assert.strictEqual(pf.url, 'https://open.feishu.cn/hook');
+    assert.ok(pf.payload.sign);
+    const pg = N.prepareSend({ type: 'generic', url: 'https://example.com/h', secret: 'SECxyz' }, { a: 1 }, ts);
+    assert.strictEqual(pg.url, 'https://example.com/h');
+    assert.deepStrictEqual(pg.payload, { a: 1 });
+    resetSettings();
+    const saved = N.saveWebhooks([{ id: 'w-sec', name: '钉钉', type: 'dingtalk', url: 'http://127.0.0.1:1/hook', secret: 'SECxyz' }]);
+    assert.strictEqual(saved[0].hasSecret, true);
+    assert.ok(!('secret' in saved[0]), 'secret 不应出现在对外视图');
+    const saved2 = N.saveWebhooks([{ id: 'w-sec', name: '钉钉改', type: 'dingtalk', secret: '' }]);
+    assert.strictEqual(saved2[0].hasSecret, true);
+    assert.strictEqual(N.readSettings().webhooks[0].secret, 'SECxyz');
+  });
+
   await check('真实 HTTP 发送（generic / 2xx 与 500）', async function () {
     const seen = [];
     let mode = 200;
@@ -139,6 +170,36 @@ function readBody(req) {
       assert.ok(r2.error.indexOf('500') >= 0);
       const r3 = await N.sendWebhook('ftp://example.com/x', { a: 1 });
       assert.strictEqual(r3.ok, false);
+    } finally { await closeServer(srv.server); }
+  });
+
+  await check('真实发送加签：钉钉 URL 带 sign，飞书请求体带 sign', async function () {
+    resetSettings();
+    const crypto = require('node:crypto');
+    const seen = [];
+    const srv = await startServer(async function (req, res) {
+      const body = await readBody(req);
+      seen.push({ url: req.url, body: JSON.parse(body) });
+      res.writeHead(200); res.end('ok');
+    });
+    try {
+      const base = 'http://127.0.0.1:' + srv.port;
+      N.saveWebhooks([
+        { id: 'd', name: 'D', type: 'dingtalk', url: base + '/ding?access_token=tok', secret: 'SEC1', events: ['job.completed'] },
+        { id: 'f', name: 'F', type: 'feishu', url: base + '/fei', secret: 'SEC2', events: ['job.completed'] },
+      ]);
+      const results = await N.emit('job.completed', { jobId: 'j', jobName: 'T' });
+      assert.strictEqual(results.length, 2);
+      assert.ok(results.every(function (r) { return r.ok; }));
+      const dReq = seen.find(function (s) { return s.url.indexOf('/ding') === 0; });
+      const dUrl = new URL(dReq.url, 'http://127.0.0.1');
+      const dTs = dUrl.searchParams.get('timestamp');
+      assert.ok(dTs && dUrl.searchParams.get('sign'));
+      assert.strictEqual(dUrl.searchParams.get('sign'), crypto.createHmac('sha256', 'SEC1').update(dTs + '\n' + 'SEC1').digest('base64'));
+      const fReq = seen.find(function (s) { return s.url === '/fei'; });
+      assert.ok(fReq.body.timestamp && fReq.body.sign);
+      assert.strictEqual(fReq.body.sign, crypto.createHmac('sha256', 'SEC2').update(fReq.body.timestamp + '\n' + 'SEC2').digest('base64'));
+      assert.strictEqual(fReq.body.msg_type, 'text');
     } finally { await closeServer(srv.server); }
   });
 
