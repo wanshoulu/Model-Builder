@@ -53,6 +53,7 @@ const AUDIT = require('./audit');
 const PII = require('./pii');
 const TOKENS = require('./tokens');
 const SWEEP = require('./sweep');
+const DV = require('./dataset-versions');
 
 const STORE_DIR = path.join(__dirname, '..', 'data', 'model-training');
 const SERVERS_FILE = path.join(STORE_DIR, 'servers.json');
@@ -1038,6 +1039,22 @@ function listDatasets() {
           meta.sha256 = h;
           try { writeJson(file, Object.assign({}, meta, { sha256: h })); } catch (e) {}
         }
+      }
+      // 数据集版本对账：内容指纹变化时自动生成新快照版本（懒加载，按 mtime+size 签名节流）
+      if (f.endsWith('.meta.json')) {
+        try {
+          const vs = DV.syncDataset(meta);
+          if (vs && vs.version) {
+            meta.latestVersion = vs.version.version;
+            meta.versionCount = vs.total;
+            if (vs.version.sha256 && meta.sha256 !== vs.version.sha256) {
+              meta.sha256 = vs.version.sha256;
+              meta.sizeBytes = vs.version.sizeBytes;
+              if (vs.version.count != null) meta.count = vs.version.count;
+              try { writeJson(file, Object.assign({}, meta, { samples: undefined })); } catch (e) {}
+            }
+          }
+        } catch (e) {}
       }
       return meta;
     })
@@ -2444,6 +2461,69 @@ async function handleModelTrainingRequest(req, res) {
     writeJson(path.join(DATASETS_DIR, ds.id + '.meta.json'), Object.assign({}, ds, { samples: undefined, count: ds.samples.length }));
     return sendJson(res, 200, { ok: true, dataset: { id: ds.id, name: ds.name, kind: ds.kind, formatting: ds.formatting, count: ds.samples.length, createdAt: ds.createdAt } });
   }
+  // ── 数据集版本快照 / 历史 / diff / 恢复 ──
+  if (pathname === '/api/model-training/datasets/versions' && req.method === 'GET') {
+    const qu = new URL(req.url, 'http://localhost');
+    const id = qu.searchParams.get('id');
+    if (!isSafeId(id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    const versions = DV.listVersions(ds);
+    const latest = versions.length ? versions[versions.length - 1] : null;
+    return sendJson(res, 200, {
+      ok: true,
+      dataset: { id: ds.id, name: ds.name, kind: ds.kind, count: ds.count, sha256: ds.sha256, latestVersion: latest ? latest.version : 0 },
+      versions: versions,
+    });
+  }
+  if (pathname === '/api/model-training/datasets/versions/snapshot' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    if (!isSafeId(p.id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === p.id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    try {
+      const r = DV.createSnapshot(ds, p.note || '');
+      return sendJson(res, 200, { ok: true, created: r.created, version: r.version, total: r.total });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
+  }
+  if (pathname === '/api/model-training/datasets/versions/diff' && req.method === 'GET') {
+    const qu = new URL(req.url, 'http://localhost');
+    const id = qu.searchParams.get('id');
+    if (!isSafeId(id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    try {
+      const diff = DV.diffVersions(ds, qu.searchParams.get('from'), qu.searchParams.get('to'));
+      return sendJson(res, 200, { ok: true, diff: diff });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
+  }
+  if (pathname === '/api/model-training/datasets/versions/restore' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    if (!isSafeId(p.id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === p.id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    try {
+      const r = DV.restoreVersion(ds, p.version);
+      const metaPath = path.join(DATASETS_DIR, ds.id + '.meta.json');
+      const cur = readJson(metaPath, {});
+      Object.assign(cur, {
+        sha256: r.sha256, sizeBytes: r.sizeBytes, count: r.count, updatedAt: Date.now(),
+        restoredFromVersion: r.version,
+      });
+      writeJson(metaPath, cur);
+      // 恢复后对账会自动生成新版本（线性历史，不丢失被覆盖的版本）
+      const vs = DV.syncDataset(Object.assign({}, ds, { sha256: r.sha256, count: r.count }));
+      return sendJson(res, 200, {
+        ok: true,
+        restored: { version: r.version, sha256: r.sha256, count: r.count },
+        latest: vs && vs.version ? { version: vs.version.version, created: vs.created } : null,
+      });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
+  }
   if (pathname === '/api/model-training/datasets/pii' && req.method === 'POST') {
     const body = await parseRequestBody(req);
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
@@ -2495,6 +2575,7 @@ async function handleModelTrainingRequest(req, res) {
       if (path.basename(name) !== name || !/^[A-Za-z0-9_.-]+$/.test(name) || name.includes('..')) continue;
       try { fs.unlinkSync(path.join(DATASETS_DIR, f)); } catch (e) {}
     }
+    try { DV.removeVersions(id); } catch (e) {}
     return sendJson(res, 200, { ok: true });
   }
   if (pathname === '/api/model-training/datasets/preview' && req.method === 'POST') {

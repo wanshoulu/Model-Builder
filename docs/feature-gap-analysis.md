@@ -148,3 +148,10 @@
 - **前端**：`view-models` 新增「超参扫描 Sweep」面板（`#sweepList`、`#sweepModal`）：名称、服务器/数据集下拉、基座模型、模板、阶段/训练方法、参数空间 textarea（占位示例含注释与 `min:max:steps`）、grid/random、maxRuns/seed；卡片显示状态、进度 `done/total`、每个 run 的参数/状态/查看任务跳转/错误摘要，支持开始下一次、取消、删除；有进行中扫描时 5 秒轮询。
 - **测试**：新增 `tests/sweep.test.js` 19 项（模块解析/校验/展开/落盘/同步/取消/删除 + 真实服务未鉴权 401、400 校验、创建本地服务器与数据集后自动提交 grid 两个 run、轮询至全部失败 completed、cancel 后不再启动、delete 后 404）；本机全量 340 passed, 0 failed（20 套件）。
 - 剩余未做：贝叶斯/进化等更高级搜索策略、多 agent 并行、暂停/续跑、按指标最优值自动早停/剪枝、与实验报告联动的最优 run 高亮。
+
+### P1 数据治理（补充 v1：数据集版本快照 / 对比 / 恢复）
+- **模块**：新增 `routes/dataset-versions.js`（`data/model-training/dataset-versions/<id>.json`，原子写）：`parseSamples`（JSON 数组 / `{samples}` / JSONL）、`syncDataset`（按内容 SHA-256 去重，内容变更自动生成新版本并回写 meta 的 `latestVersion`/`versionCount`）、`createSnapshot`、`diffVersions`（O(n) 多重集统计新增/删除、同位置变更、字段增删，带预览上限）、`restoreVersion`（写回旧内容并追加线性新版本，不丢历史）、`removeVersions`。
+- **接口**：`GET /api/model-training/datasets/versions?id=`、`POST /datasets/versions/snapshot`（`{id,note}`）、`GET /datasets/versions/diff?id=&from=&to=`、`POST /datasets/versions/restore`（`{id,version}`）；数据集列表时自动对账，删除数据集时联动清理版本目录。
+- **前端**：数据集卡片新增「版本」按钮（显示最新版本号标签）打开 `#versionsModal`：打快照、版本历史列表（倒序、当前版本标记、恢复按钮）、任意两版本对比（新增/删除/变更/字段增删与样本预览）。
+- **测试**：新增 `tests/dataset-versions.test.js` 11 项（模块解析/对账去重/自动版本/diff/线性恢复/错误处理 + 真实服务未鉴权 401、自动 v1/v2、diff、restore 生成同指纹新版本）；本机全量 351 passed, 0 failed（21 套件）；浏览器冒烟（打开版本弹窗/打快照/对比 v1→v2/恢复 v1/375px 无横向溢出）通过。
+- 剩余未做：embedding 语义去重、人工审核/偏好标注队列、合成模板。
