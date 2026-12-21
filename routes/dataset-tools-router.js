@@ -24,6 +24,8 @@ function parseRequestBody(req, maxSize) {
 }
 const { sniffLayout, normalize, qualityFunnelAsync, convertTo, parseFile, LAYOUTS } = require('./dataset-tools');
 const { synthesize, listEngines, createLlmJudge, startSynthTask, getSynthTask, stopSynthTask, listSynthTasks } = require('./dataset-synthesis');
+const { embedderFromParams } = require('./embedding-dedup');
+const synthTemplates = require('./synth-templates');
 const { guardImportPath } = require('./path-guard');
 const { normalizeProvenance } = require('./model-training');  // 导入与合成注册共用同一套血缘规范
 
@@ -34,6 +36,7 @@ function buildFunnelOptions(p, sniff, targetKind) {
     targetLang: p.targetLang || null,
     minLen: p.minLen, maxLen: p.maxLen, minScore: p.minScore,
     semanticThreshold: p.semanticThreshold,
+    embedder: embedderFromParams(p),
     judge: createLlmJudge(Object.assign({}, p, { targetKind })),
     judgeLimit: p.judgeLimit, judgeBatchSize: p.judgeBatchSize, judgeThreshold: p.judgeThreshold,
   };
@@ -42,6 +45,7 @@ function summarizeFunnel(funnel) {
   return {
     total: funnel.total, passed: funnel.passed, passRate: funnel.passRate,
     stages: funnel.stages, quality: funnel.quality || null, llmJudge: funnel.llmJudge || null,
+    embeddingDedup: funnel.embeddingDedup || null,
   };
 }
 
@@ -293,6 +297,10 @@ async function handleDatasetToolsRequest(req, res) {
             minScore: Number(p.minScore) || 0,
             semanticThreshold: p.semanticThreshold || null,
             llmJudge: !!p.llmJudge,
+            embeddingDedup: !!p.embeddingDedup,
+            embeddingBackend: p.embeddingDedup ? (p.embeddingBackend === 'remote' ? 'remote' : 'cloud') : null,
+            embeddingModel: p.embeddingDedup ? (p.embeddingModel || null) : null,
+            embeddingThreshold: p.embeddingDedup ? (p.embeddingThreshold != null ? Number(p.embeddingThreshold) : null) : null,
           },
           funnel: summarizeFunnel(funnel),
         },
@@ -322,6 +330,32 @@ async function handleDatasetToolsRequest(req, res) {
   }
 
   // ── 合成任务历史（持久化：服务重启后可查、可回读结果重新注册）──
+  // ── 合成模板（P1：可复用的合成配方）──
+  if (pathname === '/api/dataset-tools/templates' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, templates: synthTemplates.listTemplates() });
+  }
+  if (pathname === '/api/dataset-tools/templates' && req.method === 'POST') {
+    const body = await parseRequestBody(req, 1024 * 1024);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    try {
+      const template = synthTemplates.saveTemplate(body.data || {});
+      return sendJson(res, 200, { ok: true, template });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
+  }
+  if (pathname === '/api/dataset-tools/templates/delete' && req.method === 'POST') {
+    const body = await parseRequestBody(req, 1024 * 1024);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    try {
+      synthTemplates.deleteTemplate((body.data || {}).id);
+      return sendJson(res, 200, { ok: true });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
+  }
+
+  // ── 合成任务历史（持久化：服务重启后可查、可回读结果重新注册）──
   if (pathname === '/api/dataset-tools/synth-tasks' && req.method === 'GET') {
     return sendJson(res, 200, { ok: true, tasks: listSynthTasks(u.searchParams.get('limit')) });
   }
@@ -332,8 +366,9 @@ async function handleDatasetToolsRequest(req, res) {
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
     const p = body.data || {};
     try {
-      if ((p.count || 20) <= 30) return sendJson(res, 400, { ok: false, error: '小批量（≤30条）请用同步 synthesize 接口，秒级返回无需任务' });
-      const task = startSynthTask(p);
+      const tp = synthTemplates.applyTemplate(p.templateId, p);
+      if ((tp.count || 20) <= 30) return sendJson(res, 400, { ok: false, error: '小批量（≤30条）请用同步 synthesize 接口，秒级返回无需任务' });
+      const task = startSynthTask(tp);
       return sendJson(res, 200, { ok: true, task: { id: task.id, status: task.status, total: task.total } });
     } catch (e) {
       return sendJson(res, 500, { ok: false, error: e.message });

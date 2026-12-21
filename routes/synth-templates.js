@@ -1,0 +1,149 @@
+// ═══ 合成模板（P1 数据治理补全）═══
+// 把「模式 + 领域 + 后端 + 质检参数」打包成可复用的合成配方：
+//   - 内置模板（只读）：开箱即用的常见场景（客服问答 / 文档问答 / 偏好对）
+//   - 自定义模板：用户保存的配方，持久化到 data/model-training/synth-templates.json
+// 安全约束：
+//   - 模板字段白名单化——apiKey / judgeApiKey / baseUrl 等敏感参数绝不进模板文件；
+//   - 模板只提供默认值，请求里显式传入的参数总是优先（applyTemplate）。
+'use strict';
+
+const path = require('node:path');
+const STORE = require('./json-store');
+
+const TPL_FILE = path.join(__dirname, '..', 'data', 'model-training', 'synth-templates.json');
+const MAX_TEMPLATES = 100;
+const MODES = ['doc', 'evol', 'persona', 'decision', 'label-variant', 'rule-map', 'preference'];
+const TARGET_KINDS = ['sft', 'preference', 'pretrain', 'decision'];
+
+// 模板可携带的字段（白名单）：只放非敏感、可复用的合成配置
+const TEMPLATE_FIELDS = [
+  'mode', 'domain', 'targetKind', 'lang', 'count',
+  'minScore', 'semanticThreshold', 'llmJudge', 'judgeThreshold', 'judgeBackend', 'judgeModel',
+  'embeddingDedup', 'embeddingBackend', 'embeddingModel', 'embeddingThreshold',
+];
+
+const BUILTIN_TEMPLATES = [
+  {
+    id: 'tpl-builtin-customer-qa', name: '客服问答·标准 SFT', builtin: true,
+    description: '按用户画像生成客服场景问答对，SFT 格式，启用 3-gram 语义去重',
+    mode: 'persona', domain: '客服', targetKind: 'sft', lang: 'zh', count: 20,
+    minScore: 0.6, semanticThreshold: 0.85, llmJudge: false,
+  },
+  {
+    id: 'tpl-builtin-doc-qa', name: '文档问答·RAG SFT', builtin: true,
+    description: '仅依据给定文档片段生成问答对（doc 模式），SFT 格式',
+    mode: 'doc', domain: '文档问答', targetKind: 'sft', lang: 'zh', count: 20,
+    minScore: 0.6, semanticThreshold: 0.85, llmJudge: false,
+  },
+  {
+    id: 'tpl-builtin-preference-ab', name: '偏好对·A/B 对比', builtin: true,
+    description: '生成 chosen（优质）/ rejected（有缺陷）回答对，preference 格式',
+    mode: 'preference', domain: '通用问答', targetKind: 'preference', lang: 'zh', count: 20,
+    minScore: 0.5, semanticThreshold: 0.85, llmJudge: false,
+  },
+];
+
+function clampNum(v, min, max, fallback) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function sanitizeTemplateFields(p) {
+  const out = {};
+  if (p.mode !== undefined) {
+    if (!MODES.includes(p.mode)) throw new Error('未知合成模式: ' + p.mode + '（可选: ' + MODES.join(' / ') + '）');
+    out.mode = p.mode;
+  }
+  if (p.domain !== undefined) out.domain = String(p.domain).trim().slice(0, 120);
+  if (p.targetKind !== undefined) {
+    if (!TARGET_KINDS.includes(p.targetKind)) throw new Error('未知目标类型: ' + p.targetKind + '（可选: ' + TARGET_KINDS.join(' / ') + '）');
+    out.targetKind = p.targetKind;
+  }
+  if (p.lang !== undefined) out.lang = String(p.lang).trim().slice(0, 16);
+  if (p.count !== undefined) out.count = Math.round(clampNum(p.count, 1, 500, 20));
+  if (p.minScore !== undefined) out.minScore = clampNum(p.minScore, 0, 1, 0);
+  if (p.semanticThreshold !== undefined) out.semanticThreshold = clampNum(p.semanticThreshold, 0, 1, 0.85);
+  if (p.llmJudge !== undefined) out.llmJudge = !!p.llmJudge;
+  if (p.judgeThreshold !== undefined) out.judgeThreshold = clampNum(p.judgeThreshold, 0, 1, 0.5);
+  if (p.judgeBackend !== undefined) out.judgeBackend = String(p.judgeBackend).slice(0, 32);
+  if (p.judgeModel !== undefined) out.judgeModel = String(p.judgeModel).trim().slice(0, 120);
+  if (p.embeddingDedup !== undefined) out.embeddingDedup = !!p.embeddingDedup;
+  if (p.embeddingBackend !== undefined) out.embeddingBackend = p.embeddingBackend === 'remote' ? 'remote' : 'cloud';
+  if (p.embeddingModel !== undefined) out.embeddingModel = String(p.embeddingModel).trim().slice(0, 120);
+  if (p.embeddingThreshold !== undefined) out.embeddingThreshold = clampNum(p.embeddingThreshold, 0, 1, 0.9);
+  return out;
+}
+
+function readCustom() {
+  const arr = STORE.readJson(TPL_FILE, []);
+  return Array.isArray(arr) ? arr.filter(t => t && typeof t === 'object' && t.id) : [];
+}
+
+function listTemplates() {
+  const custom = readCustom().map(t => Object.assign({ builtin: false }, t));
+  return BUILTIN_TEMPLATES.map(t => Object.assign({}, t)).concat(custom);
+}
+
+function getTemplate(id) {
+  if (!id) return null;
+  return listTemplates().find(t => t.id === id) || null;
+}
+
+function saveTemplate(p) {
+  p = p || {};
+  const name = String(p.name || '').trim().slice(0, 80);
+  if (!name) throw new Error('模板名称必填');
+  const all = listTemplates();
+  const custom = readCustom();
+  let id = p.id ? String(p.id).trim() : '';
+  if (id) {
+    const existing = all.find(t => t.id === id);
+    if (!existing) throw new Error('模板不存在: ' + id);
+    if (existing.builtin) throw new Error('内置模板不可修改（可另存为新模板）');
+  } else {
+    if (custom.length >= MAX_TEMPLATES) throw new Error('自定义模板数量已达上限 ' + MAX_TEMPLATES);
+    id = 'tpl-' + require('node:crypto').randomBytes(4).toString('hex');
+  }
+  const fields = sanitizeTemplateFields(p);
+  const record = Object.assign({
+    id, name, description: String(p.description || '').slice(0, 200), createdAt: Date.now(),
+  }, fields);
+  const idx = custom.findIndex(t => t.id === id);
+  if (idx >= 0) custom[idx] = Object.assign({}, custom[idx], record, { updatedAt: Date.now() });
+  else custom.push(record);
+  STORE.writeJsonSync(TPL_FILE, custom);
+  return record;
+}
+
+function deleteTemplate(id) {
+  if (!id) throw new Error('id 必填');
+  const all = listTemplates();
+  const existing = all.find(t => t.id === id);
+  if (!existing) throw new Error('模板不存在: ' + id);
+  if (existing.builtin) throw new Error('内置模板不可删除');
+  const rest = readCustom().filter(t => t.id !== id);
+  STORE.writeJsonSync(TPL_FILE, rest);
+  return true;
+}
+
+// 模板只提供默认值：请求参数里已显式给出（且非 undefined/null/空串）的优先
+function applyTemplate(templateId, p) {
+  const params = Object.assign({}, p || {});
+  if (!templateId) return params;
+  const tpl = getTemplate(templateId);
+  if (!tpl) throw new Error('模板不存在: ' + templateId);
+  for (const k of TEMPLATE_FIELDS) {
+    if (tpl[k] === undefined) continue;
+    const cur = params[k];
+    if (cur === undefined || cur === null || cur === '') params[k] = tpl[k];
+  }
+  params.templateId = tpl.id;
+  params.templateName = tpl.name;
+  return params;
+}
+
+module.exports = {
+  listTemplates, getTemplate, saveTemplate, deleteTemplate, applyTemplate,
+  BUILTIN_TEMPLATES, TEMPLATE_FIELDS, MODES, TARGET_KINDS,
+};

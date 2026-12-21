@@ -276,6 +276,8 @@ function chunkDocument(text, targetChars) {
 
 // ── 合成主流程 ─────────────────────────────────────────────
 async function synthesize(p) {
+  // 合成模板：只补默认值，显式传入的参数优先；模板不存在直接报错（fail-closed）
+  p = require('./synth-templates').applyTemplate(p.templateId, p);
   const mode = p.mode || 'evol';
   const count = Math.min(Math.max(p.count || 20, 1), 500);  // 单次 1-500 条
   const domain = p.domain || '';
@@ -450,6 +452,7 @@ async function synthesize(p) {
     targetLang: p.targetLang,
     minLen: p.minLen, maxLen: p.maxLen, minScore: p.minScore,
     semanticThreshold: p.semanticThreshold,
+    embedder: require('./embedding-dedup').embedderFromParams(p),
     holdoutQueries: p.holdoutQueries || null,   // 评测集隔离：合成样本与留出集重复直接剔除
     judge: createLlmJudge(Object.assign({}, p, { targetKind, _abortSignal: p._abortSignal })),
     judgeLimit: p.judgeLimit, judgeBatchSize: p.judgeBatchSize, judgeThreshold: p.judgeThreshold,
@@ -469,6 +472,7 @@ async function synthesize(p) {
     funnel: {
       total: funnel.total, passed: funnel.passed, passRate: funnel.passRate,
       stages: funnel.stages, quality: funnel.quality || null, llmJudge: funnel.llmJudge || null,
+      embeddingDedup: funnel.embeddingDedup || null,
     },
     mixWarning,
     errors: errors.slice(0, 10),
@@ -477,6 +481,8 @@ async function synthesize(p) {
     model: p.model || (backendId === 'cloud' ? '自动' : 'default'),
     domain,
     targetKind,
+    templateId: p.templateId || null,
+    templateName: p.templateName || null,
   };
 }
 
@@ -593,6 +599,7 @@ function publicTask(t) {
 }
 
 function startSynthTask(p) {
+  p = require('./synth-templates').applyTemplate(p.templateId, p);
   const id = 'syn-' + Date.now().toString(36) + (++taskSeq).toString(36);
   const controller = new AbortController();
   const task = {
@@ -600,7 +607,8 @@ function startSynthTask(p) {
     targetKind: p.targetKind || 'sft', backend: p.backend || 'remote', model: p.model || '',
     engine: '', total: Math.min(Math.max(p.count || 20, 1), 500), done: 0,
     samples: [], partialSamples: [], errors: [], mixWarning: null, funnel: null,
-    quality: null, llmJudge: null, rawCount: 0,
+    quality: null, llmJudge: null, embeddingDedup: null, rawCount: 0,
+    templateId: p.templateId || null, templateName: p.templateName || null,
     // 只记非敏感参数：apiKey / judgeApiKey 绝不落盘
     rules: {
       minScore: Number(p.minScore) || 0,
@@ -608,6 +616,11 @@ function startSynthTask(p) {
       llmJudge: !!p.llmJudge,
       judgeThreshold: p.judgeThreshold == null ? 0.5 : Number(p.judgeThreshold),
       judgeBackend: p.judgeBackend || null,
+      embeddingDedup: !!p.embeddingDedup,
+      embeddingBackend: p.embeddingDedup ? (p.embeddingBackend === 'remote' ? 'remote' : 'cloud') : null,
+      embeddingModel: p.embeddingDedup ? (p.embeddingModel || null) : null,
+      embeddingThreshold: p.embeddingDedup ? (p.embeddingThreshold != null ? Number(p.embeddingThreshold) : null) : null,
+      templateId: p.templateId || null,
       lang: p.lang || '',
     },
     startedAt: Date.now(), finishedAt: null, abort: false, controller,
@@ -636,6 +649,7 @@ function startSynthTask(p) {
       task.funnel = result.funnel;
       task.quality = result.funnel && result.funnel.quality || null;
       task.llmJudge = result.funnel && result.funnel.llmJudge || null;
+      task.embeddingDedup = result.funnel && result.funnel.embeddingDedup || null;
       task.engine = result.engine || '';
       task.backend = result.backend || task.backend;
       task.model = result.model || task.model;

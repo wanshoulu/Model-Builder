@@ -161,4 +161,18 @@
 - **接口**：`GET /api/model-training/datasets/review?id=&filter=&offset=&limit=&q=`（返回数据集摘要 + 计数 + 当前页样本及状态）、`POST /datasets/review/decide`（`{id,index,status,note}`）、`POST /datasets/review/decide-many`（`{id,indices,status,note}`）、`POST /datasets/review/export`（`{id,status:'approved'|'rejected'}`，把通过/拒绝样本导出为新数据集：名称加 `_approved`/`_rejected` 后缀、`provenance.reviewedFrom` 记录来源审计血缘、decision 类型走既有校验）；删除数据集时联动清理审核记录。
 - **前端**：数据集卡片新增「审核」按钮打开 `#reviewModal`：状态过滤下拉（全部/待审核/已通过/已拒绝）、样本搜索（防抖）、计数条（共/待审/通过/拒绝）、样本卡片（原文 JSON、状态标签、备注输入、通过/拒绝/撤回）、本页全部通过/全部拒绝、导出通过样本/导出拒绝样本、分页（上一页/下一页）；有记录时状态实时刷新。
 - **测试**：新增 `tests/dataset-review.test.js` 11 项（模块：sampleKey 稳定性、decide 与撤回持久化、decideMany 忽略越界、listReview 过滤/搜索/分页、approved/rejected 顺序、错误 400、removeReviews；真实服务：未鉴权 401、审核计数与过滤、decide-many 批量通过、export 生成 `_approved` 新数据集且带血缘与自动 v1、无通过样本 export 400、删除数据集联动清理审核记录）；本机全量 362 passed, 0 failed（22 套件）；浏览器冒烟（打开审核弹窗/通过/拒绝/过滤/搜索/批量通过/导出新数据集/Esc 关闭/375px 无横向溢出/无 JS 错误）通过。
-- 剩余未做：embedding 语义去重、合成模板、多标注员一致性（Cohen's kappa）、偏好比较对标注（A/B pair）。
+- 剩余未做：多标注员一致性（Cohen's kappa）、偏好比较对标注（A/B pair）。
+
+### P1 数据治理（补充 v1：Embedding 语义去重）
+- **模块**：新增 `routes/embedding-dedup.js`（无新依赖）：`createEmbedder` / `embedderFromParams`（仅显式开启 `embeddingDedup` 时生效）、`embeddingDedupAsync`（贪心保留先出现样本，余弦相似度 ≥ 阈值判重，`maxSamples` 上限截断尾部原样保留并记 `skipped`，失败 fail-open 样本全保留并记 `failed` + 脱敏错误）、`qualityFunnelAsync` 集成（stage `embedding_dedup`）。后端：`cloud`（API_ROUTES 中 `qwen3.7-text-embedding-flash`/`text-embedding-v4`，batch 10）与 `remote`（OpenAI 兼容 `POST <baseUrl>/embeddings`，可用自建 embedding 服务）。
+- **接口**：`POST /api/dataset-tools/analyze`、`POST /api/dataset-tools/convert`、`POST /api/dataset-tools/synthesize`、`POST /api/dataset-tools/synth-tasks` 接受 `embeddingDedup/embeddingBackend/embeddingModel/embeddingBaseUrl/embeddingApiKey/embeddingThreshold/embeddingMaxSamples`；返回 `funnel.embeddingDedup` 摘要；转换 provenance 与合成 task.rules 记录 embedding 配置（密钥不落盘）。
+- **前端**：导入弹窗与合成弹窗的「高级选项」增加「Embedding 语义去重」勾选、后端（cloud/remote）、阈值、模型、Base URL、Key、最大样本数；报告与合成结果展示 embedding 去重统计（embedded/removed/skipped/failed）。
+- **测试**：新增 `tests/embedding-dedup.test.js` 9 项（余弦/归一化、阈值与保留先出现者、maxSamples 截断、fail-open 脱敏、embedderFromParams、qualityFunnelAsync 集成；真实服务未鉴权 401、analyze 远端假 embedding 服务去重、非法地址 fail-open）；本机全量 379 passed, 0 failed（24 套件）；浏览器冒烟（导入弹窗新增字段存在、375px 无横向溢出、无 JS 错误）通过。
+- 剩余未做：本地 embedding 模型（需 Python 运行时）、去重阈值自动推荐、跨数据集去重。
+
+### P1 数据合成（补充 v1：合成模板）
+- **模块**：新增 `routes/synth-templates.js`（`data/model-training/synth-templates.json`，原子写，最多 100 个）：内置 3 个模板（客服问答·标准 SFT / 文档问答·RAG SFT / 偏好对·A/B 对比），自定义模板字段白名单（敏感字段 apiKey/baseUrl/judgeApiKey 不落盘），内置模板不可修改/删除，`applyTemplate` 只补缺省值（显式参数优先），引用不存在的模板 fail-closed。
+- **接口**：`GET /api/dataset-tools/templates`、`POST /api/dataset-tools/templates`（新建/更新）、`POST /api/dataset-tools/templates/delete`；`synthesize` 与 `synth-tasks` 支持 `templateId`，返回与任务记录中带 `templateId/templateName`。
+- **前端**：合成弹窗新增模板下拉（内置 + 自定义）、应用模板自动回填 mode/domain/count 等字段、另存为模板（prompt 输入名称）、删除自定义模板；套用后显示模板提示。
+- **测试**：新增 `tests/synth-templates.test.js` 8 项（内置模板、save 白名单/持久化、apply 显式优先/缺失抛错、更新删除保护；真实服务未鉴权 401、GET/POST/delete 模板、无名称/删内置 400、synthesize 引用缺失模板 fail-closed 500）；本机全量 379 passed, 0 failed（24 套件）；浏览器冒烟（模板下拉 4 项、套用 doc 模板字段联动、保存自定义模板、删除自定义模板、375px 无溢出、无 JS 错误）通过。
+- 剩余未做：模板导入/导出、模板版本化、团队共享模板库。

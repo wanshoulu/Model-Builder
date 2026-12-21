@@ -362,6 +362,31 @@ function qualityFunnel(samples, opts) {
 async function qualityFunnelAsync(samples, opts) {
   opts = opts || {};
   const report = qualityFunnel(samples, opts);
+  // ⑥b Embedding 语义去重（异步，可选）：放在 3-gram 语义去重之后、LLM 裁判之前，
+  // 先拦字面近重复，再用向量抓同义改写；失败 fail-open（样本保留，报告标 failed）。
+  if (typeof opts.embedder === 'function') {
+    const ED = require('./embedding-dedup');
+    const before = report.samples.length;
+    const r = await ED.embeddingDedupAsync(report.samples, { embedder: opts.embedder });
+    report.samples = r.samples;
+    if (r.report) {
+      report.embeddingDedup = r.report;
+      report.stages.push({
+        stage: 'embedding_dedup', input: before, removed: before - report.samples.length,
+        reason: r.report.failed
+          ? 'Embedding 语义去重失败（fail-open，样本全部保留）：' + r.report.error
+          : 'Embedding 语义去重（' + r.report.backend + '，模型 ' + (r.report.model || '默认') +
+            '，阈值 ' + r.report.threshold + '，向量化 ' + r.report.embedded + ' 条' +
+            (r.report.skipped ? '，超出上限保留 ' + r.report.skipped + ' 条' : '') + '）',
+        enabled: true, failed: !!r.report.failed, threshold: r.report.threshold,
+        backend: r.report.backend, model: r.report.model,
+        embedded: r.report.embedded, skipped: r.report.skipped,
+        duplicates: r.report.duplicates,
+      });
+      report.passed = report.samples.length;
+      report.passRate = report.total ? +(report.samples.length / report.total).toFixed(3) : 0;
+    }
+  }
   const entered = report.samples.length;
   if (typeof opts.judge !== 'function') {
     report.stages.push({

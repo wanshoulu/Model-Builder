@@ -986,6 +986,12 @@ function compactFunnel(f) {
       average: f.quality.average, threshold: f.quality.threshold,
       distribution: f.quality.distribution || [],
     } : null,
+    embeddingDedup: f.embeddingDedup ? {
+      enabled: true, failed: !!f.embeddingDedup.failed, threshold: f.embeddingDedup.threshold,
+      backend: f.embeddingDedup.backend, model: f.embeddingDedup.model,
+      embedded: f.embeddingDedup.embedded, removed: f.embeddingDedup.removed,
+      skipped: f.embeddingDedup.skipped,
+    } : null,
     llmJudge: f.llmJudge ? {
       enabled: f.llmJudge.enabled, threshold: f.llmJudge.threshold,
       judged: f.llmJudge.judged, failed: f.llmJudge.failed, average: f.llmJudge.average,
@@ -1010,6 +1016,8 @@ function normalizeProvenance(p, ds) {
     const RULE_KEYS = [
       'minScore', 'targetLang', 'minLen', 'maxLen', 'semanticThreshold',
       'llmJudge', 'judgeThreshold', 'judgeBackend', 'lang',
+      'embeddingDedup', 'embeddingBackend', 'embeddingModel', 'embeddingThreshold',
+      'templateId',
     ];
     const r = {};
     for (const k of RULE_KEYS) if (out.rules[k] !== undefined) r[k] = out.rules[k];
