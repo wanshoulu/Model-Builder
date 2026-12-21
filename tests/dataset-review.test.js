@@ -261,6 +261,120 @@ function request(port, method, p, opts) {
     }
   });
 
+  await check('v1.3 标注分派：all / round-robin、我分派的过滤、进度含分派量', async function () {
+    const as = [
+      { instruction: 'b1', output: 'y' }, { instruction: 'b2', output: 'y' },
+      { instruction: 'b3', output: 'y' }, { instruction: 'b4', output: 'y' },
+    ];
+    const aid = dsId + '-assign';
+    try {
+      let r = DR.assignReview(aid, as, { annotators: '甲,乙', mode: 'round-robin' });
+      assert.strictEqual(r.added, 4);
+      assert.strictEqual(r.annotators.length, 2);
+      assert.strictEqual(r.annotators[0].assigned, 2);
+      let list = DR.listReview(aid, as, { annotator: '甲', filter: 'assigned' });
+      assert.strictEqual(list.matched, 2);
+      assert.strictEqual(list.assigned, 2);
+      assert.deepStrictEqual(list.items.map(function (i) { return i.index; }), [0, 2]);
+      assert.strictEqual(DR.assignReview(aid, as, { annotators: '甲', mode: 'all' }).added, 2);
+      DR.decide(aid, as, 0, 'approved', '', '甲');
+      const p = DR.progress(aid, as);
+      const jia = p.annotators.find(function (x) { return x.annotator === '甲'; });
+      assert.strictEqual(jia.assigned, 4);
+      assert.strictEqual(jia.assignedReviewed, 1);
+      assert.strictEqual(jia.assignedPercent, 25);
+      assert.ok(p.annotators.find(function (x) { return x.annotator === '乙'; }));
+      DR.unassignReview(aid, { annotator: '甲' });
+      assert.strictEqual(DR.loadReview(aid).assign['甲'], undefined);
+      DR.unassignReview(aid);
+      assert.deepStrictEqual(DR.loadReview(aid).assign, {});
+      assert.throws(function () { DR.assignReview(aid, as, { annotators: '' }); }, function (e) { return e.status === 400; });
+    } finally { DR.removeReviews(aid); }
+  });
+
+  await check('v1.3 争议队列：conflicts / resolveConflict 人工裁决优先、幂等', async function () {
+    const as = [{ instruction: 'c1', output: 'z' }, { instruction: 'c2', output: 'z' }, { instruction: 'c3', output: 'z' }];
+    const aid = dsId + '-conf';
+    try {
+      DR.decide(aid, as, 0, 'approved', '', '甲');
+      DR.decide(aid, as, 0, 'rejected', '', '乙');
+      DR.decide(aid, as, 1, 'approved', '', '甲');
+      let c = DR.conflicts(aid, as, { minVotes: 2 });
+      assert.strictEqual(c.summary.conflict, 1);
+      assert.strictEqual(c.summary.pending, 2);
+      assert.strictEqual(c.items.length, 3);
+      const r = DR.resolveConflict(aid, as, 0, 'approved', '人工复核通过', '丙');
+      assert.strictEqual(r.status, 'approved');
+      c = DR.conflicts(aid, as, { minVotes: 2 });
+      assert.strictEqual(c.summary.conflict, 0);
+      assert.strictEqual(c.summary.resolved, 1);
+      const a = DR.arbitration(aid, as, { minVotes: 2 });
+      assert.strictEqual(a.summary.approved, 1);
+      assert.strictEqual(a.summary.resolved, 1);
+      assert.strictEqual(DR.applyArbitration(aid, as, { minVotes: 2 }).changed, 0);
+      const rec = DR.loadReview(aid);
+      assert.strictEqual(rec.items[DR.sampleKey(as[0])].by, '丙');
+      assert.strictEqual(rec.resolutions[DR.sampleKey(as[0])].note, '人工复核通过');
+      DR.resolveConflict(aid, as, 0, 'pending', '', '丙');
+      c = DR.conflicts(aid, as, { minVotes: 2 });
+      assert.strictEqual(c.summary.conflict, 1);
+      assert.strictEqual(c.summary.resolved, 0);
+      assert.throws(function () { DR.resolveConflict(aid, as, 0, 'bogus', '', '丙'); }, function (e) { return e.status === 400; });
+    } finally { DR.removeReviews(aid); }
+  });
+
+  await check('v1.3 偏好多人一致性：prefKappa 三分类与加权', async function () {
+    const ps = [
+      { instruction: 'p1', chosen: 'a1', rejected: 'b1' },
+      { instruction: 'p2', chosen: 'a2', rejected: 'b2' },
+      { instruction: 'p3', chosen: 'a3', rejected: 'b3' },
+    ];
+    const pid = dsId + '-prefk';
+    try {
+      DR.decidePreference(pid, ps, 0, 'A', '', '甲');
+      DR.decidePreference(pid, ps, 0, 'A', '', '乙');
+      DR.decidePreference(pid, ps, 1, 'B', '', '甲');
+      DR.decidePreference(pid, ps, 1, 'tie', '', '乙');
+      DR.decidePreference(pid, ps, 2, 'tie', '', '甲');
+      DR.decidePreference(pid, ps, 2, 'tie', '', '乙');
+      const k = DR.prefKappa(pid, ps, { a: '甲', b: '乙', weighted: 'none' });
+      assert.strictEqual(k.n, 3);
+      assert.strictEqual(k.counts[0][0], 1);
+      assert.strictEqual(k.counts[2][1], 1);
+      assert.strictEqual(k.counts[1][1], 1);
+      assert.ok(k.kappa != null);
+      const kw = DR.prefKappa(pid, ps, { a: '甲', b: '乙', weighted: 'quadratic' });
+      assert.strictEqual(kw.weighted, 'quadratic');
+      assert.ok(kw.po > k.po);
+      assert.throws(function () { DR.prefKappa(pid, ps, { a: '甲', b: '甲' }); }, function (e) { return e.status === 400; });
+      const lp = DR.listPreference(pid, ps, { annotator: '乙' });
+      assert.strictEqual(lp.items.find(function (i) { return i.index === 0; }).choice, 'A');
+      assert.strictEqual(lp.items.find(function (i) { return i.index === 1; }).choice, 'tie');
+      assert.strictEqual(lp.items.find(function (i) { return i.index === 2; }).choice, 'tie');
+    } finally { DR.removeReviews(pid); }
+  });
+
+  await check('v1.3 跨数据集偏好合并：mergePreferences 去重与 includeTie', async function () {
+    const p1 = [{ instruction: 'm1', chosen: 'a1', rejected: 'b1' }, { instruction: 'm2', chosen: 'a2', rejected: 'b2' }];
+    const p2 = [{ instruction: 'm1', chosen: 'a1', rejected: 'b1' }, { instruction: 'm3', chosen: 'a3', rejected: 'b3' }];
+    const id1 = dsId + '-m1', id2 = dsId + '-m2';
+    try {
+      DR.decidePreference(id1, p1, 0, 'A', '', '甲');
+      DR.decidePreference(id1, p1, 1, 'B', '', '甲');
+      DR.decidePreference(id2, p2, 0, 'A', '', '甲');
+      DR.decidePreference(id2, p2, 1, 'tie', '', '甲');
+      const m = DR.mergePreferences([{ id: id1, samples: p1 }, { id: id2, samples: p2 }], { includeTie: false });
+      assert.strictEqual(m.stats.datasets, 2);
+      assert.strictEqual(m.samples.length, 2);
+      assert.strictEqual(m.stats.duplicates, 1);
+      assert.strictEqual(m.stats.skipped.tie, 1);
+      assert.strictEqual(m.samples[1].chosen, 'b2');
+      assert.strictEqual(m.samples[1].rejected, 'a2');
+      const mt = DR.mergePreferences([{ id: id1, samples: p1 }, { id: id2, samples: p2 }], { includeTie: true });
+      assert.strictEqual(mt.samples.length, 3);
+    } finally { DR.removeReviews(id1); DR.removeReviews(id2); }
+  });
+
   await check('错误处理：非法 id / 索引越界 / 非法状态', async function () {
     assert.throws(function () { DR.loadReview('../x'); }, function (e) { return e.status === 400; });
     assert.throws(function () { DR.decide(dsId, samples, 99, 'approved', ''); }, function (e) { return e.status === 400; });
@@ -422,6 +536,58 @@ function request(port, method, p, opts) {
       assert.strictEqual(pj.annotators.length, 2);
       // 未鉴权
       assert.strictEqual((await request(port, 'GET', '/api/model-training/datasets/review/arbitration?id=' + aid)).status, 401);
+    });
+
+    await check('真实服务：分派 / 争议裁决 / 偏好多人 κ / 跨数据集偏好合并', async function () {
+      const r = await api('POST', '/api/model-training/datasets', { name: '分派测试_' + stamp, kind: 'sft', samples: [
+        { instruction: 's1', output: 'o' }, { instruction: 's2', output: 'o' }, { instruction: 's3', output: 'o' },
+      ] });
+      assert.strictEqual(r.status, 200, r.body);
+      const sid = JSON.parse(r.body).dataset.id;
+      const as = await api('POST', '/api/model-training/datasets/review/assign', { id: sid, annotators: '甲,乙', mode: 'round-robin' });
+      assert.strictEqual(as.status, 200, as.body);
+      assert.strictEqual(JSON.parse(as.body).assign.added, 3);
+      const list = await api('GET', '/api/model-training/datasets/review?id=' + sid + '&annotator=' + encodeURIComponent('甲') + '&filter=assigned');
+      assert.strictEqual(list.status, 200, list.body);
+      assert.strictEqual(JSON.parse(list.body).review.matched, 2);
+      await api('POST', '/api/model-training/datasets/review/decide', { id: sid, index: 0, status: 'approved', annotator: '甲' });
+      await api('POST', '/api/model-training/datasets/review/decide', { id: sid, index: 0, status: 'rejected', annotator: '乙' });
+      const cf = await api('GET', '/api/model-training/datasets/review/conflicts?id=' + sid + '&minVotes=2');
+      assert.strictEqual(cf.status, 200, cf.body);
+      assert.strictEqual(JSON.parse(cf.body).conflicts.summary.conflict, 1);
+      const rs = await api('POST', '/api/model-training/datasets/review/resolve', { id: sid, index: 0, status: 'approved', note: '人工', annotator: '丙' });
+      assert.strictEqual(rs.status, 200, rs.body);
+      assert.strictEqual(JSON.parse(rs.body).resolve.status, 'approved');
+      const cf2 = await api('GET', '/api/model-training/datasets/review/conflicts?id=' + sid + '&minVotes=2');
+      assert.strictEqual(JSON.parse(cf2.body).conflicts.summary.resolved, 1);
+      // 偏好数据集：多人 κ + 合并
+      const pr1 = await api('POST', '/api/model-training/datasets', { name: '偏好A_' + stamp, kind: 'preference', samples: [
+        { instruction: 'q1', chosen: 'c1', rejected: 'r1' }, { instruction: 'q2', chosen: 'c2', rejected: 'r2' },
+      ] });
+      const pid1 = JSON.parse(pr1.body).dataset.id;
+      await api('POST', '/api/model-training/datasets/preference/decide', { id: pid1, index: 0, choice: 'A', annotator: '甲' });
+      await api('POST', '/api/model-training/datasets/preference/decide', { id: pid1, index: 0, choice: 'A', annotator: '乙' });
+      await api('POST', '/api/model-training/datasets/preference/decide', { id: pid1, index: 1, choice: 'B', annotator: '甲' });
+      await api('POST', '/api/model-training/datasets/preference/decide', { id: pid1, index: 1, choice: 'B', annotator: '乙' });
+      const kp = await api('GET', '/api/model-training/datasets/preference/kappa?id=' + pid1 + '&a=' + encodeURIComponent('甲') + '&b=' + encodeURIComponent('乙') + '&weighted=quadratic');
+      assert.strictEqual(kp.status, 200, kp.body);
+      assert.strictEqual(JSON.parse(kp.body).kappa.n, 2);
+      const pr2 = await api('POST', '/api/model-training/datasets', { name: '偏好B_' + stamp, kind: 'preference', samples: [
+        { instruction: 'q1', chosen: 'c1', rejected: 'r1' }, { instruction: 'q3', chosen: 'c3', rejected: 'r3' },
+      ] });
+      const pid2 = JSON.parse(pr2.body).dataset.id;
+      await api('POST', '/api/model-training/datasets/preference/decide', { id: pid2, index: 0, choice: 'A', annotator: '甲' });
+      await api('POST', '/api/model-training/datasets/preference/decide', { id: pid2, index: 1, choice: 'tie', annotator: '甲' });
+      const mg = await api('POST', '/api/model-training/datasets/preference/merge', { ids: [pid1, pid2], includeTie: false });
+      assert.strictEqual(mg.status, 200, mg.body);
+      const mj = JSON.parse(mg.body);
+      assert.strictEqual(mj.dataset.count, 2);
+      assert.strictEqual(mj.stats.duplicates, 1);
+      assert.strictEqual(mj.dataset.kind, 'preference');
+      // 未鉴权
+      assert.strictEqual((await request(port, 'GET', '/api/model-training/datasets/review/conflicts?id=' + sid)).status, 401);
+      await api('POST', '/api/model-training/datasets/delete', { id: pid1 });
+      await api('POST', '/api/model-training/datasets/delete', { id: pid2 });
     });
 
     await check('无通过样本时 export → 400；删除数据集联动清理审核记录', async function () {

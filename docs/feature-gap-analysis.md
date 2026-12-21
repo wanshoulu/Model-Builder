@@ -197,3 +197,15 @@
 - **前端**：合成弹窗模板行新增「导出」「导入」「版本历史」按钮（导入用隐藏 file input 选择 JSON，确认后覆盖/跳过）；模板历史区显示当前版本与历史版本列表及回滚按钮。
 - **测试**：`tests/synth-templates.test.js` 增至 11 项（新增模块测试：版本递增与 history、rollback 生成新版本、非法历史版本 400、导出 format/字段白名单、导入新建/跳过/覆盖/内置名跳过/非法项错误；新增真实服务测试：导出、导入、历史、回滚、未鉴权 401）；本机全量 388 passed, 0 failed（24 套件）；浏览器冒烟（审核弹窗多数票仲裁 3 条→多数通过 1/争议 1/待补票 1、应用仲裁、进度「甲 3/3（100%）· 乙 2/3（67%）」；模板 v2→历史显示 v1→回滚后 v3 且历史含 v2/v1、导出 1 个模板、导入 1 个模板可见；375px 页面宽度 375 无横向滚动；无 JS 错误；清理测试数据）通过。
 - 剩余未做：团队共享模板库。
+
+### P1 数据治理（补充 v1.3：标注分派 + 争议裁决 + 偏好多人一致性 / 合并）
+- **模块**：`routes/dataset-review.js` 扩展：
+  - `parseAnnotators`（数组或逗号/分号/换行分隔，去重清洗，跳过空值，最多 20 人）、`assignReview(id, samples, {annotators, mode, indices})`（`all` 每人全部分配；`round-robin` 轮流分配；`indices` 可指定样本子集；返回 `{id, mode, added, total, annotators:[{annotator, assigned}]}`）、`unassignReview(id, {annotator})`（清单人分派或全部）。
+  - `listReview` 新增 `filter='assigned'`（按 `annotator` 过滤已分派样本）；`progress` 每行新增 `assigned / assignedReviewed / assignedPercent`。
+  - `conflicts(id, samples, {minVotes})`：返回争议（平票）与待补票（票数不足）样本队列，人工已裁决样本不再出现并计入 `summary.resolved`；`resolveConflict(id, samples, index, status, note, annotator)`：写入 `resolutions[key]`（优先于票数），`status=approved|rejected|pending`（pending 撤销裁决回到票数判定），同步更新 `items[key]`。
+  - `prefKappa(id, samples, {a, b, weighted})`：偏好三分类（A/B/tie）Cohen κ，`weighted` 支持 `none` / `linear` / `quadratic`，返回 `kappa/po/pe/counts/weighted/n/a/b`。
+  - `mergePreferences(entries, {includeTie})`：按合并后样本内容指纹去重，返回 `{samples, stats:{datasets, exported, duplicates, skipped:{tie,pending,invalid}}}`。
+- **接口**：新增 `POST /datasets/review/assign`、`POST /datasets/review/unassign`、`GET /datasets/review/conflicts?id=&minVotes=`、`POST /datasets/review/resolve`、`GET /datasets/preference/kappa?id=&a=&b=&weighted=`、`POST /datasets/preference/merge`（均需登录鉴权）；`GET /datasets/review` 支持 `filter=assigned`。
+- **前端**：审核弹窗新增标注员分派输入 + 模式选择（all/round-robin）+「分派」「清空分派」按钮、`minVotes`、争议队列按钮与人工裁决按钮；进度展示含分派量；偏好弹窗新增标注员输入（localStorage 记住）、κ 计算（含加权选择）与跨数据集合并区（勾选偏好数据集、合并名称、是否保留平局）。
+- **测试**：`tests/dataset-review.test.js` 增至 22 项（新增模块测试：分派 all/round-robin/assigned 过滤/进度分派量、空标注员 400、争议队列与人工裁决/撤销/幂等、偏好多人 κ 与加权、跨数据集偏好合并去重与 includeTie；新增真实服务测试：assign/unassign/conflicts/resolve、preference kappa/merge、未鉴权 401）；本机全量 393 passed, 0 failed（24 套件）；浏览器 CDP 冒烟通过（审核弹窗分派、争议 1/待补票 3、裁决后已裁决 1、偏好 κ=1.00、合并 1 条、375px 无横向溢出、无 JS 错误；测试数据已清理）。
+- 剩余未做：按标注员权限隔离（当前分派仅为软分配）、κ 多分类版本、偏好标注冲突仲裁队列。

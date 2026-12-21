@@ -2585,6 +2585,7 @@ async function handleModelTrainingRequest(req, res) {
       limit: qu.searchParams.get('limit') || 50,
       q: qu.searchParams.get('q') || '',
       annotator: qu.searchParams.get('annotator') || '',
+      onlyAssigned: qu.searchParams.get('assigned') === '1',
     });
     return sendJson(res, 200, {
       ok: true,
@@ -2665,6 +2666,58 @@ async function handleModelTrainingRequest(req, res) {
     try { samples = readDatasetSamplesById(id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
     return sendJson(res, 200, { ok: true, progress: DR.progress(id, samples) });
   }
+  // ── 标注分派 / 争议队列 ──
+  if (pathname === '/api/model-training/datasets/review/assign' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    if (!isSafeId(p.id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === p.id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(p.id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    try {
+      const r = DR.assignReview(p.id, samples, { annotators: p.annotators, mode: p.mode, indices: p.indices });
+      return sendJson(res, 200, { ok: true, assign: r });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
+  }
+  if (pathname === '/api/model-training/datasets/review/unassign' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    if (!isSafeId(p.id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === p.id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    try {
+      const r = DR.unassignReview(p.id, { annotator: p.annotator });
+      return sendJson(res, 200, { ok: true, assign: r });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
+  }
+  if (pathname === '/api/model-training/datasets/review/conflicts' && req.method === 'GET') {
+    const qu = new URL(req.url, 'http://localhost');
+    const id = qu.searchParams.get('id');
+    if (!isSafeId(id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    const c = DR.conflicts(id, samples, { minVotes: qu.searchParams.get('minVotes') || 2 });
+    return sendJson(res, 200, { ok: true, dataset: { id: ds.id, name: ds.name, kind: ds.kind, count: ds.count }, conflicts: c });
+  }
+  if (pathname === '/api/model-training/datasets/review/resolve' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    if (!isSafeId(p.id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === p.id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(p.id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    try {
+      const r = DR.resolveConflict(p.id, samples, p.index, p.status, p.note, p.annotator);
+      return sendJson(res, 200, { ok: true, resolve: r });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
+  }
   // ── 偏好比较对标注（A / B / tie） ──
   if (pathname === '/api/model-training/datasets/preference' && req.method === 'GET') {
     const qu = new URL(req.url, 'http://localhost');
@@ -2679,6 +2732,7 @@ async function handleModelTrainingRequest(req, res) {
       offset: qu.searchParams.get('offset') || 0,
       limit: qu.searchParams.get('limit') || 50,
       q: qu.searchParams.get('q') || '',
+      annotator: qu.searchParams.get('annotator') || '',
     });
     return sendJson(res, 200, {
       ok: true,
@@ -2736,6 +2790,68 @@ async function handleModelTrainingRequest(req, res) {
     try { nd.sizeBytes = fs.statSync(path.join(DATASETS_DIR, nd.fileName)).size; } catch (e) { nd.sizeBytes = 0; }
     writeJson(path.join(DATASETS_DIR, nd.id + '.meta.json'), Object.assign({}, nd, { samples: undefined, count: nd.samples.length }));
     return sendJson(res, 200, { ok: true, dataset: { id: nd.id, name: nd.name, kind: nd.kind, count: nd.samples.length, sha256: nd.sha256 }, skipped: picked.counts.skipped });
+  }
+  if (pathname === '/api/model-training/datasets/preference/kappa' && req.method === 'GET') {
+    const qu = new URL(req.url, 'http://localhost');
+    const id = qu.searchParams.get('id');
+    if (!isSafeId(id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    try {
+      const k = DR.prefKappa(id, samples, {
+        a: qu.searchParams.get('a') || '',
+        b: qu.searchParams.get('b') || '',
+        weighted: qu.searchParams.get('weighted') || 'none',
+      });
+      return sendJson(res, 200, { ok: true, kappa: k });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
+  }
+  if (pathname === '/api/model-training/datasets/preference/merge' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    const ids = Array.isArray(p.ids) ? p.ids.map(String).filter(isSafeId) : [];
+    if (!ids.length) return sendJson(res, 400, { ok: false, error: '请选择至少一个偏好数据集' });
+    if (ids.length > 20) return sendJson(res, 400, { ok: false, error: '一次最多合并 20 个数据集' });
+    const entries = [];
+    const missing = [];
+    for (const id of ids) {
+      const ds = listDatasets().find(d => d.id === id);
+      if (!ds) { missing.push(id); continue; }
+      try { entries.push({ id: id, name: ds.name, samples: readDatasetSamplesById(id) }); }
+      catch (e) { missing.push(id); }
+    }
+    if (!entries.length) return sendJson(res, 404, { ok: false, error: '未找到可合并的数据集：' + missing.join(', ') });
+    const merged = DR.mergePreferences(entries, { includeTie: !!p.includeTie });
+    if (!merged.samples.length) return sendJson(res, 400, { ok: false, error: '所选数据集没有已标注偏好（A/B）的样本可合并' });
+    const baseName = String(p.name || '合并偏好').trim().slice(0, 54) || '合并偏好';
+    const nd = {
+      id: newId('ds'),
+      name: (baseName + '_merged').slice(0, 64),
+      kind: 'preference',
+      formatting: 'alpaca',
+      samples: merged.samples,
+      fileName: '',
+      createdAt: Date.now(),
+      description: '合并 ' + merged.stats.datasets + ' 个数据集的偏好标注（' + merged.samples.length + ' 条）',
+      provenance: {
+        source: 'manual',
+        preferenceMergedFrom: entries.map(function (e) { return e.id; }),
+        preferenceIncludeTie: !!p.includeTie,
+      },
+    };
+    nd.fileName = nd.id + '.json';
+    writeJson(path.join(DATASETS_DIR, nd.fileName), nd.samples);
+    nd.sha256 = datasetContentHash(nd.fileName);
+    try { nd.sizeBytes = fs.statSync(path.join(DATASETS_DIR, nd.fileName)).size; } catch (e) { nd.sizeBytes = 0; }
+    writeJson(path.join(DATASETS_DIR, nd.id + '.meta.json'), Object.assign({}, nd, { samples: undefined, count: nd.samples.length }));
+    return sendJson(res, 200, {
+      ok: true,
+      dataset: { id: nd.id, name: nd.name, kind: nd.kind, count: nd.samples.length, sha256: nd.sha256 },
+      stats: merged.stats, missing: missing,
+    });
   }
   if (pathname === '/api/model-training/datasets/review/export' && req.method === 'POST') {
     const body = await parseRequestBody(req);
