@@ -179,6 +179,30 @@ function resolvePyBin(server) {
 }
 
 /**
+ * LLaMA-Factory 命令附加环境变量前缀（server.extraEnv，每行 KEY=VALUE）。
+ * 用于解决同一 venv 内 transformers 版本冲突（如 llamafactory 要求 <=5.6.0、
+ * kev 要求 >=5.17）：把兼容版本的包装到独立目录，再用 PYTHONPATH 只在
+ * LLaMA-Factory 命令上覆盖，kev/RLCD 命令不受影响。
+ * 值限定为无空格/无引号/无 shell 元字符的安全字符（validateServerFields 已校验），
+ * 因此可直接以 KEY=VALUE 形式拼在命令前，并能安全嵌入单引号嵌套的命令串。
+ */
+function lfEnvPrefix(server) {
+  const raw = server && server.extraEnv;
+  // Windows 上 Python 管道输出默认走本地代码页（如 cp936），Node 按 UTF-8 解码会乱码；
+  // 统一强制 UTF-8，保证对话/日志输出可读。
+  const out = ['PYTHONIOENCODING=utf-8'];
+  String(raw).split(/\r?\n/).forEach(function (line) {
+    const s = line.trim();
+    if (!s) return;
+    const i = s.indexOf('=');
+    if (i <= 0) return;
+    if (s.slice(0, i) === 'PYTHONIOENCODING') return;
+    out.push(s.slice(0, i) + '=' + s.slice(i + 1));
+  });
+  return out.join(' ') + ' ';
+}
+
+/**
  * 杀整个训练进程树（含 python 孙进程）。
  * 平台启动链：node → bash(-c) → nohup bash → python；pid 文件记录的是 nohup 外壳 bash。
  * 旧实现只 kill $PID + pkill -P $PID（直接子进程），python 孙进程会漏杀——
@@ -284,6 +308,21 @@ function validateServerFields(p) {
   }
   if (p.port != null && (!Number.isInteger(Number(p.port)) || Number(p.port) < 1 || Number(p.port) > 65535)) {
     return 'port 必须是 1-65535 的整数';
+  }
+  if (p.extraEnv != null) {
+    const s = String(p.extraEnv);
+    if (s.length > 2000) return 'extraEnv 过长（上限 2000 字符）';
+    const lines = s.split(/\r?\n/);
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t) continue;
+      const i = t.indexOf('=');
+      if (i <= 0) return 'extraEnv 每行须为 KEY=VALUE 形式';
+      const k = t.slice(0, i);
+      const v = t.slice(i + 1);
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return 'extraEnv 变量名非法：' + k;
+      if (!/^[A-Za-z0-9_./:@,+=-]*$/.test(v)) return 'extraEnv 值含非法字符（仅允许字母、数字与 _ . / : @ , + = -）：' + k;
+    }
   }
   return null;
 }
@@ -1491,9 +1530,10 @@ function createEvalIo(server, job, opts) {
         await sshWriteFile(server, winPath(yamlFile), predictYaml);
         // Windows SSH 远端：脱离会话跑评估（同步 SSH 等待在长推理下会超时判失败，
         // 而进程实际还在跑——2026-11-13 实测）。轮询产物文件出现即继续。
+        const evalEnv = lfEnvPrefix(server);
         if (server.windowsShell) {
           // inner 形态对齐 LF 训练分支：bash -c '内层 shq(cliBin) 拼命令'（外层只包一次）
-          const innerEval = 'bash -c ' + shq(shq(cliBin) + ' train ' + yamlFile +
+          const innerEval = 'bash -c ' + shq(evalEnv + shq(cliBin) + ' train ' + yamlFile +
             '; echo $? > logs/' + job.id + '-eval.exit');
           const launchCmd = await windowsDetachedStart(server, workdir, 'eval-' + evalTag, innerEval);
           const predRel = 'evals/' + evalTag + '/generated_predictions.jsonl';
@@ -1512,7 +1552,7 @@ function createEvalIo(server, job, opts) {
           }
           if (!predReady) throw new Error('评估超时：' + Math.round(waitMs / 60000) + ' 分钟内未见 ' + predRel + '（推理可能仍在进行，请稍后手动重试评估）');
         } else {
-          const cmd = 'cd ' + wq(bashPath('')) + ' && ' + shq(cliBin) + ' train ' + yamlFile;
+          const cmd = 'cd ' + wq(bashPath('')) + ' && ' + evalEnv + shq(cliBin) + ' train ' + yamlFile;
           await evalSh(server, cmd, Math.min(30 * 60 * 1000, Math.max(5 * 60 * 1000, plan.maxSamples * 8000)));
         }
         const predFile = 'evals/' + evalTag + '/generated_predictions.jsonl';
@@ -1612,6 +1652,7 @@ function buildModelIo(server) {
     shq: shq,
     cliBin: cliBin,
     pyBin: resolvePyBin(server),
+    envPrefix: lfEnvPrefix(server),
     exec: function (cmd, timeoutMs) { return sshExec(server, cmd, timeoutMs || 30000); },
     write: function (relPath, content) {
       return sshWriteFile(server, String(workdir).replace(/[\\/]+$/, '') + '/' + relPath, content);
@@ -2017,14 +2058,15 @@ async function submitTrainingJob(p) {
       // 5) 启动训练（Windows 走 windowsDetachedStart 独立进程；Linux 走 nohup 链。
       //    Windows 三坑与最终形态的实测记录见 windowsDetachedStart 函数注释）
       const cliBin = server.cliPath || 'llamafactory-cli';
+      const lfEnv = lfEnvPrefix(server);
       let startCmd;
       if (server.windowsShell) {
-        const innerLf = 'bash -c ' + shq('PYTHONUNBUFFERED=1 ' + shq(cliBin) + ' train jobs/' + jobId + '.yaml' +
+        const innerLf = 'bash -c ' + shq(lfEnv + 'PYTHONUNBUFFERED=1 ' + shq(cliBin) + ' train jobs/' + jobId + '.yaml' +
           '; echo $? > logs/' + jobId + '.exit');
         startCmd = await windowsDetachedStart(server, workdir, jobId, innerLf);
       } else {
         startCmd =
-          `cd ${wq(workdir)} && { nohup bash -c 'PYTHONUNBUFFERED=1 ${shq(cliBin)} train jobs/${jobId}.yaml > logs/${jobId}.log 2>&1; echo $? > logs/${jobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobId}.pid`;
+          `cd ${wq(workdir)} && { nohup bash -c '${lfEnv}PYTHONUNBUFFERED=1 ${shq(cliBin)} train jobs/${jobId}.yaml > logs/${jobId}.log 2>&1; echo $? > logs/${jobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobId}.pid`;
       }
       await sshExec(server, startCmd, 30000);
 
@@ -2348,7 +2390,7 @@ async function handleModelTrainingRequest(req, res) {
           'echo "== gpu =="; nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv,noheader 2>/dev/null || echo "no nvidia-smi"; ' +
           'echo "== python =="; which python3 2>/dev/null && python3 --version 2>&1; ' +
           'echo "== pybin =="; ' + shq(pyBin) + ' --version 2>&1 || echo "PYBIN_NOT_FOUND"; ' +
-          'echo "== llamafactory =="; (' + shq(cliBin) + ' --help 2>/dev/null | head -1) || echo "NOT_INSTALLED"; ' +
+          'echo "== llamafactory =="; (' + lfEnvPrefix(server) + shq(cliBin) + ' --help 2>/dev/null | head -1) || echo "NOT_INSTALLED"; ' +
           (isLocal(server)
             ? 'echo "== disk =="; df -h /d 2>/dev/null | tail -1'
             : 'echo "== disk =="; df -h ~ | tail -1'),
@@ -3412,7 +3454,7 @@ async function handleModelTrainingRequest(req, res) {
           'for resp in chat.chat([{"role": "user", "content": ' + JSON.stringify(prompt) + '}], max_new_tokens=512):\n' +
           '    print(resp.response_text)\n';
         await sshWriteFile(server, workdir + '/jobs/' + jobId + '.chat.py', pyCode);
-        const chatCmd = `cd ${wq(workdir)} && ${shq(cliBinChat)} jobs/${jobId}.chat.py 2>&1 | tail -40`;
+        const chatCmd = `cd ${wq(workdir)} && ${lfEnvPrefix(server)}${shq(cliBinChat)} jobs/${jobId}.chat.py 2>&1 | tail -40`;
         const r = await sshExec(server, chatCmd, 320000);
         return sendJson(res, 200, { ok: true, output: (r.stdout || '') + (r.stderr ? '\n' + r.stderr : '') });
       } catch (e) {
@@ -3455,7 +3497,7 @@ async function handleModelTrainingRequest(req, res) {
         await sshWriteFile(server, workdir + '/jobs/' + jobId + '.export.yaml', exportYaml);
         return sendJson(res, 200, {
           ok: true,
-          command: `cd ${wq(workdir)} && ${shq(cliBinExport)} export jobs/${jobId}.export.yaml`,
+          command: `cd ${wq(workdir)} && ${lfEnvPrefix(server)}${shq(cliBinExport)} export jobs/${jobId}.export.yaml`,
           yaml: exportYaml,
           note: '合并 LoRA 权重导出为独立模型（注意：导出时不要包用量化的模型）',
         });
@@ -3567,7 +3609,7 @@ async function handleModelTrainingRequest(req, res) {
         await sshWriteFile(server, workdir + '/jobs/' + newJobId + '.resume.yaml', resumeYaml);
         const cliBin2 = server.cliPath || 'llamafactory-cli';
         const startCmd =
-          `cd ${wq(workdir)} && { nohup bash -c 'PYTHONUNBUFFERED=1 ${shq(cliBin2)} train jobs/${newJobId}.resume.yaml > logs/${newJobId}.log 2>&1; echo $? > logs/${newJobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${newJobId}.pid`;
+          `cd ${wq(workdir)} && { nohup bash -c '${lfEnvPrefix(server)}PYTHONUNBUFFERED=1 ${shq(cliBin2)} train jobs/${newJobId}.resume.yaml > logs/${newJobId}.log 2>&1; echo $? > logs/${newJobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${newJobId}.pid`;
         await sshExec(server, startCmd, 20000);
         const updated = Object.assign({}, job, {
           status: 'running',
@@ -3673,7 +3715,7 @@ async function handleModelTrainingRequest(req, res) {
         await sshWriteFile(server, workdir + '/jobs/' + jobIdNew + '.yaml', yaml);
         const cliBin3 = server.cliPath || 'llamafactory-cli';
         const startCmd =
-          `cd ${wq(workdir)} && { nohup bash -c 'PYTHONUNBUFFERED=1 ${shq(cliBin3)} train jobs/${jobIdNew}.yaml > logs/${jobIdNew}.log 2>&1; echo $? > logs/${jobIdNew}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobIdNew}.pid`;
+          `cd ${wq(workdir)} && { nohup bash -c '${lfEnvPrefix(server)}PYTHONUNBUFFERED=1 ${shq(cliBin3)} train jobs/${jobIdNew}.yaml > logs/${jobIdNew}.log 2>&1; echo $? > logs/${jobIdNew}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobIdNew}.pid`;
         await sshExec(server, startCmd, 20000);
         const newJob = {
           id: jobIdNew,

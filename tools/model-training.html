@@ -1684,6 +1684,11 @@ a.btn{text-decoration:none}
         <input id="srvRlcd" placeholder="仅 RLCD-GRPO 训练需要；指向目标机器上的 rlcd-lite 脚本目录">
       </div>
       <div class="field wide">
+        <label>附加环境变量（可选，仅 LLaMA-Factory 命令生效）</label>
+        <textarea id="srvEnv" rows="2" placeholder="每行一个 KEY=VALUE，如 PYTHONPATH=D:/llm-training/venv-lf-libs"></textarea>
+        <div class="hint">用于解决同一 venv 内的依赖版本冲突（如 llamafactory 与 kev 对 transformers 的要求不同）；值仅允许字母、数字与 _ . / : @ , + = -</div>
+      </div>
+      <div class="field wide">
         <label class="inline-check"><input type="checkbox" id="srvWinShell"> Windows 远端训练机（sshd 默认 shell 为 Git Bash，训练用 PowerShell 委派启动）</label>
       </div>
     </div>
@@ -2441,7 +2446,7 @@ function selectServer(id) {
 function openSrvModal() {
   state.editingSrvId = null;
   $('srvModalTitle').textContent = '添加训练服务器';
-  ['srvName', 'srvHost', 'srvPass', 'srvKey', 'srvPyBin', 'srvCli', 'srvRlcd'].forEach(function (i) { $(i).value = ''; });
+  ['srvName', 'srvHost', 'srvPass', 'srvKey', 'srvPyBin', 'srvCli', 'srvRlcd', 'srvEnv'].forEach(function (i) { $(i).value = ''; });
   $('srvPort').value = 22; $('srvUser').value = ''; $('srvWorkdir').value = '~/ai-harbor-training';
   $('srvWinShell').checked = false;
   $('srvTestResult').classList.add('hidden');
@@ -2479,6 +2484,7 @@ function editSrv(id) {
   $('srvPyBin').value = s.pythonBin || '';
   $('srvCli').value = s.cliPath || '';
   $('srvRlcd').value = s.rlcdRoot || '';
+  $('srvEnv').value = s.extraEnv || '';
   $('srvWinShell').checked = !!s.windowsShell;
   $('srvTestResult').classList.add('hidden');
   openModal('srvModal');
@@ -2498,6 +2504,7 @@ async function saveSrv() {
     pythonBin: $('srvPyBin').value.trim() || undefined,
     cliPath: $('srvCli').value.trim() || undefined,
     rlcdRoot: $('srvRlcd').value.trim() || undefined,
+    extraEnv: $('srvEnv').value.trim() || undefined,
     windowsShell: $('srvWinShell').checked,
   };
   if (isLocalEdit) { p.local = true; }
@@ -2532,6 +2539,7 @@ function srvPayloadFromModal() {
     pythonBin: $('srvPyBin').value.trim() || undefined,
     cliPath: $('srvCli').value.trim() || undefined,
     rlcdRoot: $('srvRlcd').value.trim() || undefined,
+    extraEnv: $('srvEnv').value.trim() || undefined,
     windowsShell: $('srvWinShell').checked,
   };
 }

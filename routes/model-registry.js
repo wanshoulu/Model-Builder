@@ -231,7 +231,7 @@ async function startExport(opts) {
   try {
     await io.write('jobs/' + job.id + '.export.yaml', buildExportYaml(job, quantization));
     await io.exec('cd ' + wq(io.workdir) + ' && mkdir -p exports logs run', 15000);
-    const cmdLine = io.shq(io.cliBin) + ' export jobs/' + job.id + '.export.yaml';
+    const cmdLine = (io.envPrefix || '') + io.shq(io.cliBin) + ' export jobs/' + job.id + '.export.yaml';
     await io.startDetached(runId, cmdLine);
     return model;
   } catch (e) {
@@ -334,14 +334,14 @@ async function refreshModel(opts) {
   return next;
 }
 
-/** 测试对话脚本：已合并模型用 finetuning_type=none 加载导出目录 */
+/** 测试对话脚本：已合并模型用 finetuning_type=full 加载导出目录（LLaMA-Factory 仅接受 lora/oft/freeze/full） */
 function buildChatScript(model, workdir, prompt) {
   const modelPath = String(workdir).replace(/\\/g, '/') + '/' + exportDirOf(model.jobId);
   return [
     'from llamafactory.chat import ChatModel',
     'args = {"model_name_or_path": ' + JSON.stringify(modelPath) + ', ' +
       '"template": ' + JSON.stringify(model.template || 'qwen') + ', ' +
-      '"finetuning_type": "none", ' +
+      '"finetuning_type": "full", ' +
       '"trust_remote_code": True}',
     'chat = ChatModel(args)',
     'for resp in chat.chat([{"role": "user", "content": ' + JSON.stringify(String(prompt || '')) + '}], max_new_tokens=512):',
@@ -360,7 +360,7 @@ async function chatWithModel(opts) {
   const scriptRel = 'jobs/model-' + model.id + '.chat.py';
   const wq = io.wq;
   await io.write(scriptRel, buildChatScript(model, io.workdir, prompt));
-  const cmd = 'cd ' + wq(io.workdir) + ' && ' + io.shq(io.pyBin) + ' ' + scriptRel + ' 2>&1 | tail -40';
+  const cmd = 'cd ' + wq(io.workdir) + ' && ' + (io.envPrefix || '') + io.shq(io.pyBin) + ' ' + scriptRel + ' 2>&1 | tail -40';
   const r = await io.exec(cmd, 320000);
   const text = ((r && r.stdout) || '') + (r && r.stderr ? '\n' + r.stderr : '');
   const trimmed = text.trim();

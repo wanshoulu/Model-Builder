@@ -243,3 +243,13 @@
 - **前端**：导入弹窗新增「去重策略」下拉（删除重复样本 / 合并重复样本），`impQualityParams()` 随 analyze / convert 一并提交；质检报告展示合并条数。
 - **测试**：`tests/synth-capabilities.test.js` 增至 11 项（新增 4 项：drop 默认、merge 精确去重合并组与下标、merge 语义去重合并组、无重复）；新增 `tests/dedup-merge.test.js` 6 项（模块 3 项 + 真实服务 3 项：analyze merge/drop 报告、convert 血缘 rules 与 funnel.mergedCount）；本机全量 412 passed, 0 failed（25 套件）。
 - 剩余未做：跨数据集去重、去重阈值自动推荐。
+
+### 工程化（补充：训练服务器自定义环境变量 extraEnv + 本地端到端验证）
+- **背景**：本地环境同时存在 LLaMA-Factory 0.9.5（要求 transformers<=5.6.0）与 kev（要求 transformers>=5.17）的版本冲突；平台需允许在不改全局 venv 的前提下为 LLaMA-Factory 命令注入环境变量。
+- **服务器配置**：`servers.json` 新增可选字段 `extraEnv`（每行 `KEY=VALUE`，仅对 LLaMA-Factory 命令生效，不污染 kev/RLCD 命令）。`routes/model-training.js` 新增 `lfEnvPrefix(server)` 解析并生成 `KEY=VALUE ` 前缀，始终前置 `PYTHONIOENCODING=utf-8`（修复 Windows 上 Python 管道输出按本地代码页编码导致的对话/日志乱码）。
+- **校验**：`validateServerFields` 校验 `extraEnv`：≤2000 字符、每行须含 `=`、变量名 `^[A-Za-z_][A-Za-z0-9_]*$`、值 `^[A-Za-z0-9_./:@,+=-]*$`。
+- **应用位置**：评估（`evalEnv`）、训练（`lfEnv`）、服务器探测（llamafactory --help）、任务对话（chatCmd）、导出命令（export）、断点续训（resume）、克隆重跑（clone）以及 `buildModelIo` 的 `envPrefix`（模型导出/模型对话）。
+- **前端**：服务器弹窗新增「附加环境变量」多行输入框（`srvEnv`），支持新建回填与编辑回填。
+- **模型对话修复**：`routes/model-registry.js` 的 `buildChatScript` 对已合并导出模型使用 `finetuning_type: "full"`（LLaMA-Factory 0.9.5 仅接受 `lora/oft/freeze/full`，原 `"none"` 触发 AssertionError）。
+- **测试**：`tests/security-hardening.test.js` 增至 25 项（extraEnv 校验 3 项 + lfEnvPrefix 断言更新）；`tests/model-registry.test.js` 对话脚本断言更新为 `finetuning_type=full`；本机全量 415 passed, 0 failed（25 套件）。
+- **本地端到端验证**（本机 RTX A1000 6GB + Qwen3-0.6B + bank-qa-demo-sft）：服务器探测通过 → 平台新建 LoRA 训练任务 completed（483 行日志，约 65s）→ 任务对话无 Traceback → 导出合并模型 completed（7 文件，1.2GB）→ 导出模型对话无 Traceback、中文正常。

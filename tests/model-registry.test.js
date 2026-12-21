@@ -314,12 +314,12 @@ function makeIo(opts) {
   });
 
   console.log('\n=== 7. 测试对话 ===');
-  await check('对话脚本对引号/换行/反引号做 JSON 转义，finetuning_type=none', async function () {
+  await check('对话脚本对引号/换行/反引号做 JSON 转义，finetuning_type=full', async function () {
     const m = MR.newModelRecord(fakeJob(), null);
     const prompt = '他说: "你好"\n`反引号` \\ 反斜杠';
     const py = MR.buildChatScript(m, '/home/u/train', prompt);
     assert.ok(py.indexOf(JSON.stringify(prompt)) >= 0);
-    assert.ok(py.indexOf('"finetuning_type": "none"') >= 0);
+    assert.ok(py.indexOf('"finetuning_type": "full"') >= 0);
     assert.ok(py.indexOf('/home/u/train/exports/job-abc123') >= 0);
     assert.ok(py.indexOf('ChatModel(args)') >= 0);
   });

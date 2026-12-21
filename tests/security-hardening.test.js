@@ -77,6 +77,22 @@ check('remoteWorkdir 含反引号被拒', function () {
 check('cliPath 含管道被拒', function () {
   assert.ok(/cliPath/.test(validateServerFields({ cliPath: '/bin/sh | id' })));
 });
+check('extraEnv 合法 KEY=VALUE 通过', function () {
+  assert.strictEqual(validateServerFields({ extraEnv: 'PYTHONPATH=D:/llm-training/venv-lf-libs\nHF_HOME=D:/hf' }), null);
+});
+check('extraEnv 非法变量名/值被拒', function () {
+  assert.ok(/extraEnv/.test(validateServerFields({ extraEnv: 'BAD-KEY=1' })));
+  assert.ok(/extraEnv/.test(validateServerFields({ extraEnv: 'PYTHONPATH=D:/x;id' })));
+  assert.ok(/extraEnv/.test(validateServerFields({ extraEnv: 'NOEQUALS' })));
+});
+const mEnv = src.match(/function lfEnvPrefix\(server\) \{[\s\S]*?\n\}/);
+assert.ok(mEnv, 'lfEnvPrefix 存在');
+const lfEnvPrefix = new Function('return ' + mEnv[0])();
+check('lfEnvPrefix 生成环境变量前缀', function () {
+  assert.strictEqual(lfEnvPrefix({ extraEnv: 'PYTHONPATH=D:/libs\nHF_HOME=D:/hf' }), 'PYTHONIOENCODING=utf-8 PYTHONPATH=D:/libs HF_HOME=D:/hf ');
+  assert.strictEqual(lfEnvPrefix({}), 'PYTHONIOENCODING=utf-8 ');
+  assert.strictEqual(lfEnvPrefix({ extraEnv: 'badline' }), 'PYTHONIOENCODING=utf-8 ');
+});
 check('port 非法被拒', function () {
   assert.ok(/port/.test(validateServerFields({ port: 99999 })));
   assert.ok(/port/.test(validateServerFields({ port: 'abc' })));
