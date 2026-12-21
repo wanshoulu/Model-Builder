@@ -2584,12 +2584,26 @@ async function handleModelTrainingRequest(req, res) {
       offset: qu.searchParams.get('offset') || 0,
       limit: qu.searchParams.get('limit') || 50,
       q: qu.searchParams.get('q') || '',
+      annotator: qu.searchParams.get('annotator') || '',
     });
     return sendJson(res, 200, {
       ok: true,
       dataset: { id: ds.id, name: ds.name, kind: ds.kind, count: ds.count },
       review: r,
     });
+  }
+  if (pathname === '/api/model-training/datasets/review/kappa' && req.method === 'GET') {
+    const qu = new URL(req.url, 'http://localhost');
+    const id = qu.searchParams.get('id');
+    if (!isSafeId(id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    try {
+      const k = DR.kappa(id, samples, { a: qu.searchParams.get('a') || '', b: qu.searchParams.get('b') || '' });
+      return sendJson(res, 200, { ok: true, kappa: k, annotators: DR.listAnnotators(DR.loadReview(id)) });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
   }
   if (pathname === '/api/model-training/datasets/review/decide' && req.method === 'POST') {
     const body = await parseRequestBody(req);
@@ -2601,7 +2615,7 @@ async function handleModelTrainingRequest(req, res) {
     let samples;
     try { samples = readDatasetSamplesById(p.id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
     try {
-      const r = DR.decide(p.id, samples, p.index, p.status, p.note);
+      const r = DR.decide(p.id, samples, p.index, p.status, p.note, p.annotator);
       return sendJson(res, 200, { ok: true, review: r });
     } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
   }
@@ -2614,8 +2628,80 @@ async function handleModelTrainingRequest(req, res) {
     if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
     let samples;
     try { samples = readDatasetSamplesById(p.id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
-    const r = DR.decideMany(p.id, samples, p.indices || [], p.status, p.note);
+    const r = DR.decideMany(p.id, samples, p.indices || [], p.status, p.note, p.annotator);
     return sendJson(res, 200, { ok: true, review: r });
+  }
+  // ── 偏好比较对标注（A / B / tie） ──
+  if (pathname === '/api/model-training/datasets/preference' && req.method === 'GET') {
+    const qu = new URL(req.url, 'http://localhost');
+    const id = qu.searchParams.get('id');
+    if (!isSafeId(id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    const r = DR.listPreference(id, samples, {
+      filter: qu.searchParams.get('filter') || 'all',
+      offset: qu.searchParams.get('offset') || 0,
+      limit: qu.searchParams.get('limit') || 50,
+      q: qu.searchParams.get('q') || '',
+    });
+    return sendJson(res, 200, {
+      ok: true,
+      dataset: { id: ds.id, name: ds.name, kind: ds.kind, count: ds.count },
+      preference: r,
+    });
+  }
+  if (pathname === '/api/model-training/datasets/preference/decide' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    if (!isSafeId(p.id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === p.id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(p.id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    try {
+      const r = DR.decidePreference(p.id, samples, p.index, p.choice, p.note, p.annotator);
+      return sendJson(res, 200, { ok: true, preference: r });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
+  }
+  if (pathname === '/api/model-training/datasets/preference/export' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    if (!isSafeId(p.id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === p.id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(p.id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    const picked = DR.preferenceSamples(p.id, samples, { includeTie: !!p.includeTie });
+    if (!picked.samples.length) {
+      return sendJson(res, 400, { ok: false, error: '没有已标注偏好（A/B）的样本可导出' });
+    }
+    const suffix = '_preference';
+    const baseName = String(ds.name || ds.id).slice(0, 64 - suffix.length);
+    const nd = {
+      id: newId('ds'),
+      name: (baseName + suffix).slice(0, 64),
+      kind: 'preference',
+      formatting: ds.formatting || 'alpaca',
+      samples: picked.samples,
+      fileName: '',
+      createdAt: Date.now(),
+      description: '由「' + ds.name + '」偏好标注导出（' + picked.samples.length + ' 条）',
+      provenance: Object.assign({}, ds.provenance || {}, {
+        source: 'manual', preferenceFrom: ds.id,
+        preferenceFromSha256: ds.sha256 || datasetContentHash(ds.fileName),
+        preferenceIncludeTie: !!p.includeTie,
+      }),
+    };
+    nd.fileName = nd.id + '.json';
+    writeJson(path.join(DATASETS_DIR, nd.fileName), nd.samples);
+    nd.sha256 = datasetContentHash(nd.fileName);
+    try { nd.sizeBytes = fs.statSync(path.join(DATASETS_DIR, nd.fileName)).size; } catch (e) { nd.sizeBytes = 0; }
+    writeJson(path.join(DATASETS_DIR, nd.id + '.meta.json'), Object.assign({}, nd, { samples: undefined, count: nd.samples.length }));
+    return sendJson(res, 200, { ok: true, dataset: { id: nd.id, name: nd.name, kind: nd.kind, count: nd.samples.length, sha256: nd.sha256 }, skipped: picked.counts.skipped });
   }
   if (pathname === '/api/model-training/datasets/review/export' && req.method === 'POST') {
     const body = await parseRequestBody(req);

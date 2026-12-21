@@ -131,6 +131,93 @@ function request(port, method, p, opts) {
     assert.deepStrictEqual(rj[0], samples[1]);
   });
 
+  await check('多标注员：marks 分桶保存，listReview 可按标注员过滤', async function () {
+    DR.decide(dsId, samples, 0, 'approved', '甲通过', '甲');
+    DR.decide(dsId, samples, 0, 'rejected', '乙拒绝', '乙');
+    const rec = DR.loadReview(dsId);
+    const key = DR.sampleKey(samples[0]);
+    assert.strictEqual(rec.marks['甲'][key].status, 'approved');
+    assert.strictEqual(rec.marks['乙'][key].status, 'rejected');
+    assert.ok(rec.items[key].by === '乙' || rec.items[key].by === '甲');
+    const listA = DR.listReview(dsId, samples, { annotator: '甲' });
+    assert.strictEqual(listA.annotators.indexOf('甲') >= 0, true);
+    assert.strictEqual(listA.items.filter(function (it) { return it.index === 0; })[0].status, 'approved');
+    const listB = DR.listReview(dsId, samples, { annotator: '乙' });
+    assert.strictEqual(listB.items.filter(function (it) { return it.index === 0; })[0].status, 'rejected');
+    // 撤回甲的判定后 items 回填乙的最新判定
+    DR.decide(dsId, samples, 0, 'pending', '', '甲');
+    assert.strictEqual(DR.loadReview(dsId).items[key].status, 'rejected');
+    assert.strictEqual(DR.loadReview(dsId).items[key].by, '乙');
+  });
+
+  await check('Cohen kappa：共同判定样本上计算 po/pe/κ 与解释；同人报错', async function () {
+    const ks = [
+      { instruction: 'k1', output: 'a' }, { instruction: 'k2', output: 'a' },
+      { instruction: 'k3', output: 'a' }, { instruction: 'k4', output: 'a' },
+    ];
+    const kid = dsId + '-k';
+    try {
+      DR.decide(kid, ks, 0, 'approved', '', '甲');
+      DR.decide(kid, ks, 1, 'approved', '', '甲');
+      DR.decide(kid, ks, 2, 'rejected', '', '甲');
+      DR.decide(kid, ks, 3, 'rejected', '', '甲');
+      DR.decide(kid, ks, 0, 'approved', '', '乙');
+      DR.decide(kid, ks, 1, 'approved', '', '乙');
+      DR.decide(kid, ks, 2, 'rejected', '', '乙');
+      DR.decide(kid, ks, 3, 'approved', '', '乙');
+      const r = DR.kappa(kid, ks, { a: '甲', b: '乙' });
+      assert.strictEqual(r.n, 4);
+      assert.strictEqual(r.po, 0.75);
+      assert.strictEqual(r.pe, 0.5);
+      assert.strictEqual(r.kappa, 0.5);
+      assert.strictEqual(r.interpretation, 'moderate');
+      assert.throws(function () { DR.kappa(kid, ks, { a: '甲', b: '甲' }); }, function (e) { return e.status === 400; });
+      // 不足两位标注员
+      const only = DR.kappa(dsId + '-none', ks, {});
+      assert.strictEqual(only.kappa, null);
+      assert.strictEqual(only.interpretation, 'insufficient');
+    } finally {
+      DR.removeReviews(kid);
+    }
+  });
+
+  await check('偏好比较对标注：decidePreference / listPreference / preferenceSamples', async function () {
+    const ps = [
+      { instruction: 'p1', chosen: 'good1', rejected: 'bad1' },
+      { instruction: 'p2', chosen: 'good2', rejected: 'bad2' },
+      { instruction: 'p3', response_a: 'ra', response_b: 'rb' },
+    ];
+    const pid = dsId + '-p';
+    try {
+      DR.decidePreference(pid, ps, 0, 'B', 'B 更完整', '甲');
+      DR.decidePreference(pid, ps, 1, 'tie', '平局', '甲');
+      const r = DR.decidePreference(pid, ps, 2, 'A', '', '乙');
+      assert.strictEqual(r.counts.A, 1);
+      assert.strictEqual(r.counts.B, 1);
+      assert.strictEqual(r.counts.tie, 1);
+      assert.strictEqual(r.counts.pending, 0);
+      const listB = DR.listPreference(pid, ps, { filter: 'B' });
+      assert.strictEqual(listB.matched, 1);
+      assert.strictEqual(listB.items[0].index, 0);
+      assert.strictEqual(listB.items[0].by, '甲');
+      const noTie = DR.preferenceSamples(pid, ps, {});
+      assert.strictEqual(noTie.samples.length, 2);
+      // 样本 0 choice=B → 交换：chosen=bad1, rejected=good1
+      assert.strictEqual(noTie.samples[0].chosen, 'bad1');
+      assert.strictEqual(noTie.samples[0].rejected, 'good1');
+      // 样本 2 是 response_a/response_b 布局 → 保持字段名
+      assert.strictEqual(noTie.samples[1].response_a, 'ra');
+      assert.strictEqual(noTie.samples[1].response_b, 'rb');
+      assert.strictEqual(noTie.counts.skipped.tie, 1);
+      const withTie = DR.preferenceSamples(pid, ps, { includeTie: true });
+      assert.strictEqual(withTie.samples.length, 3);
+      assert.strictEqual(withTie.samples[1].chosen, 'good2');
+      assert.throws(function () { DR.decidePreference(pid, ps, 0, 'X', ''); }, function (e) { return e.status === 400; });
+    } finally {
+      DR.removeReviews(pid);
+    }
+  });
+
   await check('错误处理：非法 id / 索引越界 / 非法状态', async function () {
     assert.throws(function () { DR.loadReview('../x'); }, function (e) { return e.status === 400; });
     assert.throws(function () { DR.decide(dsId, samples, 99, 'approved', ''); }, function (e) { return e.status === 400; });
@@ -223,6 +310,48 @@ function request(port, method, p, opts) {
       const dv = await api('GET', '/api/model-training/datasets/versions?id=' + exportedId);
       assert.strictEqual(dv.status, 200, dv.body);
       assert.strictEqual(JSON.parse(dv.body).versions.length, 1);
+    });
+
+    await check('真实服务：多标注员 kappa + 偏好标注/导出', async function () {
+      // 两位标注员共同判定索引 0 与 2
+      let r = await api('POST', '/api/model-training/datasets/review/decide', { id: createdId, index: 2, status: 'approved', note: '', annotator: '甲' });
+      assert.strictEqual(r.status, 200, r.body);
+      r = await api('POST', '/api/model-training/datasets/review/decide', { id: createdId, index: 2, status: 'rejected', note: '', annotator: '乙' });
+      assert.strictEqual(r.status, 200, r.body);
+      await api('POST', '/api/model-training/datasets/review/decide', { id: createdId, index: 0, status: 'approved', note: '', annotator: '甲' });
+      await api('POST', '/api/model-training/datasets/review/decide', { id: createdId, index: 0, status: 'approved', note: '', annotator: '乙' });
+      const k = await api('GET', '/api/model-training/datasets/review/kappa?id=' + createdId + '&a=' + encodeURIComponent('甲') + '&b=' + encodeURIComponent('乙'));
+      assert.strictEqual(k.status, 200, k.body);
+      const kj = JSON.parse(k.body);
+      assert.strictEqual(kj.kappa.n, 2);
+      assert.strictEqual(kj.kappa.po, 0.5);
+      assert.ok(kj.annotators.indexOf('甲') >= 0 && kj.annotators.indexOf('乙') >= 0);
+      // 偏好数据集
+      const pr = await api('POST', '/api/model-training/datasets', { name: '偏好测试_' + stamp, kind: 'preference', samples: [
+        { instruction: 'p1', chosen: 'good1', rejected: 'bad1' },
+        { instruction: 'p2', chosen: 'good2', rejected: 'bad2' },
+      ] });
+      assert.strictEqual(pr.status, 200, pr.body);
+      const pid = JSON.parse(pr.body).dataset.id;
+      const g = await api('GET', '/api/model-training/datasets/preference?id=' + pid);
+      assert.strictEqual(g.status, 200, g.body);
+      assert.strictEqual(JSON.parse(g.body).preference.counts.pending, 2);
+      const d = await api('POST', '/api/model-training/datasets/preference/decide', { id: pid, index: 0, choice: 'B', note: '', annotator: '甲' });
+      assert.strictEqual(d.status, 200, d.body);
+      assert.strictEqual(JSON.parse(d.body).preference.counts.B, 1);
+      const ex = await api('POST', '/api/model-training/datasets/preference/export', { id: pid, includeTie: false });
+      assert.strictEqual(ex.status, 200, ex.body);
+      const ej = JSON.parse(ex.body).dataset;
+      assert.strictEqual(ej.kind, 'preference');
+      assert.strictEqual(ej.count, 1);
+      const saved = JSON.parse(fs.readFileSync(path.join(DATASETS_DIR, ej.id + '.json'), 'utf8'));
+      assert.strictEqual(saved[0].chosen, 'bad1');
+      assert.strictEqual(saved[0].rejected, 'good1');
+      // 无已标注样本时导出 400
+      const pr2 = await api('POST', '/api/model-training/datasets', { name: '偏好空_' + stamp, kind: 'preference', samples: [{ instruction: 'p', chosen: 'a', rejected: 'b' }] });
+      const pid2 = JSON.parse(pr2.body).dataset.id;
+      const ex2 = await api('POST', '/api/model-training/datasets/preference/export', { id: pid2 });
+      assert.strictEqual(ex2.status, 400);
     });
 
     await check('无通过样本时 export → 400；删除数据集联动清理审核记录', async function () {

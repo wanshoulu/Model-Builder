@@ -4,8 +4,18 @@
  * 目标：给「数据治理」补上人工闭环——对任何数据集逐条标记 通过/拒绝/待审，附备注，
  * 并可把「通过」样本导出为新的数据集（副本带 provenance 血缘）。
  *
+ * v1.1 增强：
+ *  - 多标注员：每条判定记录 by（标注员），按标注员分桶保存 marks[annotator][sampleKey]；
+ *    顶层 items[sampleKey] 仍保存「最近一次判定」以兼容既有计数/过滤/导出。
+ *  - 标注员一致性：Cohen's kappa（两两标注员在共同判定的 approved/rejected 样本上计算）。
+ *  - 偏好比较对标注：对 preference（chosen/rejected）样本标记 A 更好 / B 更好 / 平局，
+ *    可导出为新 preference 数据集（按标注交换 chosen/rejected）。
+ *
  * 存储：data/model-training/reviews/<datasetId>.json（json-store 原子写）
- *   { id, updatedAt, items: { <sampleKey>: { status: 'approved'|'rejected', note, at } } }
+ *   { id, updatedAt,
+ *     items: { <sampleKey>: { status, note, at, by } },
+ *     marks: { <annotator>: { <sampleKey>: { status, note, at } } },
+ *     prefs: { <sampleKey>: { choice: 'A'|'B'|'tie', note, at, by } } }
  * 以样本内容 SHA-256 前 16 位为键（同一内容复用同一条判定，数据集改版本后不串号）。
  *
  * 无外部依赖；所有函数同步执行（数据集样例本身在内存里，由调用方传入）。
@@ -19,7 +29,10 @@ const STORE = require('./json-store');
 
 const REVIEWS_DIR = path.join(__dirname, '..', 'data', 'model-training', 'reviews');
 const STATUSES = ['approved', 'rejected', 'pending'];
+const CHOICES = ['A', 'B', 'tie'];
 const MAX_NOTE = 200;
+const MAX_ANNOTATOR = 40;
+const DEFAULT_ANNOTATOR = '默认';
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 function httpError(status, message) {
@@ -30,6 +43,12 @@ function httpError(status, message) {
 function isSafeId(id) { return typeof id === 'string' && ID_RE.test(id); }
 function reviewFile(id) { return path.join(REVIEWS_DIR, id + '.json'); }
 function ensureDir() { try { fs.mkdirSync(REVIEWS_DIR, { recursive: true }); } catch (e) {} }
+
+/** 标注员名称清洗：去空白、截断；空值回退为「默认」 */
+function cleanAnnotator(name) {
+  const s = String(name == null ? '' : name).replace(/[\r\n\t]/g, ' ').trim().slice(0, MAX_ANNOTATOR);
+  return s || DEFAULT_ANNOTATOR;
+}
 
 /** 样本内容指纹（键）：稳定、与样本在数据集中的位置无关 */
 function sampleKey(sample) {
@@ -46,7 +65,9 @@ function loadReview(id) {
   try { data = JSON.parse(fs.readFileSync(reviewFile(id), 'utf8')); } catch (e) { data = null; }
   if (!data || typeof data !== 'object') data = {};
   if (!data.items || typeof data.items !== 'object' || Array.isArray(data.items)) data.items = {};
-  return { id: id, updatedAt: Number(data.updatedAt) || 0, items: data.items };
+  if (!data.marks || typeof data.marks !== 'object' || Array.isArray(data.marks)) data.marks = {};
+  if (!data.prefs || typeof data.prefs !== 'object' || Array.isArray(data.prefs)) data.prefs = {};
+  return { id: id, updatedAt: Number(data.updatedAt) || 0, items: data.items, marks: data.marks, prefs: data.prefs };
 }
 
 /** 保存审核记录（原子写） */
@@ -60,6 +81,24 @@ function saveReview(rec) {
 
 function normalizeStatus(v) {
   return STATUSES.indexOf(v) >= 0 ? v : 'pending';
+}
+
+/** 列出出现过的标注员（按名称排序，排除默认占位） */
+function listAnnotators(rec) {
+  const names = Object.keys((rec && rec.marks) || {});
+  return names.sort(function (a, b) { return a.localeCompare(b, 'zh-CN'); });
+}
+
+/** 某样本最近一次判定（跨标注员取 at 最大者） */
+function latestMark(rec, key) {
+  let best = null;
+  Object.keys(rec.marks || {}).forEach(function (who) {
+    const m = rec.marks[who][key];
+    if (m && STATUSES.indexOf(m.status) >= 0 && m.status !== 'pending') {
+      if (!best || (Number(m.at) || 0) >= (Number(best.at) || 0)) best = Object.assign({ by: who }, m);
+    }
+  });
+  return best;
 }
 
 /** 统计：approved / rejected / pending 数量（samples 为当前数据集的样本数组） */
@@ -76,7 +115,8 @@ function counts(samples, rec) {
 
 /**
  * 分页/筛选列出审核项。
- * opts: { filter: 'all'|'pending'|'approved'|'rejected', offset, limit, q }
+ * opts: { filter: 'all'|'pending'|'approved'|'rejected', offset, limit, q, annotator }
+ *   传 annotator 时，status/note 取自该标注员的判定（未判定为 pending）；不传时取最近一次判定。
  */
 function listReview(id, samples, opts) {
   opts = opts || {};
@@ -86,16 +126,19 @@ function listReview(id, samples, opts) {
   const limit = Math.max(1, Math.min(Number(opts.limit) || 50, 200));
   const offset = Math.max(0, Number(opts.offset) || 0);
   const q = String(opts.q || '').trim().toLowerCase().slice(0, 120);
+  const who = opts.annotator ? cleanAnnotator(opts.annotator) : '';
+  const bucket = who && rec.marks[who] ? rec.marks[who] : null;
   const rows = [];
   list.forEach(function (sample, index) {
     const key = sampleKey(sample);
-    const it = rec.items[key];
+    const it = who ? (bucket ? bucket[key] : null) : rec.items[key];
     const status = normalizeStatus(it && it.status);
     if (filter !== 'all' && filter !== status) return;
     if (q && JSON.stringify(sample).toLowerCase().indexOf(q) < 0) return;
     rows.push({
       index: index, key: key, sample: sample,
       status: status, note: (it && it.note) || '', at: (it && it.at) || 0,
+      by: (it && it.by) || (who || ''),
     });
   });
   const c = counts(list, rec);
@@ -104,42 +147,56 @@ function listReview(id, samples, opts) {
     offset: offset, limit: limit,
     matched: rows.length,
     items: rows.slice(offset, offset + limit),
+    annotators: listAnnotators(rec),
   };
 }
 
+/** 记录一条判定到 marks[annotator][key] 与 items[key]（最近判定） */
+function applyDecision(rec, key, status, note, who) {
+  if (!rec.marks[who]) rec.marks[who] = {};
+  if (status === 'pending') {
+    delete rec.marks[who][key];
+    if (!Object.keys(rec.marks[who]).length) delete rec.marks[who];
+    const latest = latestMark(rec, key);
+    if (latest) rec.items[key] = latest;
+    else delete rec.items[key];
+  } else {
+    const entry = { status: status, note: note, at: Date.now(), by: who };
+    rec.marks[who][key] = { status: status, note: note, at: entry.at };
+    rec.items[key] = entry;
+  }
+}
+
 /** 对指定索引的样本做判定：approved | rejected | pending（pending = 撤回） */
-function decide(id, samples, index, status, note) {
+function decide(id, samples, index, status, note, annotator) {
   if (!isSafeId(id)) throw httpError(400, '非法数据集 id');
   const list = Array.isArray(samples) ? samples : [];
   const i = Number(index);
   if (!Number.isInteger(i) || i < 0 || i >= list.length) throw httpError(400, '样本索引越界');
   if (STATUSES.indexOf(status) < 0) throw httpError(400, '非法状态（approved / rejected / pending）');
+  const who = cleanAnnotator(annotator);
   const key = sampleKey(list[i]);
   const rec = loadReview(id);
   const cleanNote = String(note == null ? '' : note).slice(0, MAX_NOTE);
-  if (status === 'pending') {
-    delete rec.items[key];
-  } else {
-    rec.items[key] = { status: status, note: cleanNote, at: Date.now() };
-  }
+  applyDecision(rec, key, status, cleanNote, who);
   saveReview(rec);
-  return { id: id, index: i, key: key, status: status, note: cleanNote, counts: counts(list, rec) };
+  return { id: id, index: i, key: key, status: status, note: cleanNote, by: who, counts: counts(list, rec) };
 }
 
 /** 批量按索引判定（供「全部通过」等快捷操作）；返回成功数 */
-function decideMany(id, samples, indices, status, note) {
+function decideMany(id, samples, indices, status, note, annotator) {
   const list = Array.isArray(samples) ? samples : [];
   const arr = Array.isArray(indices) ? indices : [];
   const rec = loadReview(id);
+  const who = cleanAnnotator(annotator);
   const cleanNote = String(note == null ? '' : note).slice(0, MAX_NOTE);
   let changed = 0;
   arr.forEach(function (raw) {
     const i = Number(raw);
     if (!Number.isInteger(i) || i < 0 || i >= list.length) return;
+    if (STATUSES.indexOf(status) < 0) return;
     const key = sampleKey(list[i]);
-    if (status === 'pending') delete rec.items[key];
-    else if (status === 'approved' || status === 'rejected') rec.items[key] = { status: status, note: cleanNote, at: Date.now() };
-    else return;
+    applyDecision(rec, key, status, cleanNote, who);
     changed++;
   });
   if (changed) saveReview(rec);
@@ -166,6 +223,169 @@ function rejectedSamples(id, samples) {
   });
 }
 
+/**
+ * Cohen's kappa：两位标注员在共同判定（approved/rejected）样本上的一致性。
+ * opts: { a, b } 标注员名称；缺省取前两位出现过的标注员。
+ * 返回 { a, b, n, po, pe, kappa, interpretation, counts, note }。
+ */
+function kappa(id, samples, opts) {
+  if (!isSafeId(id)) throw httpError(400, '非法数据集 id');
+  opts = opts || {};
+  const rec = loadReview(id);
+  const names = listAnnotators(rec);
+  const hasA = opts.a != null && opts.a !== '';
+  const hasB = opts.b != null && opts.b !== '';
+  let a = hasA ? cleanAnnotator(opts.a) : names[0];
+  let b = hasB ? cleanAnnotator(opts.b) : names.find(function (n) { return n !== a; });
+  if (hasA && hasB && a === b) {
+    throw httpError(400, '两位标注员不能相同');
+  }
+  const list = Array.isArray(samples) ? samples : [];
+  const base = { a: a || null, b: b || null, n: 0, po: null, pe: null, kappa: null,
+    interpretation: 'insufficient', counts: { bothApproved: 0, bothRejected: 0, aApprovedOnly: 0, bApprovedOnly: 0 },
+    note: '' };
+  if (!a || !b) { base.note = '至少需要两位标注员对同一样本作出判定'; return base; }
+  const ma = rec.marks[a] || {};
+  const mb = rec.marks[b] || {};
+  const c = base.counts;
+  list.forEach(function (s) {
+    const key = sampleKey(s);
+    const x = ma[key], y = mb[key];
+    const sx = x && (x.status === 'approved' || x.status === 'rejected') ? x.status : '';
+    const sy = y && (y.status === 'approved' || y.status === 'rejected') ? y.status : '';
+    if (!sx || !sy) return;
+    base.n++;
+    if (sx === 'approved' && sy === 'approved') c.bothApproved++;
+    else if (sx === 'rejected' && sy === 'rejected') c.bothRejected++;
+    else if (sx === 'approved' && sy === 'rejected') c.aApprovedOnly++;
+    else c.bApprovedOnly++;
+  });
+  if (!base.n) { base.note = '两位标注员没有共同判定的样本'; return base; }
+  const po = (c.bothApproved + c.bothRejected) / base.n;
+  const aYes = c.bothApproved + c.aApprovedOnly, bYes = c.bothApproved + c.bApprovedOnly;
+  const aNo = c.bothRejected + c.bApprovedOnly, bNo = c.bothRejected + c.aApprovedOnly;
+  const pe = (aYes * bYes + aNo * bNo) / (base.n * base.n);
+  base.po = Number(po.toFixed(4));
+  base.pe = Number(pe.toFixed(4));
+  if (Math.abs(1 - pe) < 1e-12) {
+    base.kappa = po === 1 ? 1 : null;
+    base.note = po === 1 ? '两位标注员判定完全一致（无变异，κ 记 1）' : '边际分布退化，无法计算 κ';
+  } else {
+    base.kappa = Number(((po - pe) / (1 - pe)).toFixed(4));
+  }
+  const k = base.kappa;
+  base.interpretation = k == null ? 'insufficient'
+    : k < 0 ? 'poor' : k < 0.2 ? 'slight' : k < 0.4 ? 'fair' : k < 0.6 ? 'moderate' : k < 0.8 ? 'substantial' : 'almost perfect';
+  return base;
+}
+
+// ── 偏好比较对标注（A / B / tie） ──
+
+function prefCounts(samples, rec) {
+  const c = { A: 0, B: 0, tie: 0, pending: 0, total: 0, decided: 0 };
+  (samples || []).forEach(function (s) {
+    const it = rec && rec.prefs ? rec.prefs[sampleKey(s)] : null;
+    const ch = it && CHOICES.indexOf(it.choice) >= 0 ? it.choice : 'pending';
+    c[ch]++;
+  });
+  c.total = (samples || []).length;
+  c.decided = c.A + c.B + c.tie;
+  return c;
+}
+
+function listPreference(id, samples, opts) {
+  opts = opts || {};
+  const rec = loadReview(id);
+  const list = Array.isArray(samples) ? samples : [];
+  const filter = (opts.filter === 'pending' || CHOICES.indexOf(opts.filter) >= 0) ? opts.filter : 'all';
+  const limit = Math.max(1, Math.min(Number(opts.limit) || 50, 200));
+  const offset = Math.max(0, Number(opts.offset) || 0);
+  const q = String(opts.q || '').trim().toLowerCase().slice(0, 120);
+  const rows = [];
+  list.forEach(function (sample, index) {
+    const key = sampleKey(sample);
+    const it = rec.prefs[key];
+    const choice = it && CHOICES.indexOf(it.choice) >= 0 ? it.choice : 'pending';
+    if (filter !== 'all' && filter !== choice) return;
+    if (q && JSON.stringify(sample).toLowerCase().indexOf(q) < 0) return;
+    rows.push({
+      index: index, key: key, sample: sample, choice: choice,
+      note: (it && it.note) || '', at: (it && it.at) || 0, by: (it && it.by) || '',
+    });
+  });
+  return {
+    id: id, total: list.length, counts: prefCounts(list, rec), filter: filter, q: q,
+    offset: offset, limit: limit, matched: rows.length,
+    items: rows.slice(offset, offset + limit),
+  };
+}
+
+function decidePreference(id, samples, index, choice, note, annotator) {
+  if (!isSafeId(id)) throw httpError(400, '非法数据集 id');
+  const list = Array.isArray(samples) ? samples : [];
+  const i = Number(index);
+  if (!Number.isInteger(i) || i < 0 || i >= list.length) throw httpError(400, '样本索引越界');
+  if (choice !== 'pending' && CHOICES.indexOf(choice) < 0) throw httpError(400, '非法偏好选择（A / B / tie / pending）');
+  const who = cleanAnnotator(annotator);
+  const key = sampleKey(list[i]);
+  const rec = loadReview(id);
+  const cleanNote = String(note == null ? '' : note).slice(0, MAX_NOTE);
+  if (choice === 'pending') delete rec.prefs[key];
+  else rec.prefs[key] = { choice: choice, note: cleanNote, at: Date.now(), by: who };
+  saveReview(rec);
+  return { id: id, index: i, key: key, choice: choice, note: cleanNote, by: who, counts: prefCounts(list, rec) };
+}
+
+/** 取样本的 A/B 两段回答（兼容 chosen/rejected 与 response_a/response_b 两种布局） */
+function prefSides(sample) {
+  if (!sample || typeof sample !== 'object') return null;
+  let a = null, b = null;
+  if (typeof sample.chosen === 'string' && typeof sample.rejected === 'string') { a = sample.chosen; b = sample.rejected; }
+  else if (typeof sample.response_a === 'string' && typeof sample.response_b === 'string') { a = sample.response_a; b = sample.response_b; }
+  if (a == null || b == null) return null;
+  return { a: a, b: b };
+}
+
+/** 是否是可做偏好对比标注的样本（有 A/B 两段回答） */
+function isPreferenceSample(sample) {
+  return !!prefSides(sample);
+}
+
+/**
+ * 按标注导出偏好样本：choice A 保留（chosen=A, rejected=B）；choice B 交换；tie 默认跳过。
+ * opts: { includeTie }。返回 { samples, counts }（只保留带 chosen/rejected 字段的对象）。
+ */
+function preferenceSamples(id, samples, opts) {
+  opts = opts || {};
+  const rec = loadReview(id);
+  const list = Array.isArray(samples) ? samples : [];
+  const out = [];
+  const skipped = { tie: 0, pending: 0, invalid: 0 };
+  list.forEach(function (sample) {
+    const key = sampleKey(sample);
+    const it = rec.prefs[key];
+    const choice = it && CHOICES.indexOf(it.choice) >= 0 ? it.choice : 'pending';
+    const sides = prefSides(sample);
+    if (!sides) { skipped.invalid++; return; }
+    if (choice === 'pending') { skipped.pending++; return; }
+    if (choice === 'tie') {
+      if (!opts.includeTie) { skipped.tie++; return; }
+      const copy = Object.assign({}, sample);
+      if ('chosen' in sample || 'rejected' in sample) { copy.chosen = sides.a; copy.rejected = sides.b; }
+      else { copy.response_a = sides.a; copy.response_b = sides.b; }
+      out.push(copy);
+      return;
+    }
+    const copy = Object.assign({}, sample);
+    const better = choice === 'A' ? sides.a : sides.b;
+    const worse = choice === 'A' ? sides.b : sides.a;
+    if ('chosen' in sample || 'rejected' in sample) { copy.chosen = better; copy.rejected = worse; }
+    else { copy.response_a = better; copy.response_b = worse; }
+    out.push(copy);
+  });
+  return { samples: out, counts: { exported: out.length, skipped: skipped } };
+}
+
 /** 删除某个数据集对应的审核记录（数据集被删除时联动调用） */
 function removeReviews(id) {
   if (!isSafeId(id)) return;
@@ -173,7 +393,9 @@ function removeReviews(id) {
 }
 
 module.exports = {
-  REVIEWS_DIR, STATUSES, MAX_NOTE, sampleKey,
-  loadReview, saveReview, counts, listReview, decide, decideMany,
+  REVIEWS_DIR, STATUSES, CHOICES, MAX_NOTE, MAX_ANNOTATOR, DEFAULT_ANNOTATOR, sampleKey,
+  cleanAnnotator, loadReview, saveReview, counts, listReview, decide, decideMany,
   approvedSamples, rejectedSamples, removeReviews,
+  listAnnotators, kappa,
+  prefCounts, listPreference, decidePreference, preferenceSamples, prefSides, isPreferenceSample,
 };

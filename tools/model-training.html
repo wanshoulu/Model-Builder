@@ -2072,11 +2072,40 @@ a.btn{text-decoration:none}
       <button class="btn btn-primary btn-sm" onclick="reviewExport('approved')">导出通过样本</button>
       <button class="btn btn-ghost btn-sm" onclick="reviewExport('rejected')">导出拒绝样本</button>
     </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      <input id="reviewAnnotator" placeholder="标注员（默认）" style="width:130px" aria-label="标注员名称" onchange="saveReviewAnnotator()">
+      <button class="btn btn-ghost btn-sm" onclick="showReviewKappa()">标注员一致性 κ</button>
+      <span id="reviewKappa" class="note" style="margin:0;border:0;padding:0;background:none"></span>
+    </div>
     <div id="reviewList" style="max-height:46vh;overflow:auto"></div>
     <div style="display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:8px">
       <button class="btn btn-ghost btn-sm" id="reviewPrev" onclick="reviewPage(-1)">上一页</button>
       <span id="reviewPageInfo" class="note" style="margin:0;border:0;padding:0;background:none"></span>
       <button class="btn btn-ghost btn-sm" id="reviewNext" onclick="reviewPage(1)">下一页</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="prefModal" role="dialog" aria-modal="true" aria-labelledby="prefModalTitle">
+  <div class="modal" style="width:min(960px,94vw)">
+    <h3 id="prefModalTitle">偏好标注（A / B） <span id="prefDsName" style="font-size:12px;color:var(--text3);font-weight:400"></span></h3>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+      <select id="prefFilter" aria-label="偏好过滤" style="width:120px" onchange="_prefOffset=0;loadPref()">
+        <option value="all">全部</option><option value="pending">未标注</option><option value="A">A 更好</option><option value="B">B 更好</option><option value="tie">平局</option>
+      </select>
+      <input id="prefSearch" placeholder="搜索样本内容…" style="flex:1;min-width:140px" aria-label="搜索偏好样本" oninput="prefSearchDebounce()">
+      <span id="prefCounts" class="note" style="margin:0;border:0;padding:0;background:none"></span>
+      <button class="btn btn-ghost btn-sm" onclick="closeModal('prefModal')">关闭</button>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      <button class="btn btn-primary btn-sm" onclick="prefExport()">导出偏好数据集</button>
+      <label class="note" style="margin:0;border:0;padding:0;background:none;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="prefIncludeTie"> 平局也保留（按 A 在前）</label>
+    </div>
+    <div id="prefList" style="max-height:48vh;overflow:auto"></div>
+    <div style="display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:8px">
+      <button class="btn btn-ghost btn-sm" id="prefPrev" onclick="prefPage(-1)">上一页</button>
+      <span id="prefPageInfo" class="note" style="margin:0;border:0;padding:0;background:none"></span>
+      <button class="btn btn-ghost btn-sm" id="prefNext" onclick="prefPage(1)">下一页</button>
     </div>
   </div>
 </div>
@@ -2471,6 +2500,7 @@ function renderDatasets() {
         '<button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();previewDs(\'' + d.id + '\')">预览</button>' +
         '<button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();openVersionsDs(\'' + d.id + '\')">版本' + (d.latestVersion ? ' <span class="tag tag-blue">v' + d.latestVersion + '</span>' : '') + '</button>' +
         '<button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();openReviewDs(\'' + d.id + '\')">审核</button>' +
+        (d.kind === 'preference' ? '<button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();openPrefDs(\'' + d.id + '\')">偏好标注</button>' : '') +
         '<button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();piiScanDs(\'' + d.id + '\')">PII 扫描</button>' +
         '<button class="btn btn-danger btn-sm" onclick="event.stopPropagation();delDs(\'' + d.id + '\')">删除</button>' +
       '</div>' +
@@ -6276,14 +6306,42 @@ var _reviewLimit = 20;
 var _reviewMatched = 0;
 var _reviewItems = [];
 var _reviewTimer = null;
+function reviewAnnotator() {
+  var el = $('reviewAnnotator');
+  return el ? el.value.trim() : '';
+}
+function saveReviewAnnotator() {
+  try { localStorage.setItem('mb-review-annotator', reviewAnnotator()); } catch (e) {}
+}
+function restoreReviewAnnotator() {
+  try {
+    var v = localStorage.getItem('mb-review-annotator');
+    if (v && $('reviewAnnotator')) $('reviewAnnotator').value = v;
+  } catch (e) {}
+}
 async function openReviewDs(id) {
   _reviewDsId = id;
   _reviewOffset = 0;
   $('reviewFilter').value = 'all';
   $('reviewSearch').value = '';
+  $('reviewKappa').textContent = '';
+  restoreReviewAnnotator();
   $('reviewList').innerHTML = '<div class="note">加载中…</div>';
   openModal('reviewModal');
   await loadReview();
+}
+async function showReviewKappa() {
+  if (!_reviewDsId) return;
+  var el = $('reviewKappa');
+  el.textContent = '计算中…';
+  try {
+    var who = reviewAnnotator();
+    var data = await api('/datasets/review/kappa?id=' + encodeURIComponent(_reviewDsId) + (who ? '&a=' + encodeURIComponent(who) : ''), 'GET');
+    var k = data.kappa || {};
+    if (k.kappa == null) { el.textContent = k.note || '需要两位标注员共同判定的样本'; return; }
+    var names = { 'poor': '差', 'slight': '轻微', 'fair': '一般', 'moderate': '中等', 'substantial': '较强', 'almost perfect': '几乎完全一致' };
+    el.textContent = 'κ=' + Number(k.kappa).toFixed(2) + '（' + (names[k.interpretation] || k.interpretation) + '）· n=' + k.n + ' · 一致率 ' + Math.round((k.po || 0) * 100) + '% · ' + k.a + ' vs ' + k.b;
+  } catch (e) { el.textContent = '计算失败：' + e.message; }
 }
 async function loadReview() {
   if (!_reviewDsId) return;
@@ -6337,7 +6395,7 @@ async function reviewDecide(index, status) {
   var noteEl = $('rvNote-' + index);
   var note = noteEl ? noteEl.value.trim() : '';
   try {
-    await api('/datasets/review/decide', 'POST', { id: _reviewDsId, index: index, status: status, note: note });
+    await api('/datasets/review/decide', 'POST', { id: _reviewDsId, index: index, status: status, note: note, annotator: reviewAnnotator() });
     await loadReview();
   } catch (e) { toast('审核失败：' + e.message, 'err'); }
 }
@@ -6345,7 +6403,7 @@ async function reviewDecideMany(status) {
   if (!_reviewDsId || !_reviewItems.length) return;
   var indices = _reviewItems.map(function (it) { return it.index; });
   try {
-    var data = await api('/datasets/review/decide-many', 'POST', { id: _reviewDsId, indices: indices, status: status, note: '' });
+    var data = await api('/datasets/review/decide-many', 'POST', { id: _reviewDsId, indices: indices, status: status, note: '', annotator: reviewAnnotator() });
     var changed = (data.review && data.review.changed) || 0;
     toast('本页 ' + changed + ' 条已更新');
     await loadReview();
@@ -6372,6 +6430,118 @@ function reviewPage(delta) {
 function reviewSearchDebounce() {
   if (_reviewTimer) clearTimeout(_reviewTimer);
   _reviewTimer = setTimeout(function () { _reviewOffset = 0; loadReview(); }, 300);
+}
+// ── 偏好比较对标注（A / B / tie） ──
+var _prefDsId = '';
+var _prefOffset = 0;
+var _prefLimit = 20;
+var _prefMatched = 0;
+var _prefItems = [];
+var _prefTimer = null;
+async function openPrefDs(id) {
+  _prefDsId = id;
+  _prefOffset = 0;
+  $('prefFilter').value = 'all';
+  $('prefSearch').value = '';
+  $('prefList').innerHTML = '<div class="note">加载中…</div>';
+  restoreReviewAnnotator();
+  openModal('prefModal');
+  await loadPref();
+}
+async function loadPref() {
+  if (!_prefDsId) return;
+  var filter = $('prefFilter').value;
+  var q = $('prefSearch').value.trim();
+  var qs = 'id=' + encodeURIComponent(_prefDsId) + '&filter=' + encodeURIComponent(filter) + '&offset=' + _prefOffset + '&limit=' + _prefLimit + (q ? '&q=' + encodeURIComponent(q) : '');
+  try {
+    renderPref(await api('/datasets/preference?' + qs, 'GET'));
+  } catch (e) {
+    $('prefList').innerHTML = '<div class="note">加载失败：' + esc(e.message) + '</div>';
+  }
+}
+function prefSides(sample) {
+  if (!sample || typeof sample !== 'object') return null;
+  if (typeof sample.chosen === 'string' && typeof sample.rejected === 'string') return { a: sample.chosen, b: sample.rejected, ka: 'chosen', kb: 'rejected' };
+  if (typeof sample.response_a === 'string' && typeof sample.response_b === 'string') return { a: sample.response_a, b: sample.response_b, ka: 'response_a', kb: 'response_b' };
+  return null;
+}
+function renderPref(data) {
+  var pv = data.preference || {};
+  var c = pv.counts || {};
+  $('prefDsName').textContent = data.dataset ? (data.dataset.name || data.dataset.id) : '';
+  $('prefCounts').textContent = '共 ' + (c.total || 0) + ' 条 · 未标注 ' + (c.pending || 0) + ' · A ' + (c.A || 0) + ' · B ' + (c.B || 0) + ' · 平局 ' + (c.tie || 0);
+  _prefMatched = pv.matched || 0;
+  _prefItems = pv.items || [];
+  var box = $('prefList');
+  if (!_prefItems.length) {
+    box.innerHTML = '<div class="empty">' + ic('chart', 'e-icon') + '没有符合条件的样本</div>';
+  } else {
+    box.innerHTML = _prefItems.map(function (it) {
+      var ch = it.choice || 'pending';
+      var tagCls = ch === 'A' || ch === 'B' ? 'tag-green' : (ch === 'tie' ? 'tag-blue' : 'tag-neutral');
+      var chName = ch === 'A' ? 'A 更好' : (ch === 'B' ? 'B 更好' : (ch === 'tie' ? '平局' : '未标注'));
+      var sides = prefSides(it.sample);
+      var instr = it.sample && (it.sample.instruction || it.sample.question || it.sample.prompt) || JSON.stringify(it.sample);
+      var body = '';
+      if (sides) {
+        body = '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+          '<div class="rv-sample" style="flex:1;min-width:220px"><b>A（' + sides.ka + '）</b><br>' + esc(sides.a) + '</div>' +
+          '<div class="rv-sample" style="flex:1;min-width:220px"><b>B（' + sides.kb + '）</b><br>' + esc(sides.b) + '</div>' +
+        '</div>';
+      } else {
+        body = '<div class="rv-sample">' + esc(JSON.stringify(it.sample)) + '</div>';
+      }
+      return '<div class="rv-item">' +
+        '<div class="rv-head">' +
+          '<span class="tag ' + tagCls + '">' + chName + '</span>' +
+          '<span class="note" style="margin:0;border:0;padding:0;background:none">#' + (it.index + 1) + '</span>' +
+        '</div>' +
+        '<div class="rv-sample" style="margin-bottom:6px"><b>问题：</b>' + esc(String(instr).slice(0, 600)) + '</div>' +
+        body +
+        '<div class="rv-ops">' +
+          '<input id="prefNote-' + it.index + '" placeholder="备注（可选）" value="' + esc(it.note || '') + '" aria-label="偏好备注">' +
+          '<button class="btn btn-primary btn-sm" onclick="prefDecide(' + it.index + ',\'A\')">A 更好</button>' +
+          '<button class="btn btn-primary btn-sm" onclick="prefDecide(' + it.index + ',\'B\')">B 更好</button>' +
+          '<button class="btn btn-ghost btn-sm" onclick="prefDecide(' + it.index + ',\'tie\')">平局</button>' +
+          (ch !== 'pending' ? '<button class="btn btn-ghost btn-sm" onclick="prefDecide(' + it.index + ',\'pending\')">撤回</button>' : '') +
+        '</div>' +
+      '</div>';
+    }).join('');
+  }
+  var from = _prefMatched ? _prefOffset + 1 : 0;
+  var to = Math.min(_prefOffset + _prefLimit, _prefMatched);
+  $('prefPageInfo').textContent = from + '–' + to + ' / ' + _prefMatched;
+  $('prefPrev').disabled = _prefOffset <= 0;
+  $('prefNext').disabled = _prefOffset + _prefLimit >= _prefMatched;
+}
+async function prefDecide(index, choice) {
+  if (!_prefDsId) return;
+  var noteEl = $('prefNote-' + index);
+  var note = noteEl ? noteEl.value.trim() : '';
+  try {
+    await api('/datasets/preference/decide', 'POST', { id: _prefDsId, index: index, choice: choice, note: note, annotator: reviewAnnotator() });
+    await loadPref();
+  } catch (e) { toast('偏好标注失败：' + e.message, 'err'); }
+}
+async function prefExport() {
+  if (!_prefDsId) return;
+  try {
+    var data = await api('/datasets/preference/export', 'POST', { id: _prefDsId, includeTie: $('prefIncludeTie').checked });
+    toast('已导出 ' + (data.dataset ? data.dataset.count : 0) + ' 条偏好样本为新数据集');
+    closeModal('prefModal');
+    await loadDatasets();
+  } catch (e) { toast('导出失败：' + e.message, 'err'); }
+}
+function prefPage(delta) {
+  var next = _prefOffset + delta * _prefLimit;
+  if (next < 0) next = 0;
+  if (delta > 0 && next >= _prefMatched) return;
+  _prefOffset = next;
+  loadPref();
+}
+function prefSearchDebounce() {
+  if (_prefTimer) clearTimeout(_prefTimer);
+  _prefTimer = setTimeout(function () { _prefOffset = 0; loadPref(); }, 300);
 }
 // ── 个人 API 令牌 ──
 async function openTokensModal() {
