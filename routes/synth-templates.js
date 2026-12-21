@@ -8,10 +8,12 @@
 'use strict';
 
 const path = require('node:path');
+const crypto = require('node:crypto');
 const STORE = require('./json-store');
 
 const TPL_FILE = path.join(__dirname, '..', 'data', 'model-training', 'synth-templates.json');
 const MAX_TEMPLATES = 100;
+const MAX_HISTORY = 10;
 const MODES = ['doc', 'evol', 'persona', 'decision', 'label-variant', 'rule-map', 'preference'];
 const TARGET_KINDS = ['sft', 'preference', 'pretrain', 'decision'];
 
@@ -80,8 +82,20 @@ function readCustom() {
   return Array.isArray(arr) ? arr.filter(t => t && typeof t === 'object' && t.id) : [];
 }
 
+function snapshotOf(t, at) {
+  const snap = { version: t.version || 1, name: t.name, description: t.description || '', updatedAt: at || Date.now() };
+  for (const k of TEMPLATE_FIELDS) if (t[k] !== undefined) snap[k] = t[k];
+  return snap;
+}
+
+function stripTemplate(t) {
+  const out = { id: t.id, name: t.name, description: t.description || '', builtin: !!t.builtin, version: t.version || 1 };
+  for (const k of TEMPLATE_FIELDS) if (t[k] !== undefined) out[k] = t[k];
+  return out;
+}
+
 function listTemplates() {
-  const custom = readCustom().map(t => Object.assign({ builtin: false }, t));
+  const custom = readCustom().map(t => Object.assign({ builtin: false, version: t.version || 1 }, t));
   return BUILTIN_TEMPLATES.map(t => Object.assign({}, t)).concat(custom);
 }
 
@@ -106,14 +120,122 @@ function saveTemplate(p) {
     id = 'tpl-' + require('node:crypto').randomBytes(4).toString('hex');
   }
   const fields = sanitizeTemplateFields(p);
-  const record = Object.assign({
-    id, name, description: String(p.description || '').slice(0, 200), createdAt: Date.now(),
-  }, fields);
+  const now = Date.now();
+  const base = {
+    id, name, description: String(p.description || '').slice(0, 200), createdAt: now,
+  };
   const idx = custom.findIndex(t => t.id === id);
-  if (idx >= 0) custom[idx] = Object.assign({}, custom[idx], record, { updatedAt: Date.now() });
-  else custom.push(record);
+  let record;
+  if (idx >= 0) {
+    const prev = custom[idx];
+    const history = (Array.isArray(prev.history) ? prev.history.slice(-(MAX_HISTORY - 1)) : []);
+    history.push(snapshotOf(prev, now));
+    record = Object.assign({}, base, fields, {
+      createdAt: prev.createdAt || now, updatedAt: now,
+      version: (prev.version || 1) + 1, history,
+    });
+    custom[idx] = record;
+  } else {
+    record = Object.assign({}, base, fields, { version: 1, history: [] });
+    custom.push(record);
+  }
   STORE.writeJsonSync(TPL_FILE, custom);
   return record;
+}
+
+// 导出：默认只导出自定义模板（内置模板随代码分发）；includeBuiltin 可选
+function exportTemplates(opts) {
+  opts = opts || {};
+  const custom = readCustom().map(t => Object.assign({ builtin: false, version: t.version || 1 }, t));
+  const list = opts.includeBuiltin ? listTemplates() : custom;
+  return {
+    format: 'model-builder-synth-templates',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    templates: list.map(stripTemplate),
+  };
+}
+
+// 导入：接受 {templates:[...]} 或数组；忽略导入的 id 重新分配；
+// 同名（自定义）默认跳过，opts.overwrite=true 时覆盖并递增版本；内置模板名跳过。
+function importTemplates(data, opts) {
+  opts = opts || {};
+  let incoming = [];
+  if (Array.isArray(data)) incoming = data;
+  else if (data && Array.isArray(data.templates)) incoming = data.templates;
+  else throw new Error('导入格式无效：需要 templates 数组');
+  if (!incoming.length) throw new Error('导入内容为空');
+  if (incoming.length > MAX_TEMPLATES) throw new Error('导入模板数量过多（最多 ' + MAX_TEMPLATES + ' 个）');
+  const custom = readCustom();
+  const builtinNames = new Set(BUILTIN_TEMPLATES.map(t => t.name));
+  let created = 0, updated = 0, skipped = 0;
+  const errors = [];
+  incoming.forEach(function (raw, i) {
+    try {
+      if (!raw || typeof raw !== 'object') throw new Error('非对象');
+      const name = String(raw.name || '').trim().slice(0, 80);
+      if (!name) throw new Error('模板名称必填');
+      if (builtinNames.has(name)) { skipped++; return; }
+      const fields = sanitizeTemplateFields(raw);
+      const desc = String(raw.description || '').slice(0, 200);
+      const existing = custom.find(t => t.name === name);
+      if (existing && !opts.overwrite) { skipped++; return; }
+      const now = Date.now();
+      if (existing) {
+        const history = (Array.isArray(existing.history) ? existing.history.slice(-(MAX_HISTORY - 1)) : []);
+        history.push(snapshotOf(existing, now));
+        const next = Object.assign({ id: existing.id, name, description: desc, createdAt: existing.createdAt || now, updatedAt: now }, fields, {
+          version: (existing.version || 1) + 1, history,
+        });
+        custom[custom.indexOf(existing)] = next;
+        updated++;
+      } else {
+        if (custom.length >= MAX_TEMPLATES) { skipped++; errors.push('已达上限，跳过: ' + name); return; }
+        custom.push(Object.assign({
+          id: 'tpl-' + crypto.randomBytes(4).toString('hex'), name, description: desc, createdAt: now,
+        }, fields, { version: 1, history: [] }));
+        created++;
+      }
+    } catch (e) {
+      errors.push('第 ' + (i + 1) + ' 项：' + e.message);
+      skipped++;
+    }
+  });
+  STORE.writeJsonSync(TPL_FILE, custom);
+  return { created, updated, skipped, errors, total: listTemplates().length };
+}
+
+function templateHistory(id) {
+  if (!id) throw new Error('id 必填');
+  const t = listTemplates().find(x => x.id === id);
+  if (!t) throw new Error('模板不存在: ' + id);
+  return {
+    id: t.id, name: t.name, builtin: !!t.builtin,
+    current: snapshotOf(t, t.updatedAt || t.createdAt),
+    history: t.builtin ? [] : (Array.isArray(t.history) ? t.history.slice().reverse() : []),
+  };
+}
+
+function rollbackTemplate(id, version) {
+  if (!id) throw new Error('id 必填');
+  const custom = readCustom();
+  const idx = custom.findIndex(t => t.id === id);
+  if (idx < 0) throw new Error('模板不存在: ' + id);
+  const t = custom[idx];
+  const ver = Number(version);
+  const snap = (t.history || []).find(h => Number(h.version) === ver);
+  if (!snap) throw new Error('历史版本不存在: ' + version);
+  const fields = sanitizeTemplateFields(snap);
+  const now = Date.now();
+  const history = (t.history || []).slice(-(MAX_HISTORY - 1));
+  history.push(snapshotOf(t, now));
+  const next = Object.assign({}, t, fields, {
+    name: snap.name || t.name, description: snap.description || '', updatedAt: now,
+    version: (t.version || 1) + 1, history,
+  });
+  custom[idx] = next;
+  STORE.writeJsonSync(TPL_FILE, custom);
+  return next;
 }
 
 function deleteTemplate(id) {
@@ -145,5 +267,6 @@ function applyTemplate(templateId, p) {
 
 module.exports = {
   listTemplates, getTemplate, saveTemplate, deleteTemplate, applyTemplate,
+  exportTemplates, importTemplates, templateHistory, rollbackTemplate,
   BUILTIN_TEMPLATES, TEMPLATE_FIELDS, MODES, TARGET_KINDS,
 };

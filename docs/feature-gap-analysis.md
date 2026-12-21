@@ -182,4 +182,18 @@
 - **接口**：`GET /api/dataset-tools/templates`、`POST /api/dataset-tools/templates`（新建/更新）、`POST /api/dataset-tools/templates/delete`；`synthesize` 与 `synth-tasks` 支持 `templateId`，返回与任务记录中带 `templateId/templateName`。
 - **前端**：合成弹窗新增模板下拉（内置 + 自定义）、应用模板自动回填 mode/domain/count 等字段、另存为模板（prompt 输入名称）、删除自定义模板；套用后显示模板提示。
 - **测试**：新增 `tests/synth-templates.test.js` 8 项（内置模板、save 白名单/持久化、apply 显式优先/缺失抛错、更新删除保护；真实服务未鉴权 401、GET/POST/delete 模板、无名称/删内置 400、synthesize 引用缺失模板 fail-closed 500）；本机全量 379 passed, 0 failed（24 套件）；浏览器冒烟（模板下拉 4 项、套用 doc 模板字段联动、保存自定义模板、删除自定义模板、375px 无溢出、无 JS 错误）通过。
-- 剩余未做：模板导入/导出、模板版本化、团队共享模板库。
+- 剩余未做：团队共享模板库。
+
+### P1 数据治理（补充 v1.2：多数票仲裁 + 标注进度）
+- **模块**：`routes/dataset-review.js` 新增 `votes(rec,key)`（从 `marks` 汇总每位标注员的最新判定）、`arbitrationOf(rec,sample,minVotes)`（`minVotes` 默认 2，按票数给出 `approved/rejected/conflict/pending`）、`arbitration(id,samples,{minVotes})`（返回 `summary` 计数与需处理的 `items`）、`applyArbitration(id,samples,{minVotes})`（把多数票结果写入顶层 `items`，`by='仲裁'`、`note='多数票仲裁 a:b（minVotes=N）'`，幂等；争议/待补票项保持最近判定不变）、`progress(id,samples)`（按标注员统计 `reviewed/approved/rejected/pending/percent`，返回 `total` 与 `annotators`）。
+- **接口**：新增 `GET /api/model-training/datasets/review/arbitration?id=&minVotes=`、`POST /api/model-training/datasets/review/arbitration/apply`（`{id,minVotes}`）、`GET /api/model-training/datasets/review/progress?id=`（均需登录鉴权）。
+- **前端**：审核弹窗新增 `minVotes` 输入框（默认 2）、`多数票仲裁` / `应用多数票` / `标注进度` 三个按钮、`#reviewArbSummary` 汇总行与 `#reviewArbBox` 争议/待补票样本列表（显示各标注员投票）；新增 `.tag-red` 标签样式；打开审核弹窗时重置仲裁区显示。
+- **测试**：`tests/dataset-review.test.js` 增至 17 项（新增模块测试：多数票统计、apply 写入与幂等、争议/待补票保持、进度百分比；新增真实服务测试：仲裁接口、apply、progress、未鉴权 401）。
+- 剩余未做：标注任务分派（按人分配子集）、争议队列工作流（逐条复核后指派仲裁人）、跨数据集偏好合并、κ 加权/多分类版本。
+
+### P1 数据合成（补充 v1.1：模板导入/导出 + 版本化）
+- **模块**：`routes/synth-templates.js` 扩展：`saveTemplate` 更新时保留历史快照（`history` 最多 10 条）并递增 `version`；新增 `exportTemplates({includeBuiltin})`（输出 `{format:'model-builder-synth-templates', version:1, exportedAt, templates:[...]}`，默认仅自定义模板，`includeBuiltin` 时含内置）、`importTemplates(data,{overwrite})`（接受数组或 `{templates}`；忽略导入 id 重新分配；同名自定义默认跳过、`overwrite=true` 覆盖并递增版本；内置模板同名跳过；非法项记入 `errors` 并计数 `skipped`；返回 `{created,updated,skipped,errors,total}`）、`templateHistory(id)`（当前快照 + 倒序历史，内置模板 history 为空）、`rollbackTemplate(id,version)`（恢复历史快照并生成新版本，同时把当前版本压入 history）。
+- **接口**：`routes/dataset-tools-router.js` 新增 `GET /api/dataset-tools/templates/export?includeBuiltin=1`、`POST /api/dataset-tools/templates/import`（`{export:<payload>, overwrite}` 或直接 `{templates:[...]}`）、`GET /api/dataset-tools/templates/history?id=`、`POST /api/dataset-tools/templates/rollback`（`{id,version}`）；错误返回 400。
+- **前端**：合成弹窗模板行新增「导出」「导入」「版本历史」按钮（导入用隐藏 file input 选择 JSON，确认后覆盖/跳过）；模板历史区显示当前版本与历史版本列表及回滚按钮。
+- **测试**：`tests/synth-templates.test.js` 增至 11 项（新增模块测试：版本递增与 history、rollback 生成新版本、非法历史版本 400、导出 format/字段白名单、导入新建/跳过/覆盖/内置名跳过/非法项错误；新增真实服务测试：导出、导入、历史、回滚、未鉴权 401）；本机全量 388 passed, 0 failed（24 套件）；浏览器冒烟（审核弹窗多数票仲裁 3 条→多数通过 1/争议 1/待补票 1、应用仲裁、进度「甲 3/3（100%）· 乙 2/3（67%）」；模板 v2→历史显示 v1→回滚后 v3 且历史含 v2/v1、导出 1 个模板、导入 1 个模板可见；375px 页面宽度 375 无横向滚动；无 JS 错误；清理测试数据）通过。
+- 剩余未做：团队共享模板库。

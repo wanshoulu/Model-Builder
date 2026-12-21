@@ -2631,6 +2631,40 @@ async function handleModelTrainingRequest(req, res) {
     const r = DR.decideMany(p.id, samples, p.indices || [], p.status, p.note, p.annotator);
     return sendJson(res, 200, { ok: true, review: r });
   }
+  // ── 多数票仲裁 / 标注进度 ──
+  if (pathname === '/api/model-training/datasets/review/arbitration' && req.method === 'GET') {
+    const qu = new URL(req.url, 'http://localhost');
+    const id = qu.searchParams.get('id');
+    if (!isSafeId(id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    const a = DR.arbitration(id, samples, { minVotes: qu.searchParams.get('minVotes') || 2 });
+    return sendJson(res, 200, { ok: true, dataset: { id: ds.id, name: ds.name, kind: ds.kind, count: ds.count }, arbitration: a });
+  }
+  if (pathname === '/api/model-training/datasets/review/arbitration/apply' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    if (!isSafeId(p.id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === p.id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(p.id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    const r = DR.applyArbitration(p.id, samples, { minVotes: p.minVotes != null ? p.minVotes : 2 });
+    return sendJson(res, 200, { ok: true, result: r });
+  }
+  if (pathname === '/api/model-training/datasets/review/progress' && req.method === 'GET') {
+    const qu = new URL(req.url, 'http://localhost');
+    const id = qu.searchParams.get('id');
+    if (!isSafeId(id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    return sendJson(res, 200, { ok: true, progress: DR.progress(id, samples) });
+  }
   // ── 偏好比较对标注（A / B / tie） ──
   if (pathname === '/api/model-training/datasets/preference' && req.method === 'GET') {
     const qu = new URL(req.url, 'http://localhost');

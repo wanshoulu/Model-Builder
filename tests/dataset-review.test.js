@@ -218,6 +218,49 @@ function request(port, method, p, opts) {
     }
   });
 
+  await check('多数票仲裁与标注进度：minVotes / conflict / applyArbitration 幂等', async function () {
+    const as = [
+      { instruction: 'a1', output: 'x' }, { instruction: 'a2', output: 'x' },
+      { instruction: 'a3', output: 'x' }, { instruction: 'a4', output: 'x' },
+    ];
+    const aid = dsId + '-arb';
+    try {
+      DR.decide(aid, as, 0, 'approved', '', '甲');
+      DR.decide(aid, as, 0, 'approved', '', '乙');
+      DR.decide(aid, as, 1, 'rejected', '', '甲');
+      DR.decide(aid, as, 1, 'rejected', '', '乙');
+      DR.decide(aid, as, 1, 'approved', '', '丙');
+      DR.decide(aid, as, 2, 'approved', '', '甲');
+      DR.decide(aid, as, 2, 'rejected', '', '乙');
+      DR.decide(aid, as, 3, 'approved', '', '甲');
+      const a = DR.arbitration(aid, as, { minVotes: 2 });
+      assert.strictEqual(a.summary.approved, 1);
+      assert.strictEqual(a.summary.rejected, 1);
+      assert.strictEqual(a.summary.conflict, 1);
+      assert.strictEqual(a.summary.pending, 1);
+      assert.strictEqual(a.items.length, 2);
+      const ap = DR.applyArbitration(aid, as, { minVotes: 2 });
+      assert.strictEqual(ap.changed, 2);
+      const rec = DR.loadReview(aid);
+      assert.strictEqual(rec.items[DR.sampleKey(as[0])].status, 'approved');
+      assert.strictEqual(rec.items[DR.sampleKey(as[0])].by, '仲裁');
+      assert.strictEqual(rec.items[DR.sampleKey(as[1])].status, 'rejected');
+      // 争议样本保持最近判定
+      assert.strictEqual(rec.items[DR.sampleKey(as[2])].status, 'rejected');
+      // 幂等
+      assert.strictEqual(DR.applyArbitration(aid, as, { minVotes: 2 }).changed, 0);
+      const p = DR.progress(aid, as);
+      assert.strictEqual(p.total, 4);
+      assert.strictEqual(p.annotators.find(function (r) { return r.annotator === '甲'; }).reviewed, 4);
+      assert.strictEqual(p.annotators.find(function (r) { return r.annotator === '甲'; }).percent, 100);
+      const bing = p.annotators.find(function (r) { return r.annotator === '丙'; });
+      assert.strictEqual(bing.reviewed, 1);
+      assert.strictEqual(bing.percent, 25);
+    } finally {
+      DR.removeReviews(aid);
+    }
+  });
+
   await check('错误处理：非法 id / 索引越界 / 非法状态', async function () {
     assert.throws(function () { DR.loadReview('../x'); }, function (e) { return e.status === 400; });
     assert.throws(function () { DR.decide(dsId, samples, 99, 'approved', ''); }, function (e) { return e.status === 400; });
@@ -352,6 +395,33 @@ function request(port, method, p, opts) {
       const pid2 = JSON.parse(pr2.body).dataset.id;
       const ex2 = await api('POST', '/api/model-training/datasets/preference/export', { id: pid2 });
       assert.strictEqual(ex2.status, 400);
+    });
+
+    await check('真实服务：多数票仲裁接口与进度接口', async function () {
+      const ar = await api('POST', '/api/model-training/datasets', { name: '仲裁测试_' + stamp, kind: 'sft', samples: [
+        { instruction: 'z1', output: 'o1' }, { instruction: 'z2', output: 'o2' },
+      ] });
+      assert.strictEqual(ar.status, 200, ar.body);
+      const aid = JSON.parse(ar.body).dataset.id;
+      await api('POST', '/api/model-training/datasets/review/decide', { id: aid, index: 0, status: 'approved', annotator: '甲' });
+      await api('POST', '/api/model-training/datasets/review/decide', { id: aid, index: 0, status: 'approved', annotator: '乙' });
+      await api('POST', '/api/model-training/datasets/review/decide', { id: aid, index: 1, status: 'approved', annotator: '甲' });
+      await api('POST', '/api/model-training/datasets/review/decide', { id: aid, index: 1, status: 'rejected', annotator: '乙' });
+      const g = await api('GET', '/api/model-training/datasets/review/arbitration?id=' + aid + '&minVotes=2');
+      assert.strictEqual(g.status, 200, g.body);
+      const ga = JSON.parse(g.body).arbitration;
+      assert.strictEqual(ga.summary.approved, 1);
+      assert.strictEqual(ga.summary.conflict, 1);
+      const ap = await api('POST', '/api/model-training/datasets/review/arbitration/apply', { id: aid, minVotes: 2 });
+      assert.strictEqual(ap.status, 200, ap.body);
+      assert.strictEqual(JSON.parse(ap.body).result.changed, 1);
+      const pr = await api('GET', '/api/model-training/datasets/review/progress?id=' + aid);
+      assert.strictEqual(pr.status, 200, pr.body);
+      const pj = JSON.parse(pr.body).progress;
+      assert.strictEqual(pj.total, 2);
+      assert.strictEqual(pj.annotators.length, 2);
+      // 未鉴权
+      assert.strictEqual((await request(port, 'GET', '/api/model-training/datasets/review/arbitration?id=' + aid)).status, 401);
     });
 
     await check('无通过样本时 export → 400；删除数据集联动清理审核记录', async function () {

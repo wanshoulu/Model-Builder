@@ -354,6 +354,44 @@ async function handleDatasetToolsRequest(req, res) {
       return sendJson(res, 400, { ok: false, error: e.message });
     }
   }
+  if (pathname === '/api/dataset-tools/templates/export' && req.method === 'GET') {
+    try {
+      const includeBuiltin = u.searchParams.get('includeBuiltin') === '1';
+      return sendJson(res, 200, { ok: true, export: synthTemplates.exportTemplates({ includeBuiltin }) });
+    } catch (e) {
+      return sendJson(res, 500, { ok: false, error: e.message });
+    }
+  }
+  if (pathname === '/api/dataset-tools/templates/import' && req.method === 'POST') {
+    const body = await parseRequestBody(req, 2 * 1024 * 1024);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const data = body.data || {};
+    try {
+      const payload = data.export !== undefined ? data.export : data;
+      const result = synthTemplates.importTemplates(payload, { overwrite: !!data.overwrite });
+      return sendJson(res, 200, { ok: true, result });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
+  }
+  if (pathname === '/api/dataset-tools/templates/history' && req.method === 'GET') {
+    try {
+      return sendJson(res, 200, { ok: true, template: synthTemplates.templateHistory(u.searchParams.get('id')) });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
+  }
+  if (pathname === '/api/dataset-tools/templates/rollback' && req.method === 'POST') {
+    const body = await parseRequestBody(req, 1024 * 1024);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    try {
+      const template = synthTemplates.rollbackTemplate(p.id, p.version);
+      return sendJson(res, 200, { ok: true, template });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
+  }
 
   // ── 合成任务历史（持久化：服务重启后可查、可回读结果重新注册）──
   if (pathname === '/api/dataset-tools/synth-tasks' && req.method === 'GET') {

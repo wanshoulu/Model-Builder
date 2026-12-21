@@ -392,10 +392,123 @@ function removeReviews(id) {
   try { fs.unlinkSync(reviewFile(id)); } catch (e) {}
 }
 
+// ── 多数票仲裁 / 争议队列 / 标注进度 ──
+
+/** 汇总某样本在所有标注员处的 approved/rejected 票数 */
+function votes(rec, key) {
+  const out = { approved: 0, rejected: 0, annotators: [] };
+  Object.keys(rec.marks || {}).forEach(function (who) {
+    const m = rec.marks[who] && rec.marks[who][key];
+    if (!m || (m.status !== 'approved' && m.status !== 'rejected')) return;
+    out[m.status]++;
+    out.annotators.push({ who: who, status: m.status, note: m.note || '', at: m.at || 0 });
+  });
+  return out;
+}
+
+function arbitrationOf(rec, sample) {
+  const key = sampleKey(sample);
+  const v = votes(rec, key);
+  const n = v.approved + v.rejected;
+  const minVotes = Math.max(1, Math.min(Number(rec._minVotes) || 2, 9));
+  let result = 'pending';
+  if (n >= minVotes) {
+    if (v.approved > v.rejected) result = 'approved';
+    else if (v.rejected > v.approved) result = 'rejected';
+    else result = 'conflict';
+  }
+  return { key: key, votes: v, n: n, minVotes: minVotes, result: result };
+}
+
+/**
+ * 多数票仲裁视图：按 minVotes（默认 2）汇总每个样本的票数。
+ * 返回 summary（consensus/conflict/pending）与争议/待补票样本列表。
+ */
+function arbitration(id, samples, opts) {
+  if (!isSafeId(id)) throw httpError(400, '非法数据集 id');
+  opts = opts || {};
+  const rec = loadReview(id);
+  rec._minVotes = opts.minVotes != null ? opts.minVotes : 2;
+  const list = Array.isArray(samples) ? samples : [];
+  const items = [];
+  const summary = { total: list.length, approved: 0, rejected: 0, conflict: 0, pending: 0 };
+  list.forEach(function (sample, index) {
+    const a = arbitrationOf(rec, sample);
+    summary[a.result]++;
+    if (a.result === 'conflict' || a.result === 'pending') {
+      items.push({
+        index: index, key: a.key, sample: sample, result: a.result,
+        approved: a.votes.approved, rejected: a.votes.rejected,
+        votes: a.votes.annotators,
+      });
+    }
+  });
+  return { id: id, minVotes: Math.max(1, Math.min(Number(opts.minVotes) || 2, 9)), summary: summary, items: items };
+}
+
+/**
+ * 应用多数票：对票数达到 minVotes 且多数明确的样本写入 items（by='仲裁'）。
+ * 平票/票数不足的样本保持原状（进入争议队列人工裁决）。
+ */
+function applyArbitration(id, samples, opts) {
+  if (!isSafeId(id)) throw httpError(400, '非法数据集 id');
+  opts = opts || {};
+  const rec = loadReview(id);
+  rec._minVotes = opts.minVotes != null ? opts.minVotes : 2;
+  const list = Array.isArray(samples) ? samples : [];
+  const now = Date.now();
+  let changed = 0;
+  const resolved = [];
+  list.forEach(function (sample, index) {
+    const a = arbitrationOf(rec, sample);
+    if (a.result !== 'approved' && a.result !== 'rejected') return;
+    const prev = rec.items[a.key];
+    if (prev && prev.status === a.result && prev.by === '仲裁') return;
+    rec.items[a.key] = {
+      status: a.result,
+      note: '多数票仲裁 ' + a.votes.approved + ':' + a.votes.rejected + '（minVotes=' + a.minVotes + '）',
+      at: now,
+      by: '仲裁',
+    };
+    changed++;
+    resolved.push({ index: index, key: a.key, status: a.result });
+  });
+  if (changed) saveReview(rec);
+  return { id: id, changed: changed, resolved: resolved, counts: counts(list, rec) };
+}
+
+/** 标注进度看板：按标注员统计已判定/待审数量与覆盖率，外加整体仲裁概况 */
+function progress(id, samples) {
+  if (!isSafeId(id)) throw httpError(400, '非法数据集 id');
+  const rec = loadReview(id);
+  const list = Array.isArray(samples) ? samples : [];
+  const total = list.length;
+  const keys = list.map(sampleKey);
+  const rows = listAnnotators(rec).map(function (who) {
+    const bucket = rec.marks[who] || {};
+    let approved = 0, rejected = 0;
+    keys.forEach(function (k) {
+      const m = bucket[k];
+      if (!m) return;
+      if (m.status === 'approved') approved++;
+      else if (m.status === 'rejected') rejected++;
+    });
+    const reviewed = approved + rejected;
+    return {
+      annotator: who, total: total, approved: approved, rejected: rejected,
+      pending: total - reviewed, reviewed: reviewed,
+      percent: total ? Math.round((reviewed / total) * 100) : 0,
+    };
+  });
+  const overall = counts(list, rec);
+  return { id: id, total: total, annotators: rows, overall: overall };
+}
+
 module.exports = {
   REVIEWS_DIR, STATUSES, CHOICES, MAX_NOTE, MAX_ANNOTATOR, DEFAULT_ANNOTATOR, sampleKey,
   cleanAnnotator, loadReview, saveReview, counts, listReview, decide, decideMany,
   approvedSamples, rejectedSamples, removeReviews,
   listAnnotators, kappa,
   prefCounts, listPreference, decidePreference, preferenceSamples, prefSides, isPreferenceSample,
+  votes, arbitration, applyArbitration, progress,
 };

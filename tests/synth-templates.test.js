@@ -108,6 +108,70 @@ function request(port, method, p, opts) {
     assert.strictEqual(TPL.getTemplate(customId), null);
   });
 
+  await check('版本化：更新递增 version 并保留 history；rollback 回到旧版本', async function () {
+    const t1 = TPL.saveTemplate({ name: '版本模板', mode: 'persona', domain: 'v1', count: 10 });
+    assert.strictEqual(t1.version, 1);
+    const t2 = TPL.saveTemplate({ id: t1.id, name: '版本模板', mode: 'doc', domain: 'v2', count: 20 });
+    assert.strictEqual(t2.version, 2);
+    assert.strictEqual(t2.history.length, 1);
+    assert.strictEqual(t2.history[0].version, 1);
+    assert.strictEqual(t2.history[0].mode, 'persona');
+    const h = TPL.templateHistory(t1.id);
+    assert.strictEqual(h.current.version, 2);
+    assert.strictEqual(h.current.mode, 'doc');
+    assert.strictEqual(h.history.length, 1);
+    assert.strictEqual(h.history[0].version, 1);
+    const rb = TPL.rollbackTemplate(t1.id, 1);
+    assert.strictEqual(rb.version, 3);
+    assert.strictEqual(rb.mode, 'persona');
+    assert.strictEqual(rb.count, 10);
+    assert.strictEqual(rb.history.length, 2);
+    assert.throws(function () { TPL.rollbackTemplate(t1.id, 99); }, /历史版本不存在/);
+    assert.throws(function () { TPL.templateHistory('tpl-nope'); }, /模板不存在/);
+    TPL.deleteTemplate(t1.id);
+  });
+
+  await check('导入/导出：format、白名单、同名跳过/覆盖、内置名跳过', async function () {
+    const a = TPL.saveTemplate({ name: '导出模板A', mode: 'doc', domain: 'd', count: 15 });
+    const exp = TPL.exportTemplates();
+    assert.strictEqual(exp.format, 'model-builder-synth-templates');
+    assert.strictEqual(exp.version, 1);
+    assert.ok(Array.isArray(exp.templates));
+    const found = exp.templates.find(t => t.name === '导出模板A');
+    assert.ok(found);
+    assert.strictEqual(found.builtin, false);
+    assert.strictEqual(found.id, a.id);
+    const expAll = TPL.exportTemplates({ includeBuiltin: true });
+    assert.ok(expAll.templates.some(t => t.builtin));
+    const res1 = TPL.importTemplates({ templates: [
+      { name: '导入模板B', mode: 'persona', domain: 'x', count: 12, apiKey: 'sk-bad' },
+      { name: '导出模板A', mode: 'doc', domain: 'new', count: 99 },
+      { name: '客服问答·标准 SFT', mode: 'persona' },
+      { name: '', mode: 'doc' },
+    ] });
+    assert.strictEqual(res1.created, 1);
+    assert.strictEqual(res1.updated, 0);
+    assert.strictEqual(res1.skipped, 3);
+    assert.ok(res1.errors.length >= 1);
+    const imported = TPL.listTemplates().find(t => t.name === '导入模板B');
+    assert.ok(imported && /^tpl-/.test(imported.id) && imported.id !== a.id);
+    assert.strictEqual(imported.apiKey, undefined);
+    assert.strictEqual(TPL.getTemplate(a.id).count, 15);
+    const res2 = TPL.importTemplates({ templates: [
+      { name: '导出模板A', mode: 'persona', domain: 'new', count: 99 },
+    ] }, { overwrite: true });
+    assert.strictEqual(res2.updated, 1);
+    const ov = TPL.getTemplate(a.id);
+    assert.strictEqual(ov.mode, 'persona');
+    assert.strictEqual(ov.count, 99);
+    assert.strictEqual(ov.version, 2);
+    assert.strictEqual(ov.history.length, 1);
+    assert.throws(function () { TPL.importTemplates({ nope: true }); }, /导入格式无效/);
+    assert.throws(function () { TPL.importTemplates({ templates: [] }); }, /导入内容为空/);
+    TPL.deleteTemplate(a.id);
+    TPL.deleteTemplate(imported.id);
+  });
+
   console.log('\n=== 真实服务测试 ===');
   const TOKEN = 'tpl-token-' + Math.floor(Math.random() * 1e9);
   const port = 5400 + Math.floor(Math.random() * 300);
@@ -170,6 +234,40 @@ function request(port, method, p, opts) {
       });
       assert.strictEqual(r.status, 500, r.body);
       assert.ok(/模板不存在/.test(r.body), r.body);
+    });
+
+    await check('真实服务：模板导出 / 导入 / 历史 / 回滚', async function () {
+      let r = await api('POST', '/api/dataset-tools/templates', { name: '服务模板X', mode: 'doc', domain: 'd', count: 10 });
+      assert.strictEqual(r.status, 200, r.body);
+      const tid = JSON.parse(r.body).template.id;
+      r = await api('POST', '/api/dataset-tools/templates', { id: tid, name: '服务模板X', mode: 'persona', domain: 'd2', count: 20 });
+      assert.strictEqual(r.status, 200, r.body);
+      assert.strictEqual(JSON.parse(r.body).template.version, 2);
+      r = await api('GET', '/api/dataset-tools/templates/export');
+      assert.strictEqual(r.status, 200, r.body);
+      const exp = JSON.parse(r.body).export;
+      assert.strictEqual(exp.format, 'model-builder-synth-templates');
+      assert.ok(exp.templates.some(t => t.id === tid));
+      r = await api('POST', '/api/dataset-tools/templates/import', { export: { templates: [
+        { name: '导入服务模板Y', mode: 'doc', domain: 'y', count: 5 },
+      ] } });
+      assert.strictEqual(r.status, 200, r.body);
+      assert.strictEqual(JSON.parse(r.body).result.created, 1);
+      const yid = TPL.listTemplates().find(t => t.name === '导入服务模板Y').id;
+      r = await api('GET', '/api/dataset-tools/templates/history?id=' + tid);
+      assert.strictEqual(r.status, 200, r.body);
+      assert.strictEqual(JSON.parse(r.body).template.history.length, 1);
+      r = await api('POST', '/api/dataset-tools/templates/rollback', { id: tid, version: 1 });
+      assert.strictEqual(r.status, 200, r.body);
+      assert.strictEqual(JSON.parse(r.body).template.mode, 'doc');
+      r = await api('POST', '/api/dataset-tools/templates/rollback', { id: tid, version: 99 });
+      assert.strictEqual(r.status, 400);
+      r = await api('GET', '/api/dataset-tools/templates/history?id=tpl-nope');
+      assert.strictEqual(r.status, 400);
+      r = await request(port, 'GET', '/api/dataset-tools/templates/export');
+      assert.strictEqual(r.status, 401);
+      await api('POST', '/api/dataset-tools/templates/delete', { id: tid });
+      await api('POST', '/api/dataset-tools/templates/delete', { id: yid });
     });
   } finally {
     try { child.kill(); } catch (e) {}
