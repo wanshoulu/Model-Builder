@@ -27,17 +27,27 @@ function hashToken(raw) {
 }
 
 function publicRecord(t) {
-  return { id: t.id, name: t.name, role: t.role, prefix: t.prefix, createdAt: t.createdAt, lastUsedAt: t.lastUsedAt || 0 };
+  const expiresAt = Number(t.expiresAt) || 0;
+  return {
+    id: t.id, name: t.name, role: t.role, prefix: t.prefix, createdAt: t.createdAt,
+    lastUsedAt: t.lastUsedAt || 0, expiresAt: expiresAt, expired: !!(expiresAt && expiresAt <= Date.now()),
+  };
 }
 
 function listTokens() {
   return load().map(publicRecord);
 }
 
-function createToken(name, role) {
+function createToken(name, role, expiresInDays) {
   const n = String(name || '').trim();
   if (!n || n.length > 60) return { error: '令牌名称必填且不超过 60 字' };
   const r = ROLES.includes(role) ? role : 'member';
+  let days = 0;
+  if (expiresInDays != null && expiresInDays !== '' && expiresInDays !== 0 && expiresInDays !== '0') {
+    days = Number(expiresInDays);
+    if (!Number.isFinite(days) || days < 1 || days > 3650) return { error: '有效期需为 1–3650 天（0 表示永不过期）' };
+    days = Math.floor(days);
+  }
   const raw = 'mb_' + crypto.randomBytes(24).toString('hex');
   const rec = {
     id: 'tk_' + crypto.randomBytes(6).toString('hex'),
@@ -47,6 +57,7 @@ function createToken(name, role) {
     prefix: raw.slice(0, 10),
     createdAt: Date.now(),
     lastUsedAt: 0,
+    expiresAt: days ? Date.now() + days * 86400000 : 0,
   };
   const list = load();
   if (list.length >= MAX_TOKENS) return { error: '令牌数量已达上限（' + MAX_TOKENS + '）' };
@@ -70,6 +81,7 @@ function verifyToken(raw) {
   const list = load();
   const hit = list.find(t => t.hash === h);
   if (!hit) return null;
+  if (hit.expiresAt && Number(hit.expiresAt) <= Date.now()) return null;
   if (!hit.lastUsedAt || Date.now() - hit.lastUsedAt > 60000) {
     try {
       hit.lastUsedAt = Date.now();

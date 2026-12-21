@@ -74,6 +74,24 @@ function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
     assert.strictEqual(r.record.role, 'member');
     assert.ok(TOKENS.createToken('', 'member').error);
   });
+  await check('令牌有效期：expiresInDays 写入 expiresAt，过期后拒绝', async function () {
+    const r = TOKENS.createToken('exp', 'member', 30);
+    assert.ok(r.record.expiresAt > Date.now());
+    assert.strictEqual(r.record.expired, false);
+    assert.ok(TOKENS.verifyToken(r.token));
+    const list = JSON.parse(fs.readFileSync(TOKENS.TOKENS_FILE, 'utf8'));
+    const rec = list.find(t => t.id === r.record.id);
+    rec.expiresAt = Date.now() - 1000;
+    fs.writeFileSync(TOKENS.TOKENS_FILE, JSON.stringify(list));
+    assert.strictEqual(TOKENS.verifyToken(r.token), null);
+    const pub = TOKENS.listTokens().find(t => t.id === r.record.id);
+    assert.strictEqual(pub.expired, true);
+    assert.ok(TOKENS.createToken('bad', 'member', -1).error);
+    assert.ok(TOKENS.createToken('bad2', 'member', 9999).error);
+    const never = TOKENS.createToken('never', 'member', 0);
+    assert.strictEqual(never.record.expiresAt, 0);
+    assert.ok(TOKENS.verifyToken(never.token));
+  });
 
   console.log('=== 2. 真实服务：令牌角色边界 ===');
   const port = 4000 + Math.floor(Math.random() * 300);

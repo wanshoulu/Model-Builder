@@ -2104,7 +2104,7 @@ async function handleModelTrainingRequest(req, res) {
     const body = await parseRequestBody(req);
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
     const p = body.data || {};
-    const r = TOKENS.createToken(p.name, p.role);
+    const r = TOKENS.createToken(p.name, p.role, p.expiresInDays);
     if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
     return sendJson(res, 200, { ok: true, token: r.token, record: r.record });
   }

@@ -132,13 +132,13 @@
 - 剩余未做：数据集版本快照/回滚与 diff、embedding 语义去重、人工审核/偏好标注队列、合成模板。
 
 ### P1 协作与安全（补充 v1：个人 API 令牌 + 角色）
-- **个人令牌**：新增 `routes/tokens.js`（`data/model-training/tokens.json`，原子写，最多 200 个）。明文 `mb_<48hex>` 只在创建时返回一次，落盘只存 SHA-256 与 10 位前缀；`verifyToken` 校验并节流更新 `lastUsedAt`；支持吊销。角色 `admin`（全部）/ `member`（可读写训练、数据、评估，不能改 `servers`/`settings`/`tokens`）/ `viewer`（只读）。
+- **个人令牌**：新增 `routes/tokens.js`（`data/model-training/tokens.json`，原子写，最多 200 个）。明文 `mb_<48hex>` 只在创建时返回一次，落盘只存 SHA-256 与 10 位前缀；`verifyToken` 校验并节流更新 `lastUsedAt`；支持吊销与有效期（`createToken(name, role, expiresInDays)`，1–3650 天，0/缺省永不过期，过期后 `verifyToken` 返回 null，`publicRecord` 暴露 `expiresAt/expired`）。角色 `admin`（全部）/ `member`（可读写训练、数据、评估，不能改 `servers`/`settings`/`tokens`）/ `viewer`（只读）。
 - **鉴权网关**：`server.js` 先校验平台主令牌（`.env` 的 `MT_TOKEN`/`MT_PASSWORD` 登录 cookie，视为 admin），否则尝试个人令牌；通过后设置 `req.authActor`/`req.authRole`。非 admin 角色做写方法约束与路径约束（`viewer` 写操作 403，`member` 改 `servers`/`settings` 与令牌管理 403，令牌管理仅 admin）。写操作审计 `actor` 记录为 `token:<名称>`。
-- **接口**：`GET /api/model-training/tokens`、`POST /api/model-training/tokens`（`{name,role}`，返回一次性明文）、`POST /api/model-training/tokens/delete`（`{id}`，仅 admin 角色可调用）。
-- **前端**：顶栏「令牌」入口（新增 `i-key` 图标）打开 `#tokensModal`：生成（名称+角色）、一次性明文展示与复制、列表（名称/角色/前缀/创建/最近使用）与吊销。
+- **接口**：`GET /api/model-training/tokens`、`POST /api/model-training/tokens`（`{name,role,expiresInDays?}`，返回一次性明文与 `expiresAt`）、`POST /api/model-training/tokens/delete`（`{id}`，仅 admin 角色可调用）。
+- **前端**：顶栏「令牌」入口（新增 `i-key` 图标）打开 `#tokensModal`：生成（名称+角色+有效期：永不过期/7/30/90/365 天）、一次性明文展示与复制、列表（名称/角色/前缀/创建/最近使用/有效期含已过期标记）与吊销。
 - **部署模板**：新增 `docs/deploy-templates.md`（nginx / Caddy HTTPS 反代、systemd 备份与恢复命令）。
 - **测试**：新增 `tests/tokens.test.js` 10 项（模块创建/校验/吊销；真实服务下 viewer/member/admin 令牌权限边界、吊销后 401、审计记录 `token:ci`、主令牌不受限）；本机全量见下方。
-- 剩余未做：多用户账号（独立用户名/密码/角色）、2FA/SSO、按用户配额、令牌过期策略。
+- 剩余未做：多用户账号（独立用户名/密码/角色）、2FA/SSO、按用户配额。
 
 ### P1 超参扫描（已完成 v1：Sweep）
 - **模块**：新增 `routes/sweep.js`（无新依赖，`data/model-training/sweeps/<id>.json`）。参数空间用文本声明：每行 `key=v1,v2,...` 或 `key=min:max:steps`（支持 `#` 注释），可扫描 `learningRate / epochs / loraRank / batchSize / gradAccum / cutoffLen / weightDecay / warmupRatio / loraDropout / loraAlpha / rlcdSteps / rlcdLr / rlcdGroupSize`，范围与主任务后端硬校验一致（最多 8 维、每维最多 16 值、单次最多 24 run）。
