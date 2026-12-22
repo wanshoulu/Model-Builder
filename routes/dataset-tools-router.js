@@ -306,7 +306,7 @@ async function handleDatasetToolsRequest(req, res) {
             dedupStrategy: p.dedupStrategy === 'merge' ? 'merge' : 'drop',
             llmJudge: !!p.llmJudge,
             embeddingDedup: !!p.embeddingDedup,
-            embeddingBackend: p.embeddingDedup ? (p.embeddingBackend === 'remote' ? 'remote' : 'cloud') : null,
+            embeddingBackend: p.embeddingDedup ? (['remote', 'local'].includes(p.embeddingBackend) ? p.embeddingBackend : 'cloud') : null,
             embeddingModel: p.embeddingDedup ? (p.embeddingModel || null) : null,
             embeddingThreshold: p.embeddingDedup ? (p.embeddingThreshold != null ? Number(p.embeddingThreshold) : null) : null,
           },

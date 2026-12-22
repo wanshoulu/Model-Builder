@@ -8,10 +8,11 @@
  */
 'use strict';
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const assert = require('node:assert');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const ED = require('../routes/embedding-dedup');
 const DT = require('../routes/dataset-tools');
 
@@ -110,6 +111,79 @@ function fakeVec(t) {
     assert.strictEqual(fn.config.maxSamples, 50);
   });
 
+  await check('embedderFromParams：local 后端参数透传与默认超时', async function () {
+    const fn = ED.embedderFromParams({
+      embeddingDedup: true, embeddingBackend: 'local', embeddingModel: 'D:/models/bge-small-zh',
+      embeddingPythonBin: 'D:/py/python.exe', embeddingDevice: 'cpu', embeddingPooling: 'cls', embeddingThreshold: 0.85,
+    });
+    assert.strictEqual(fn.config.backend, 'local');
+    assert.strictEqual(fn.config.model, 'D:/models/bge-small-zh');
+    assert.strictEqual(fn.config.pythonBin, 'D:/py/python.exe');
+    assert.strictEqual(fn.config.device, 'cpu');
+    assert.strictEqual(fn.config.pooling, 'cls');
+    assert.strictEqual(fn.config.threshold, 0.85);
+    assert.strictEqual(fn.config.timeoutMs, 300000);
+    // 未知后端回退 cloud（与旧行为一致）
+    const fn2 = ED.embedderFromParams({ embeddingDedup: true, embeddingBackend: 'weird' });
+    assert.strictEqual(fn2.config.backend, 'cloud');
+  });
+
+  // ── 本地 Python 子进程后端：用临时假脚本验证 spawn 管道、去重与失败脱敏 ──
+  function findPython() {
+    const cands = [process.env.MT_TEST_PYTHON, process.platform === 'win32' ? 'python' : 'python3'].filter(Boolean);
+    for (const c of cands) {
+      try {
+        const r = spawnSync(c, ['--version'], { timeout: 15000 });
+        if (r.status === 0) return c;
+      } catch (e) { /* 试下一个 */ }
+    }
+    return cands[0];
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'emb-local-'));
+  const fakePy = path.join(tmpDir, 'fake_embed.py');
+  const failPy = path.join(tmpDir, 'fail_embed.py');
+  fs.writeFileSync(fakePy, [
+    'import sys, json',
+    'req = json.load(sys.stdin)',
+    'texts = req.get("texts") or []',
+    'out = []',
+    'for t in texts:',
+    '    if "余额" in t or "账户" in t or "多少钱" in t:',
+    '        out.append([1.0, 0.0, 0.0])',
+    '    elif "天气" in t:',
+    '        out.append([0.0, 1.0, 0.0])',
+    '    else:',
+    '        out.append([0.0, 0.0, 1.0])',
+    'sys.stdout.write(json.dumps({"vectors": out, "dim": 3, "backend": "fake", "model": req.get("model"), "pooling": "mean", "device": "cpu"}))',
+  ].join('\n'), 'utf8');
+  fs.writeFileSync(failPy, [
+    'import sys',
+    'sys.stderr.write("key=sk-secret123456789 boom\\n")',
+    'sys.exit(3)',
+  ].join('\n'), 'utf8');
+  const pyBin = findPython();
+
+  await check('local 后端：子进程向量化 + 去重 + 失败 fail-open 且脱敏', async function () {
+    const embedder = ED.createEmbedder({ backend: 'local', model: 'fake-model', pythonBin: pyBin, script: fakePy, threshold: 0.9 });
+    const r = await ED.embeddingDedupAsync(samples, { embedder, threshold: 0.9 });
+    assert.strictEqual(r.report.failed, false, r.report.error || '');
+    assert.strictEqual(r.report.backend, 'local');
+    assert.strictEqual(r.report.removed, 1);
+    assert.strictEqual(r.samples.length, 2);
+    // 失败脚本：样本保留、report.failed=true、错误脱敏且带退出码
+    const bad = ED.createEmbedder({ backend: 'local', model: 'fake-model', pythonBin: pyBin, script: failPy });
+    const r2 = await ED.embeddingDedupAsync(samples, { embedder: bad });
+    assert.strictEqual(r2.report.failed, true);
+    assert.strictEqual(r2.samples.length, 3);
+    assert.ok(!/sk-secret123456789/.test(r2.report.error), r2.report.error);
+    assert.ok(/\*\*\*/.test(r2.report.error), r2.report.error);
+    assert.ok(/exit 3/.test(r2.report.error), r2.report.error);
+    // 缺少 model 参数：直接报错
+    let threw = '';
+    try { await ED.createEmbedder({ backend: 'local', pythonBin: pyBin, script: fakePy })(['x']); } catch (e) { threw = e.message; }
+    assert.ok(/model/.test(threw), '应提示缺少 model 参数：' + threw);
+  });
+
   await check('qualityFunnelAsync 集成：⑥b stage 出现且 passed/passRate 更新', async function () {
     const embedder = async function (texts) { return texts.map(fakeVec); };
     const f = await DT.qualityFunnelAsync(samples, { embedder, semanticThreshold: 1.01 });
@@ -198,9 +272,23 @@ function fakeVec(t) {
       assert.strictEqual(j.funnel.embeddingDedup.failed, true);
       assert.ok(j.funnel.embeddingDedup.error);
     });
+
+    await check('local 后端经 analyze 路由透传 → Python 不可用 fail-open 且 backend=local', async function () {
+      const r = await api('POST', '/api/dataset-tools/analyze', Object.assign({}, sampleBody, {
+        embeddingBackend: 'local', embeddingModel: 'fake-model', embeddingPythonBin: 'definitely-not-python-xyz',
+      }));
+      assert.strictEqual(r.status, 200, r.body);
+      const j = JSON.parse(r.body);
+      assert.strictEqual(j.funnel.passed, 3);
+      assert.strictEqual(j.funnel.embeddingDedup.failed, true);
+      assert.strictEqual(j.funnel.embeddingDedup.backend, 'local');
+      assert.ok(j.funnel.embeddingDedup.error);
+      assert.ok(/Python|无法启动|ENOENT/i.test(j.funnel.embeddingDedup.error), j.funnel.embeddingDedup.error);
+    });
   } finally {
     try { child.kill(); } catch (e) {}
     try { embedServer.close(); } catch (e) {}
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
     await sleep(200);
   }
   console.log('\n=== 结果：' + passed + ' passed, ' + failed + ' failed ===');

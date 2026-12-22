@@ -71,7 +71,7 @@ function sanitizeTemplateFields(p) {
   if (p.judgeBackend !== undefined) out.judgeBackend = String(p.judgeBackend).slice(0, 32);
   if (p.judgeModel !== undefined) out.judgeModel = String(p.judgeModel).trim().slice(0, 120);
   if (p.embeddingDedup !== undefined) out.embeddingDedup = !!p.embeddingDedup;
-  if (p.embeddingBackend !== undefined) out.embeddingBackend = p.embeddingBackend === 'remote' ? 'remote' : 'cloud';
+  if (p.embeddingBackend !== undefined) out.embeddingBackend = ['remote', 'local'].includes(p.embeddingBackend) ? p.embeddingBackend : 'cloud';
   if (p.embeddingModel !== undefined) out.embeddingModel = String(p.embeddingModel).trim().slice(0, 120);
   if (p.embeddingThreshold !== undefined) out.embeddingThreshold = clampNum(p.embeddingThreshold, 0, 1, 0.9);
   return out;

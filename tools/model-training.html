@@ -1215,7 +1215,7 @@ a.btn{text-decoration:none}
               <div class="field"><label>裁判模型（可选）</label><input id="impJudgeModel" placeholder="云 API 留空自动选；自建 API 填 model 参数"></div>
               <div class="field"><label>裁判 API 地址（remote）</label><input id="impJudgeBaseUrl" value="http://127.0.0.1:8000/v1" placeholder="OpenAI 兼容 /v1 地址"></div>
               <div class="field"><label>Embedding 去重（⑥b，可选）</label>
-                <select id="impEmbedBackend"><option value="cloud">云 API（平台 QWEN_KEY）</option><option value="remote">自建 API（OpenAI 兼容 /embeddings）</option></select>
+                <select id="impEmbedBackend"><option value="cloud">云 API（平台 QWEN_KEY）</option><option value="remote">自建 API（OpenAI 兼容 /embeddings）</option><option value="local">本地模型（Python · transformers）</option></select>
                 <div class="hint">向量化后余弦 ≥ 阈值视为重复（保留先出现者）；只处理前 N 条，失败不拦截样本</div>
               </div>
               <div class="field"><label>相似阈值 / 最多向量化条数</label>
@@ -1224,9 +1224,10 @@ a.btn{text-decoration:none}
                   <input id="impEmbedMax" type="number" value="1000" min="1" max="5000" title="最多向量化多少条">
                 </div>
               </div>
-              <div class="field"><label>Embedding 模型（可选）</label><input id="impEmbedModel" placeholder="云留空自动；自建填 model 参数"></div>
+              <div class="field"><label>Embedding 模型（可选）</label><input id="impEmbedModel" placeholder="云留空自动；自建填 model 参数；本地填模型目录或 HF 名称"></div>
               <div class="field"><label>Embedding API 地址（remote）</label><input id="impEmbedBaseUrl" value="http://127.0.0.1:8000/v1" placeholder="OpenAI 兼容 /v1 地址"></div>
               <div class="field"><label>Embedding API Key（remote，可选）</label><input id="impEmbedKey" type="password" autocomplete="new-password" placeholder="仅随本次请求发送，不落盘"></div>
+              <div class="field"><label>本地 Python 路径（local，可选）</label><input id="impEmbedPython" placeholder="留空自动探测 python/python3；如 venv 下的 python.exe"></div>
             </div>
           </details>
         </div>
@@ -1332,7 +1333,7 @@ a.btn{text-decoration:none}
               </div>
               <div class="field"><label>裁判模型（可选）</label><input id="synJudgeModel" placeholder="留空沿用合成模型"></div>
               <div class="field"><label>Embedding 去重（⑥b，可选）</label>
-                <select id="synEmbedBackend"><option value="cloud">云 API（平台 QWEN_KEY）</option><option value="remote">自建 API（OpenAI 兼容 /embeddings）</option></select>
+                <select id="synEmbedBackend"><option value="cloud">云 API（平台 QWEN_KEY）</option><option value="remote">自建 API（OpenAI 兼容 /embeddings）</option><option value="local">本地模型（Python · transformers）</option></select>
               </div>
               <div class="field"><label>相似阈值 / 最多向量化条数</label>
                 <div style="display:flex;gap:6px">
@@ -1340,9 +1341,10 @@ a.btn{text-decoration:none}
                   <input id="synEmbedMax" type="number" value="1000" min="1" max="5000" title="最多向量化多少条">
                 </div>
               </div>
-              <div class="field"><label>Embedding 模型（可选）</label><input id="synEmbedModel" placeholder="云留空自动；自建填 model 参数"></div>
+              <div class="field"><label>Embedding 模型（可选）</label><input id="synEmbedModel" placeholder="云留空自动；自建填 model 参数；本地填模型目录或 HF 名称"></div>
               <div class="field"><label>Embedding API 地址（remote）</label><input id="synEmbedBaseUrl" value="http://127.0.0.1:8000/v1" placeholder="OpenAI 兼容 /v1 地址"></div>
               <div class="field"><label>Embedding API Key（remote，可选）</label><input id="synEmbedKey" type="password" autocomplete="new-password" placeholder="仅随本次请求发送，不落盘"></div>
+              <div class="field"><label>本地 Python 路径（local，可选）</label><input id="synEmbedPython" placeholder="留空自动探测 python/python3；如 venv 下的 python.exe"></div>
             </div>
           </details>
         </div>
@@ -2822,6 +2824,7 @@ function impQualityParams() {
     embeddingModel: ($('impEmbedModel') && $('impEmbedModel').value.trim()) || undefined,
     embeddingBaseUrl: ($('impEmbedBaseUrl') && $('impEmbedBaseUrl').value.trim()) || undefined,
     embeddingApiKey: ($('impEmbedKey') && $('impEmbedKey').value.trim()) || undefined,
+    embeddingPythonBin: ($('impEmbedPython') && $('impEmbedPython').value.trim()) || undefined,
   };
 }
 var impAnalyzed = null;
@@ -2994,6 +2997,7 @@ function synQualityParams() {
     embeddingModel: ($('synEmbedModel') && $('synEmbedModel').value.trim()) || undefined,
     embeddingBaseUrl: ($('synEmbedBaseUrl') && $('synEmbedBaseUrl').value.trim()) || undefined,
     embeddingApiKey: ($('synEmbedKey') && $('synEmbedKey').value.trim()) || undefined,
+    embeddingPythonBin: ($('synEmbedPython') && $('synEmbedPython').value.trim()) || undefined,
   };
 }
 // ── 合成模板（可复用配方：内置只读 + 自定义持久化）──

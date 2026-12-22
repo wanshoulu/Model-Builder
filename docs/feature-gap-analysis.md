@@ -292,7 +292,7 @@
 - **路由**（`routes/model-training.js`）：tokens 创建路由传 `annotator`；审核/偏好路由传 `scopeAnnotator`；新增 `GET /api/model-training/me` 返回 `{ ok, actor, role, annotator }`。
 - **前端**（`tools/model-training.html`）：新增 `body.annotator-scope .admin-only{display:none!important}`；审核/偏好弹窗的管理控件（导出、κ、仲裁、进度、分派、冲突队列、偏好冲突/合并）包裹 `.admin-only`；`state.annotatorScope` 由 `loadMe()` 在 `init()` 时加载，标注员范围下切到数据集视图、隐藏管理控件、锁定标注员输入框（`reviewAnnotator()/prefAnnotator()` 直接返回 scope）；令牌弹窗新增「绑定标注员」输入与列表列。
 - **测试**：新增 `tests/annotator-scope.test.js` 13 项（模块 5 + 令牌 1 + 真实服务 7：范围列表/计数/忽略参数、未分派 403、批量拒绝、偏好范围隔离、未绑定令牌不受影响等）；本机全量 467 passed, 0 failed（31 套件）；Edge CDP 冒烟（标注员令牌登录、管理控件隐藏、`review` 只列分派样本 2 条 idx [0,2]、`preference` 同、无 JS 错误）通过。
-- 剩余未做：GPU/loss 时序可视化图表、本地 embedding 模型、多用户账号/2FA/SSO、按用户配额。
+- 剩余未做：GPU/loss 时序可视化图表（已见 v1.10）、多用户账号/2FA/SSO、按用户配额。
 
 ### P1 数据治理（补充 v1.9：κ 多分类版本 / 多分类评级）
 - **背景**：原审核一致性 κ 只支持通过/拒绝二分类，偏好 κ 只支持 A/B/tie 三分类；对于「差/中/好」或 1–5 级等有序多分类评级缺少标注与一致性度量能力。
@@ -300,10 +300,19 @@
 - **路由**（`routes/model-training.js`）：新增 `POST /api/model-training/datasets/review/labels`、`POST /api/model-training/datasets/review/rating`（传 `scopeAnnotator`）、`GET /api/model-training/datasets/review/kappa-multi?id=&a=&b=&weighted=`；`server.js` 标注员令牌白名单新增 `POST /api/model-training/datasets/review/rating`。
 - **前端**（`tools/model-training.html`）：审核弹窗新增 admin-only 行（评级标签输入 +「设置标签集」+ 加权方式下拉 +「多分类 κ」与结果）；每条样本新增评级下拉（选项来自 `review.labels`，变更即 `reviewRate` 调用 rating 接口）；`openReviewDs` 清空标签/κ 结果。
 - **测试**：`tests/dataset-review.test.js` 增至 25 项（新增模块测试：默认/自定义标签校验、评级值校验、撤回、list 回显、multiKappa 未加权 κ=0.2 与线性/二次加权更高、同人 400、不足两人 insufficient、scoped 未分派 403、改标签集清理旧评级；真实服务：labels/rating/kappa-multi 接口与未鉴权 401）；`tests/annotator-scope.test.js` 增至 14 项（标注员评级已分派成功/未分派 403，标签集与 κ 接口 403）。
-- 剩余未做：本地 embedding 模型、多用户账号/2FA/SSO、按用户配额。
+- 剩余未做：多用户账号/2FA/SSO、按用户配额。
 
 ### P0 可观测性（补充 v1.10：GPU 时序可视化图表）
 - **背景**：`job.gpuHistory` 自 P0-4 起已持续采集（每次对账采样 nvidia-smi，保留最近 300 个点），但任务详情只在「概览」展示最新一条采样，缺少时序图表。
 - **前端**（`tools/model-training.html`）：`renderDetail` 的 tabs 新增 `['gpu', 'GPU 趋势']`（位于 Loss 曲线之后）；新增 `detailTab === 'gpu'` 分支渲染 `<div class="loss-chart" id="gpuChart-<id>"></div>` 与采样说明（点数、最新采样时间）；新增 `drawGpuChart(container, gpuHist)` 学术风格内联 SVG（760×320）：标题 GPU Utilization & Memory Timeline、副标题样本数/GPU 数，左轴 GPU 利用率 0–100%（5 档），右轴自适应显存 MiB 刻度，横轴为采样时间；每卡实线=利用率、虚线=显存占用；≤80 个采样点时绘制圆点并带 `<title>` hover（时间/util/mem）；右上角 legend；无数据或字段缺失时给出提示文案。
 - **验证**：内联脚本 `node --check` 通过；`tests/experiment-report-ui.test.js` 17 passed（vm 执行 HTML 内联脚本不回归）；Edge CDP 冒烟（2 卡 × 20 点）：4 条 path、tabs 含「GPU 趋势」、详情分支成功渲染 SVG、默认视口与 375px 无横向溢出、`PAGE_ERRORS []`。
-- 剩余未做：本地 embedding 模型、多用户账号/2FA/SSO、按用户配额。
+- 剩余未做：多用户账号/2FA/SSO、按用户配额。
+
+### P1 数据治理（补充 v1.11：本地 embedding 模型）
+- **背景**：embedding 语义去重此前只有 `cloud`（外部 API）与 `remote`（OpenAI 兼容服务）两种后端，离线或受限网络环境无法使用。
+- **模块**（`routes/embedding-dedup.js`）：`normalizeConfig` 支持 `backend: 'local'`，默认 `pythonBin` 为 `MT_EMBED_PYTHON` 或平台 python/python3、`device: 'cpu'`、`pooling: 'auto'`、`script: tools/local-embed.py`、`timeoutMs: 300000`；`embedLocal` 通过 spawn Python 子进程（stdin JSON `{model,texts,batchSize,pooling,device}` → stdout JSON `{vectors,dim,...}`）取向量，校验条数与维度、输出上限 64MB、失败脱敏（`sk-`/`Bearer` 密钥）并 fail-open；`embedderFromParams` 透传 `embeddingPythonBin/embeddingDevice/embeddingPooling`；cloud/remote 行为不变。
+- **Python 脚本**（`tools/local-embed.py`，无新依赖）：优先使用 `sentence_transformers`，未安装时回退 `transformers + torch` 手写池化（bge 系列默认 cls，其余 mean，L2 归一化，max_length 512）；缺依赖或模型加载失败写 stderr 并以非 0 退出。
+- **路由**：`dataset-tools-router.js`、`dataset-synthesis.js`、`synth-templates.js` 的 embeddingBackend 白名单加入 `local`。
+- **前端**（`tools/model-training.html`）：导入与合成弹窗的 Embedding 后端下拉新增「本地模型（Python · transformers）」，新增 Python 路径输入框（`impEmbedPython`/`synEmbedPython`），参数收集新增 `embeddingPythonBin`。
+- **验证**：本机 `D:/llm-training/models/bge-small-zh-v1.5` + venv python 经 `/api/dataset-tools/analyze` 实测：3 条样本 → 512 维向量，阈值 0.6 去掉 1 条相似样本（余弦 0.6514），耗时约 10.9s（首次含模型加载约 50s）；`tests/embedding-dedup.test.js` 增至 12 项（local 参数透传、假 Python 脚本子进程向量化/去重/失败脱敏、缺 model 报错、真实服务 local 后端 fail-open）；本机全量 473 passed, 0 failed（31 套件）。
+- 剩余未做：多用户账号（独立用户名/密码/角色）、2FA/SSO、按用户配额。

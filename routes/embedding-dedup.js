@@ -4,6 +4,7 @@
 //   - createEmbedder(params)：按参数构造 OpenAI 兼容 /embeddings 调用函数
 //       · backend=cloud：复用 config/api-keys 的 embedding 模型与密钥（QWEN_KEY）
 //       · backend=remote：任意 OpenAI 兼容 /v1/embeddings 端点（llamafactory/vllm/ollama 等）
+//       · backend=local：本机 Python 运行时加载本地模型（sentence-transformers 或 transformers + torch）
 //   - embeddingDedupAsync(samples, opts)：向量化 → 贪心去重（保留先出现者）→ 报告阶段
 //   - embedderFromParams(p)：从请求参数构造 embedder（禁用时返回 null）
 // 设计约束：
@@ -13,11 +14,17 @@
 //   - 仅内存中持有向量与 apiKey，不落盘、不进日志。
 'use strict';
 
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+
 const DEFAULT_THRESHOLD = 0.9;
 const DEFAULT_MAX_SAMPLES = 1000;
 const MAX_SAMPLES_CAP = 5000;
 const MAX_TEXT_CHARS = 4000;
 const DEFAULT_TIMEOUT_MS = 60000;
+const LOCAL_TIMEOUT_MS = 300000;
+const LOCAL_SCRIPT = path.join(__dirname, '..', 'tools', 'local-embed.py');
 const CLOUD_EMBED_MODELS = ['qwen3.7-text-embedding-flash', 'text-embedding-v4'];
 
 function sanitizeErr(msg, limit) {
@@ -160,18 +167,103 @@ async function embedRemote(texts, cfg) {
   return vecs;
 }
 
+// 本地 embedding：spawn Python 子进程执行 tools/local-embed.py（模型加载一次、批量编码）
+async function embedLocal(texts, cfg) {
+  if (!cfg.model) throw new Error('本地 embedding 需要 model 参数（本地模型目录或 HuggingFace 名称）');
+  const script = cfg.script || LOCAL_SCRIPT;
+  if (!fs.existsSync(script)) throw new Error('缺少本地 embedding 脚本：' + script);
+  const py = cfg.pythonBin || process.env.MT_EMBED_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const timeoutMs = clampInt(cfg.timeoutMs, 5000, 600000, LOCAL_TIMEOUT_MS);
+  const env = Object.assign({}, process.env, {
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONUNBUFFERED: '1',
+    TRANSFORMERS_VERBOSITY: 'error',
+    HF_HUB_DISABLE_PROGRESS_BARS: '1',
+  });
+  // 修复 Windows 常见问题：NO_PROXY 含 [::1] 时 httpx/huggingface_hub 解析报 Invalid port
+  for (const k of ['NO_PROXY', 'no_proxy']) {
+    if (env[k] && /\[/.test(env[k])) env[k] = env[k].replace(/\[[^\]]*\]/g, '').replace(/,+/g, ',').replace(/^,+|,+$/g, '');
+  }
+  const out = await new Promise((resolve, reject) => {
+    const child = spawn(py, [script], {
+      cwd: path.join(__dirname, '..'),
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '', stderr = '', settled = false;
+    const MAX_OUT = 64 * 1024 * 1024;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child.kill(); } catch (e) {}
+      if (err) reject(err); else resolve(value);
+    };
+    const timer = setTimeout(() => finish(new Error('本地 embedding 超时（' + timeoutMs + 'ms）')), timeoutMs);
+    child.on('error', e => finish(new Error('无法启动 Python（' + py + '）：' + e.message)));
+    child.stdout.on('data', c => {
+      stdout += c.toString('utf8');
+      if (stdout.length > MAX_OUT) finish(new Error('本地 embedding 输出过大'));
+    });
+    child.stderr.on('data', c => {
+      stderr += c.toString('utf8');
+      if (stderr.length > 20000) stderr = stderr.slice(-20000);
+    });
+    child.on('close', code => {
+      if (settled) return;
+      if (code !== 0) {
+        const tail = sanitizeErr((stderr || stdout || '').split(/\r?\n/).filter(Boolean).slice(-3).join(' | '), 300);
+        finish(new Error('本地 embedding 进程失败（exit ' + code + '）：' + tail));
+        return;
+      }
+      try {
+        const j = JSON.parse(stdout);
+        if (!j || !Array.isArray(j.vectors) || j.vectors.length !== texts.length) {
+          finish(new Error('本地 embedding 返回条数不匹配（期望 ' + texts.length + '）'));
+          return;
+        }
+        finish(null, j.vectors);
+      } catch (e) {
+        finish(new Error('本地 embedding 输出解析失败：' + sanitizeErr((stdout || stderr || '').slice(0, 200), 200)));
+      }
+    });
+    child.stdin.on('error', () => {});
+    try {
+      child.stdin.end(JSON.stringify({
+        model: cfg.model,
+        texts,
+        batchSize: clampInt(cfg.batchSize || 16, 1, 256, 16),
+        pooling: cfg.pooling || '',
+        device: cfg.device || '',
+      }));
+    } catch (e) {
+      finish(new Error('本地 embedding 写入输入失败：' + sanitizeErr(e && e.message, 120)));
+    }
+  });
+  if (out.length !== texts.length) throw new Error('本地 embedding 返回条数不匹配（期望 ' + texts.length + '）');
+  for (const v of out) {
+    if (!Array.isArray(v) || !v.length) throw new Error('本地 embedding 向量为空');
+  }
+  return out;
+}
+
 function normalizeConfig(p) {
   p = p || {};
-  const backend = p.backend === 'remote' ? 'remote' : 'cloud';
+  const backend = p.backend === 'remote' ? 'remote' : p.backend === 'local' ? 'local' : 'cloud';
   return {
     backend,
     model: p.model ? String(p.model).trim().slice(0, 120) : '',
     baseUrl: p.baseUrl ? String(p.baseUrl).trim().slice(0, 500) : '',
     apiKey: p.apiKey ? String(p.apiKey) : '',
+    pythonBin: p.pythonBin ? String(p.pythonBin).trim().slice(0, 500) : '',
+    device: p.device ? String(p.device).trim().slice(0, 20) : '',
+    pooling: p.pooling ? String(p.pooling).trim().slice(0, 10) : '',
+    script: p.script ? String(p.script) : '',
     threshold: clampThreshold(p.threshold, DEFAULT_THRESHOLD),
     maxSamples: clampInt(p.maxSamples, 1, MAX_SAMPLES_CAP, DEFAULT_MAX_SAMPLES),
     batchSize: clampInt(p.batchSize, 1, 256, undefined),
-    timeoutMs: clampInt(p.timeoutMs, 5000, 600000, DEFAULT_TIMEOUT_MS),
+    timeoutMs: clampInt(p.timeoutMs, 5000, 600000, backend === 'local' ? LOCAL_TIMEOUT_MS : DEFAULT_TIMEOUT_MS),
   };
 }
 
@@ -180,7 +272,9 @@ function createEmbedder(params) {
   const cfg = normalizeConfig(params);
   const fn = async function (texts) {
     if (!Array.isArray(texts) || !texts.length) return [];
-    return cfg.backend === 'cloud' ? embedCloud(texts, cfg) : embedRemote(texts, cfg);
+    if (cfg.backend === 'cloud') return embedCloud(texts, cfg);
+    if (cfg.backend === 'local') return embedLocal(texts, cfg);
+    return embedRemote(texts, cfg);
   };
   fn.config = cfg;
   return fn;
@@ -196,6 +290,9 @@ function embedderFromParams(p) {
     model: p.embeddingModel,
     baseUrl: p.embeddingBaseUrl,
     apiKey: p.embeddingApiKey,
+    pythonBin: p.embeddingPythonBin,
+    device: p.embeddingDevice,
+    pooling: p.embeddingPooling,
     threshold: p.embeddingThreshold,
     maxSamples: p.embeddingMaxSamples,
     batchSize: p.embeddingBatchSize,
