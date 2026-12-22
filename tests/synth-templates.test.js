@@ -172,6 +172,55 @@ function request(port, method, p, opts) {
     TPL.deleteTemplate(imported.id);
   });
 
+  await check('共享模板库：发布/取消共享、标签过滤、搜索、导入复制、权限校验', async function () {
+    const t = TPL.saveTemplate({ name: '团队共享模板', mode: 'doc', domain: '共享', count: 12, tags: ['客服', '#金融', '客服'] }, { actor: 'alice', role: 'member' });
+    assert.deepStrictEqual(t.tags, ['客服', '金融']);
+    assert.strictEqual(t.shared, false);
+    assert.strictEqual(t.owner, 'alice');
+    // 未共享不进入共享库，也不能被导入
+    assert.ok(!TPL.listShared().some(x => x.id === t.id));
+    assert.throws(function () { TPL.importShared(t.id, { actor: 'bob' }); }, /未共享/);
+    // 非创建者不能发布 / 修改 / 删除 / 回滚
+    assert.throws(function () { TPL.setShared(t.id, true, { actor: 'other', role: 'member' }); }, /只有创建者/);
+    assert.throws(function () { TPL.saveTemplate({ id: t.id, name: '改别人的', mode: 'doc' }, { actor: 'other', role: 'member' }); }, /只有创建者/);
+    assert.throws(function () { TPL.deleteTemplate(t.id, { actor: 'other', role: 'member' }); }, /只有创建者/);
+    // 发布到共享库（创建者本人）
+    const sh = TPL.setShared(t.id, true, { actor: 'alice', role: 'member' });
+    assert.strictEqual(sh.shared, true);
+    assert.ok(TPL.listShared().some(x => x.id === t.id && x.from === 'team' && x.owner === 'alice'));
+    assert.ok(TPL.listShared({ tag: '客服' }).some(x => x.id === t.id));
+    assert.ok(!TPL.listShared({ tag: '不存在' }).some(x => x.id === t.id));
+    assert.ok(TPL.listShared({ q: '共享' }).some(x => x.id === t.id));
+    assert.ok(TPL.listShared().some(x => x.builtin && x.from === 'builtin'));
+    // 使用计数
+    TPL.recordUse(t.id); TPL.recordUse(t.id);
+    assert.strictEqual(TPL.getTemplate(t.id).uses, 2);
+    assert.ok(TPL.listShared().find(x => x.id === t.id).uses === 2);
+    // 导入共享 → 复制一份（名称冲突自动加后缀），归属导入者且不自动共享
+    const a = TPL.importShared(t.id, { actor: 'bob' });
+    assert.ok(a.id !== t.id);
+    assert.strictEqual(a.name, '团队共享模板（共享副本）');
+    assert.strictEqual(a.shared, false);
+    assert.strictEqual(a.sourceId, t.id);
+    assert.strictEqual(a.owner, 'bob');
+    assert.deepStrictEqual(a.tags, ['客服', '金融']);
+    const b = TPL.importShared(t.id, { actor: 'bob' });
+    assert.strictEqual(b.name, '团队共享模板（共享副本2）');
+    // 非创建者修改共享副本应被拒绝（副本 owner=bob）
+    assert.throws(function () { TPL.saveTemplate({ id: a.id, name: '改bob的', mode: 'doc' }, { actor: 'alice', role: 'member' }); }, /只有创建者/);
+    // 管理员可代为取消共享
+    TPL.setShared(t.id, false, { actor: 'admin', role: 'admin' });
+    assert.ok(!TPL.listShared().some(x => x.id === t.id));
+    // 内置模板已共享，无需发布
+    assert.throws(function () { TPL.setShared('tpl-builtin-customer-qa', true); }, /内置模板/);
+    // 共享不泄露敏感字段：共享库条目不含 apiKey/baseUrl/judgeApiKey
+    const raw = JSON.stringify(TPL.listShared());
+    assert.ok(!/apiKey|baseUrl|judgeApiKey/.test(raw));
+    TPL.deleteTemplate(t.id);
+    TPL.deleteTemplate(a.id);
+    TPL.deleteTemplate(b.id);
+  });
+
   console.log('\n=== 真实服务测试 ===');
   const TOKEN = 'tpl-token-' + Math.floor(Math.random() * 1e9);
   const port = 5400 + Math.floor(Math.random() * 300);
@@ -268,6 +317,37 @@ function request(port, method, p, opts) {
       assert.strictEqual(r.status, 401);
       await api('POST', '/api/dataset-tools/templates/delete', { id: tid });
       await api('POST', '/api/dataset-tools/templates/delete', { id: yid });
+    });
+
+    await check('真实服务：共享模板 发布 / 查询 / 导入复制 / 取消共享 / 内置保护', async function () {
+      let r = await api('POST', '/api/dataset-tools/templates', { name: '服务共享模板', mode: 'doc', domain: 's', count: 8, tags: ['服务', '共享'] });
+      assert.strictEqual(r.status, 200, r.body);
+      const created = JSON.parse(r.body).template;
+      assert.strictEqual(created.owner, 'tpladmin');
+      assert.deepStrictEqual(created.tags, ['服务', '共享']);
+      assert.strictEqual(created.shared, false);
+      r = await api('POST', '/api/dataset-tools/templates/share', { id: created.id, shared: true });
+      assert.strictEqual(r.status, 200, r.body);
+      assert.strictEqual(JSON.parse(r.body).template.shared, true);
+      r = await api('GET', '/api/dataset-tools/templates/shared?q=' + encodeURIComponent('服务共享'));
+      assert.strictEqual(r.status, 200, r.body);
+      const list = JSON.parse(r.body).templates || JSON.parse(r.body).list || [];
+      assert.ok(list.some(t => t.id === created.id && t.from === 'team'));
+      r = await api('GET', '/api/dataset-tools/templates/shared?tag=' + encodeURIComponent('服务'));
+      assert.ok((JSON.parse(r.body).templates || JSON.parse(r.body).list || []).some(t => t.id === created.id));
+      r = await api('POST', '/api/dataset-tools/templates/import-shared', { id: created.id });
+      assert.strictEqual(r.status, 200, r.body);
+      const copy = JSON.parse(r.body).template;
+      assert.ok(copy.id !== created.id && copy.shared === false);
+      assert.strictEqual(copy.sourceId, created.id);
+      r = await api('POST', '/api/dataset-tools/templates/share', { id: created.id, shared: false });
+      assert.strictEqual(r.status, 200, r.body);
+      r = await api('GET', '/api/dataset-tools/templates/shared');
+      assert.ok(!(JSON.parse(r.body).templates || JSON.parse(r.body).list || []).some(t => t.id === created.id));
+      r = await api('POST', '/api/dataset-tools/templates/share', { id: 'tpl-builtin-customer-qa', shared: true });
+      assert.strictEqual(r.status, 400, r.body);
+      await api('POST', '/api/dataset-tools/templates/delete', { id: created.id });
+      await api('POST', '/api/dataset-tools/templates/delete', { id: copy.id });
     });
   } finally {
     try { child.kill(); } catch (e) {}

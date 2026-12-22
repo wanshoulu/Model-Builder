@@ -14,6 +14,8 @@ const STORE = require('./json-store');
 const TPL_FILE = path.join(__dirname, '..', 'data', 'model-training', 'synth-templates.json');
 const MAX_TEMPLATES = 100;
 const MAX_HISTORY = 10;
+const MAX_TAGS = 10;
+const MAX_TAG_LEN = 24;
 const MODES = ['doc', 'evol', 'persona', 'decision', 'label-variant', 'rule-map', 'preference'];
 const TARGET_KINDS = ['sft', 'preference', 'pretrain', 'decision'];
 
@@ -51,6 +53,19 @@ function clampNum(v, min, max, fallback) {
   return Math.max(min, Math.min(max, n));
 }
 
+// 标签归一化：接受数组或逗号/空白分隔字符串，去重、截断、最多 10 个
+function cleanTags(v) {
+  const arr = Array.isArray(v) ? v : (typeof v === 'string' ? v.split(/[,，\s]+/) : []);
+  const out = [];
+  for (const raw of arr) {
+    const s = String(raw == null ? '' : raw).trim().replace(/^#+/, '').slice(0, MAX_TAG_LEN);
+    if (!s || out.includes(s)) continue;
+    out.push(s);
+    if (out.length >= MAX_TAGS) break;
+  }
+  return out;
+}
+
 function sanitizeTemplateFields(p) {
   const out = {};
   if (p.mode !== undefined) {
@@ -85,17 +100,23 @@ function readCustom() {
 function snapshotOf(t, at) {
   const snap = { version: t.version || 1, name: t.name, description: t.description || '', updatedAt: at || Date.now() };
   for (const k of TEMPLATE_FIELDS) if (t[k] !== undefined) snap[k] = t[k];
+  if (Array.isArray(t.tags) && t.tags.length) snap.tags = t.tags.slice();
   return snap;
 }
 
 function stripTemplate(t) {
-  const out = { id: t.id, name: t.name, description: t.description || '', builtin: !!t.builtin, version: t.version || 1 };
+  const out = {
+    id: t.id, name: t.name, description: t.description || '', builtin: !!t.builtin, version: t.version || 1,
+    owner: t.owner || '', shared: !!t.shared, tags: Array.isArray(t.tags) ? t.tags.slice() : [], uses: Number(t.uses) || 0,
+  };
   for (const k of TEMPLATE_FIELDS) if (t[k] !== undefined) out[k] = t[k];
   return out;
 }
 
 function listTemplates() {
-  const custom = readCustom().map(t => Object.assign({ builtin: false, version: t.version || 1 }, t));
+  const custom = readCustom().map(t => Object.assign({
+    builtin: false, version: t.version || 1, owner: '', shared: false, tags: [], uses: 0,
+  }, t));
   return BUILTIN_TEMPLATES.map(t => Object.assign({}, t)).concat(custom);
 }
 
@@ -104,7 +125,8 @@ function getTemplate(id) {
   return listTemplates().find(t => t.id === id) || null;
 }
 
-function saveTemplate(p) {
+function saveTemplate(p, opts) {
+  opts = opts || {};
   p = p || {};
   const name = String(p.name || '').trim().slice(0, 80);
   if (!name) throw new Error('模板名称必填');
@@ -115,6 +137,9 @@ function saveTemplate(p) {
     const existing = all.find(t => t.id === id);
     if (!existing) throw new Error('模板不存在: ' + id);
     if (existing.builtin) throw new Error('内置模板不可修改（可另存为新模板）');
+    if (existing.owner && opts.actor && existing.owner !== opts.actor && opts.role !== 'admin') {
+      throw new Error('只有创建者或管理员可以修改该模板');
+    }
   } else {
     if (custom.length >= MAX_TEMPLATES) throw new Error('自定义模板数量已达上限 ' + MAX_TEMPLATES);
     id = 'tpl-' + require('node:crypto').randomBytes(4).toString('hex');
@@ -125,18 +150,25 @@ function saveTemplate(p) {
     id, name, description: String(p.description || '').slice(0, 200), createdAt: now,
   };
   const idx = custom.findIndex(t => t.id === id);
+  const prev = idx >= 0 ? custom[idx] : null;
+  const meta = {
+    owner: prev && prev.owner ? prev.owner : String(opts.actor || p.owner || '').trim().slice(0, 64),
+    shared: p.shared !== undefined ? !!p.shared : !!(prev && prev.shared),
+    tags: p.tags !== undefined ? cleanTags(p.tags) : (prev && Array.isArray(prev.tags) ? prev.tags : []),
+    uses: prev ? (Number(prev.uses) || 0) : 0,
+  };
+  if (prev && prev.sourceId) meta.sourceId = prev.sourceId;
   let record;
   if (idx >= 0) {
-    const prev = custom[idx];
     const history = (Array.isArray(prev.history) ? prev.history.slice(-(MAX_HISTORY - 1)) : []);
     history.push(snapshotOf(prev, now));
-    record = Object.assign({}, base, fields, {
+    record = Object.assign({}, base, fields, meta, {
       createdAt: prev.createdAt || now, updatedAt: now,
       version: (prev.version || 1) + 1, history,
     });
     custom[idx] = record;
   } else {
-    record = Object.assign({}, base, fields, { version: 1, history: [] });
+    record = Object.assign({}, base, fields, meta, { version: 1, history: [] });
     custom.push(record);
   }
   STORE.writeJsonSync(TPL_FILE, custom);
@@ -185,6 +217,10 @@ function importTemplates(data, opts) {
         const history = (Array.isArray(existing.history) ? existing.history.slice(-(MAX_HISTORY - 1)) : []);
         history.push(snapshotOf(existing, now));
         const next = Object.assign({ id: existing.id, name, description: desc, createdAt: existing.createdAt || now, updatedAt: now }, fields, {
+          owner: existing.owner || String(opts.actor || '').trim().slice(0, 64),
+          shared: !!existing.shared,
+          tags: raw.tags !== undefined ? cleanTags(raw.tags) : (Array.isArray(existing.tags) ? existing.tags : []),
+          uses: Number(existing.uses) || 0,
           version: (existing.version || 1) + 1, history,
         });
         custom[custom.indexOf(existing)] = next;
@@ -193,7 +229,13 @@ function importTemplates(data, opts) {
         if (custom.length >= MAX_TEMPLATES) { skipped++; errors.push('已达上限，跳过: ' + name); return; }
         custom.push(Object.assign({
           id: 'tpl-' + crypto.randomBytes(4).toString('hex'), name, description: desc, createdAt: now,
-        }, fields, { version: 1, history: [] }));
+        }, fields, {
+          owner: String(opts.actor || '').trim().slice(0, 64),
+          shared: false,
+          tags: raw.tags !== undefined ? cleanTags(raw.tags) : [],
+          uses: 0,
+          version: 1, history: [],
+        }));
         created++;
       }
     } catch (e) {
@@ -216,12 +258,16 @@ function templateHistory(id) {
   };
 }
 
-function rollbackTemplate(id, version) {
+function rollbackTemplate(id, version, opts) {
+  opts = opts || {};
   if (!id) throw new Error('id 必填');
   const custom = readCustom();
   const idx = custom.findIndex(t => t.id === id);
   if (idx < 0) throw new Error('模板不存在: ' + id);
   const t = custom[idx];
+  if (t.owner && opts.actor && t.owner !== opts.actor && opts.role !== 'admin') {
+    throw new Error('只有创建者或管理员可以回滚该模板');
+  }
   const ver = Number(version);
   const snap = (t.history || []).find(h => Number(h.version) === ver);
   if (!snap) throw new Error('历史版本不存在: ' + version);
@@ -231,6 +277,7 @@ function rollbackTemplate(id, version) {
   history.push(snapshotOf(t, now));
   const next = Object.assign({}, t, fields, {
     name: snap.name || t.name, description: snap.description || '', updatedAt: now,
+    tags: Array.isArray(snap.tags) ? snap.tags.slice() : (Array.isArray(t.tags) ? t.tags : []),
     version: (t.version || 1) + 1, history,
   });
   custom[idx] = next;
@@ -238,12 +285,16 @@ function rollbackTemplate(id, version) {
   return next;
 }
 
-function deleteTemplate(id) {
+function deleteTemplate(id, opts) {
+  opts = opts || {};
   if (!id) throw new Error('id 必填');
   const all = listTemplates();
   const existing = all.find(t => t.id === id);
   if (!existing) throw new Error('模板不存在: ' + id);
   if (existing.builtin) throw new Error('内置模板不可删除');
+  if (existing.owner && opts.actor && existing.owner !== opts.actor && opts.role !== 'admin') {
+    throw new Error('只有创建者或管理员可以删除该模板');
+  }
   const rest = readCustom().filter(t => t.id !== id);
   STORE.writeJsonSync(TPL_FILE, rest);
   return true;
@@ -265,8 +316,90 @@ function applyTemplate(templateId, p) {
   return params;
 }
 
+// 团队共享模板库：内置模板 + 已发布为 shared 的自定义模板；支持关键词与标签过滤
+function listShared(opts) {
+  opts = opts || {};
+  const q = String(opts.q || '').trim().toLowerCase();
+  const tag = String(opts.tag || '').trim().toLowerCase();
+  let list = listTemplates().filter(t => t.builtin || t.shared);
+  if (q) {
+    list = list.filter(t => (String(t.name || '') + ' ' + String(t.description || '') + ' ' + (t.tags || []).join(' ') + ' ' + String(t.owner || '')).toLowerCase().includes(q));
+  }
+  if (tag) list = list.filter(t => (t.tags || []).some(x => String(x).toLowerCase() === tag));
+  list.sort((a, b) => (Number(b.uses) || 0) - (Number(a.uses) || 0) || (b.updatedAt || 0) - (a.updatedAt || 0));
+  return list.map(t => Object.assign(stripTemplate(t), { from: t.builtin ? 'builtin' : 'team' }));
+}
+
+// 发布/取消共享（仅创建者或管理员）
+function setShared(id, shared, opts) {
+  opts = opts || {};
+  if (!id) throw new Error('id 必填');
+  const custom = readCustom();
+  const idx = custom.findIndex(t => t.id === id);
+  if (idx < 0) {
+    const t = listTemplates().find(x => x.id === id);
+    if (t && t.builtin) throw new Error('内置模板已全局共享，无需发布');
+    throw new Error('模板不存在: ' + id);
+  }
+  const t = custom[idx];
+  if (t.owner && opts.actor && t.owner !== opts.actor && opts.role !== 'admin') {
+    throw new Error('只有创建者或管理员可以发布/取消共享该模板');
+  }
+  t.shared = !!shared;
+  t.updatedAt = Date.now();
+  custom[idx] = t;
+  STORE.writeJsonSync(TPL_FILE, custom);
+  return t;
+}
+
+// 从共享模板库导入（复制一份到调用者自己的模板库；同名自动加后缀）
+function importShared(id, opts) {
+  opts = opts || {};
+  if (!id) throw new Error('id 必填');
+  const src = listTemplates().find(t => t.id === id);
+  if (!src) throw new Error('模板不存在: ' + id);
+  if (!src.builtin && !src.shared) throw new Error('该模板未共享，无法导入');
+  const custom = readCustom();
+  if (custom.length >= MAX_TEMPLATES) throw new Error('自定义模板数量已达上限 ' + MAX_TEMPLATES);
+  const baseName = String(opts.name || src.name || '共享模板').trim().slice(0, 80) || '共享模板';
+  let name = baseName;
+  if (custom.some(t => t.name === name)) {
+    name = (baseName + '（共享副本）').slice(0, 80);
+    let i = 2;
+    while (custom.some(t => t.name === name)) name = (baseName + '（共享副本' + (i++) + '）').slice(0, 80);
+  }
+  const fields = sanitizeTemplateFields(src);
+  const now = Date.now();
+  const rec = Object.assign({
+    id: 'tpl-' + crypto.randomBytes(4).toString('hex'),
+    name, description: String(src.description || '').slice(0, 200), createdAt: now, updatedAt: now,
+  }, fields, {
+    owner: String(opts.actor || '').trim().slice(0, 64),
+    shared: false,
+    tags: Array.isArray(src.tags) ? src.tags.slice() : [],
+    uses: 0,
+    version: 1, history: [],
+    sourceId: src.id, sourceName: src.name, sourceOwner: src.owner || '',
+  });
+  custom.push(rec);
+  STORE.writeJsonSync(TPL_FILE, custom);
+  return rec;
+}
+
+// 使用计数（合成成功时递增；内置模板不落盘计数）
+function recordUse(id) {
+  if (!id) return null;
+  const custom = readCustom();
+  const t = custom.find(x => x.id === id);
+  if (!t) return null;
+  t.uses = (Number(t.uses) || 0) + 1;
+  STORE.writeJsonSync(TPL_FILE, custom);
+  return t;
+}
+
 module.exports = {
   listTemplates, getTemplate, saveTemplate, deleteTemplate, applyTemplate,
   exportTemplates, importTemplates, templateHistory, rollbackTemplate,
+  listShared, setShared, importShared, recordUse, cleanTags,
   BUILTIN_TEMPLATES, TEMPLATE_FIELDS, MODES, TARGET_KINDS,
 };

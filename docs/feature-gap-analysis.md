@@ -341,3 +341,14 @@
 - **前端**（`tools/model-training.html`）：用户弹窗新建与编辑各新增 3 个配额输入（任务上限/数据集上限/并发上限，`0=不限`），`readQuotaInputs('userNew'|'userEdit')` 收集；`renderUsers` 新增「配额（任务/数据集/并发）」列（全 0 显示「不限」）；`fillUserEdit` 回填配额。
 - **测试**（`tests/users.test.js` 扩至 17 项）：模块新增 2 项（`cleanQuota` 归一化与 create/update 写入读取；`quotaError` 的 maxJobs/maxRunning 拦截与 unregistered actor 放行）；真实服务新增 1 项（`quotauser` 配额 maxDatasets=1 → 第 2 个数据集 429 → 管理员调高配额后恢复 → 清理）；本机全量 **490 passed, 0 failed（32 套件）**。
 - 剩余未做：2FA/SSO、团队共享模板库。
+
+### P1 协作与安全（补充 v1.15：团队共享模板库）
+
+- **背景**：合成模板此前仅支持个人/全局自定义与文件导入导出，团队成员之间无法发现、复用他人的模板配方；本轮补齐团队共享模板库。
+- **数据模型**（`routes/synth-templates.js`）：自定义模板新增 `owner`（创建者，取 `req.authActor`）、`shared`（是否发布到共享库）、`tags`（标签数组，`cleanTags` 归一化：去 `#`、去重、≤10 个、单个 ≤24 字）、`uses`（使用次数）；`importShared` 复制的模板带 `sourceId/sourceName/sourceOwner` 回溯来源；`stripTemplate`/`listTemplates` 补齐这些字段默认值。
+- **权限**：修改/删除/回滚/发布共享仅创建者或管理员可执行（`saveTemplate(id, ..., {actor, role})`、`deleteTemplate`、`rollbackTemplate`、`setShared` 校验 `owner === actor || role === 'admin'`）；内置模板不可发布/修改/删除。`importTemplates` 保留原 owner，新建条目 owner 为导入者。
+- **共享与复用**：`listShared({q, tag})` 返回内置模板 + 已共享自定义模板（按使用次数降序，支持关键词/标签过滤，不返回敏感字段）；`setShared(id, shared, opts)` 发布/取消共享；`importShared(id, opts)` 从共享库复制到调用者自己的模板库（同名自动加「（共享副本）」后缀），归属导入者、默认不共享；`recordUse(id)` 在合成成功（同步 synthesize / 异步 synth-tasks）时递增使用次数。
+- **路由**（`routes/dataset-tools-router.js`）：`GET /api/dataset-tools/templates/shared?q=&tag=`、`POST /api/dataset-tools/templates/share {id, shared}`、`POST /api/dataset-tools/templates/import-shared {id, name?}`；原有 templates 增删改/回滚/导入路由透传 `req.authActor`/`req.authRole` 做归属校验；synthesize 成功后调用 `recordUse`。
+- **前端**（`tools/model-training.html`）：合成弹窗模板行新增共享库搜索框 `#synSharedQ`、「发布共享/取消共享」按钮 `#synTplShareBtn`、「刷新共享库」按钮与共享列表 `#synSharedBox`（展示来源/作者/使用次数/标签，每项「套用」直接填参或「导入」复制到我的模板库）；`applyTemplateObject()` 复用套用逻辑；模板列表加载时同步加载共享库。
+- **测试**（`tests/synth-templates.test.js` 扩至 13 项）：模块新增 1 项（共享发布/取消共享、标签过滤、搜索、使用计数、导入复制加后缀、非创建者与管理员权限、内置保护、共享库不含 apiKey/baseUrl）；真实服务新增 1 项（发布→共享查询/标签过滤→导入复制→取消共享→内置 400→清理）；本机全量 **492 passed, 0 failed（32 套件）**。
+- 剩余未做：2FA/SSO。

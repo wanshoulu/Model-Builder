@@ -335,6 +335,7 @@ async function handleDatasetToolsRequest(req, res) {
     const p = body.data || {};
     try {
       const result = await synthesize(p);
+      if (p.templateId) { try { synthTemplates.recordUse(p.templateId); } catch (e2) {} }
       return sendJson(res, 200, { ok: true, ...result });
     } catch (e) {
       return sendJson(res, 500, { ok: false, error: e.message });
@@ -350,7 +351,39 @@ async function handleDatasetToolsRequest(req, res) {
     const body = await parseRequestBody(req, 1024 * 1024);
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
     try {
-      const template = synthTemplates.saveTemplate(body.data || {});
+      const template = synthTemplates.saveTemplate(body.data || {}, { actor: req.authActor || '', role: req.authRole || 'admin' });
+      return sendJson(res, 200, { ok: true, template });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
+  }
+  // 团队共享模板库：查询 / 发布共享 / 从共享库导入（复制到自己的模板库）
+  if (pathname === '/api/dataset-tools/templates/shared' && req.method === 'GET') {
+    try {
+      return sendJson(res, 200, { ok: true, templates: synthTemplates.listShared({
+        q: u.searchParams.get('q') || '', tag: u.searchParams.get('tag') || '',
+      }) });
+    } catch (e) {
+      return sendJson(res, 500, { ok: false, error: e.message });
+    }
+  }
+  if (pathname === '/api/dataset-tools/templates/share' && req.method === 'POST') {
+    const body = await parseRequestBody(req, 1024 * 1024);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    try {
+      const template = synthTemplates.setShared(p.id, !!p.shared, { actor: req.authActor || '', role: req.authRole || 'admin' });
+      return sendJson(res, 200, { ok: true, template });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
+  }
+  if (pathname === '/api/dataset-tools/templates/import-shared' && req.method === 'POST') {
+    const body = await parseRequestBody(req, 1024 * 1024);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    try {
+      const template = synthTemplates.importShared(p.id, { actor: req.authActor || '', name: p.name });
       return sendJson(res, 200, { ok: true, template });
     } catch (e) {
       return sendJson(res, 400, { ok: false, error: e.message });
@@ -360,7 +393,7 @@ async function handleDatasetToolsRequest(req, res) {
     const body = await parseRequestBody(req, 1024 * 1024);
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
     try {
-      synthTemplates.deleteTemplate((body.data || {}).id);
+      synthTemplates.deleteTemplate((body.data || {}).id, { actor: req.authActor || '', role: req.authRole || 'admin' });
       return sendJson(res, 200, { ok: true });
     } catch (e) {
       return sendJson(res, 400, { ok: false, error: e.message });
@@ -380,7 +413,7 @@ async function handleDatasetToolsRequest(req, res) {
     const data = body.data || {};
     try {
       const payload = data.export !== undefined ? data.export : data;
-      const result = synthTemplates.importTemplates(payload, { overwrite: !!data.overwrite });
+      const result = synthTemplates.importTemplates(payload, { overwrite: !!data.overwrite, actor: req.authActor || '', role: req.authRole || 'admin' });
       return sendJson(res, 200, { ok: true, result });
     } catch (e) {
       return sendJson(res, 400, { ok: false, error: e.message });
@@ -398,7 +431,7 @@ async function handleDatasetToolsRequest(req, res) {
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
     const p = body.data || {};
     try {
-      const template = synthTemplates.rollbackTemplate(p.id, p.version);
+      const template = synthTemplates.rollbackTemplate(p.id, p.version, { actor: req.authActor || '', role: req.authRole || 'admin' });
       return sendJson(res, 200, { ok: true, template });
     } catch (e) {
       return sendJson(res, 400, { ok: false, error: e.message });
@@ -419,6 +452,7 @@ async function handleDatasetToolsRequest(req, res) {
       const tp = synthTemplates.applyTemplate(p.templateId, p);
       if ((tp.count || 20) <= 30) return sendJson(res, 400, { ok: false, error: '小批量（≤30条）请用同步 synthesize 接口，秒级返回无需任务' });
       const task = startSynthTask(tp);
+      if (p.templateId) { try { synthTemplates.recordUse(p.templateId); } catch (e2) {} }
       return sendJson(res, 200, { ok: true, task: { id: task.id, status: task.status, total: task.total } });
     } catch (e) {
       return sendJson(res, 500, { ok: false, error: e.message });

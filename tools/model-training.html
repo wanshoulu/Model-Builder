@@ -1261,6 +1261,12 @@ a.btn{text-decoration:none}
           <button class="btn btn-ghost btn-sm" type="button" id="synTplHistBtn" onclick="showSynTplHistory()" disabled>版本历史</button>
           <input type="file" id="synTplImportFile" accept=".json,application/json" style="display:none" onchange="importSynTemplatesFile(this)">
         </div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
+          <input id="synSharedQ" placeholder="搜索共享模板（名称/标签/作者）" style="flex:1;min-width:160px" oninput="renderSharedTemplates()">
+          <button class="btn btn-ghost btn-sm" type="button" id="synTplShareBtn" onclick="toggleShareTemplate()" disabled>发布共享</button>
+          <button class="btn btn-ghost btn-sm" type="button" onclick="loadSharedTemplates()">刷新共享库</button>
+        </div>
+        <div id="synSharedBox" class="hint" style="display:none;margin-top:6px"></div>
         <div class="hint" id="synTplHint">模板只作为默认值填入，之后可手工修改；模板不保存 API Key / 地址等敏感参数。</div>
         <div class="hint" id="synTplHistory" style="display:none"></div>
       </div>
@@ -3044,6 +3050,7 @@ function synQualityParams() {
 }
 // ── 合成模板（可复用配方：内置只读 + 自定义持久化）──
 var synTemplates = [];
+var sharedTemplates = [];
 async function loadSynTemplates() {
   try {
     var data = await api2('/api/dataset-tools/templates');
@@ -3057,16 +3064,80 @@ async function loadSynTemplates() {
     sel.value = (cur && synTemplates.some(function (t) { return t.id === cur; })) ? cur : '';
     updateSynTplDel();
   } catch (e) { /* 模板列表失败不影响合成 */ }
+  await loadSharedTemplates();
+}
+async function loadSharedTemplates() {
+  try {
+    var data = await api2('/api/dataset-tools/templates/shared');
+    sharedTemplates = data.templates || [];
+  } catch (e) { sharedTemplates = []; }
+  renderSharedTemplates();
+}
+function renderSharedTemplates() {
+  var box = $('synSharedBox'); if (!box) return;
+  var q = (($('synSharedQ') && $('synSharedQ').value) || '').trim().toLowerCase();
+  var list = sharedTemplates.filter(function (t) {
+    if (!q) return true;
+    return (String(t.name || '') + ' ' + String(t.description || '') + ' ' + (t.tags || []).join(' ') + ' ' + String(t.owner || '')).toLowerCase().indexOf(q) >= 0;
+  });
+  box.style.display = 'block';
+  if (!list.length) {
+    box.innerHTML = '<div>共享模板库暂无匹配模板。把自定义模板「发布共享」后，其他成员可在此套用或导入。</div>';
+    return;
+  }
+  box.innerHTML = '<div style="margin-bottom:4px">团队共享模板（' + list.length + '）— 套用=直接填入当前参数，导入=复制到自己的模板库</div>' + list.map(function (t) {
+    var tags = (t.tags || []).map(function (x) { return '#' + esc(x); }).join(' ');
+    return '<div style="display:flex;align-items:center;gap:8px;margin-top:4px;flex-wrap:wrap">' +
+      '<span>[' + (t.from === 'builtin' ? '内置' : '团队') + '] ' + esc(t.name) + (t.owner ? ' · ' + esc(t.owner) : '') + ' · 使用 ' + (Number(t.uses) || 0) + ' 次 ' + tags + '</span>' +
+      '<button class="btn btn-ghost btn-sm" type="button" data-shared-apply="' + esc(t.id) + '">套用</button>' +
+      '<button class="btn btn-ghost btn-sm" type="button" data-shared-import="' + esc(t.id) + '">导入</button></div>';
+  }).join('');
+  box.onclick = function (ev) {
+    var b = ev.target && ev.target.closest ? ev.target.closest('button') : null;
+    if (!b) return;
+    var a = b.getAttribute('data-shared-apply'); if (a) { applySharedTemplate(a); return; }
+    var i = b.getAttribute('data-shared-import'); if (i) importSharedTemplate(i);
+  };
+}
+function applySharedTemplate(id) {
+  var t = sharedTemplates.find(function (x) { return x.id === id; });
+  if (!t) return;
+  applyTemplateObject(t);
+  toast('已套用共享模板：' + t.name, 'ok');
+}
+async function importSharedTemplate(id) {
+  try {
+    var data = await api2('/api/dataset-tools/templates/import-shared', 'POST', { id: id });
+    toast('已导入到我的模板库：' + data.template.name, 'ok');
+    await loadSynTemplates();
+    if ($('synTemplate')) { $('synTemplate').value = data.template.id; updateSynTplDel(); }
+  } catch (e) { toast('导入共享模板失败：' + e.message, 'err'); }
+}
+async function toggleShareTemplate() {
+  var id = $('synTemplate') ? $('synTemplate').value : '';
+  var t = synTemplates.find(function (x) { return x.id === id; });
+  if (!t || t.builtin) return;
+  try {
+    var data = await api2('/api/dataset-tools/templates/share', 'POST', { id: id, shared: !t.shared });
+    toast(data.template.shared ? '已发布到团队共享模板库' : '已取消共享', 'ok');
+    await loadSynTemplates();
+    if ($('synTemplate')) { $('synTemplate').value = id; updateSynTplDel(); }
+  } catch (e) { toast('共享设置失败：' + e.message, 'err'); }
 }
 function updateSynTplDel() {
   var btn = $('synTplDelBtn'); if (!btn) return;
   var t = synTemplates.find(function (x) { return x.id === ($('synTemplate') ? $('synTemplate').value : ''); });
   btn.disabled = !t || !!t.builtin;
   var hb = $('synTplHistBtn'); if (hb) hb.disabled = !t || !!t.builtin;
+  var sb = $('synTplShareBtn');
+  if (sb) { sb.disabled = !t || !!t.builtin; sb.textContent = (t && t.shared) ? '取消共享' : '发布共享'; }
 }
 function applySynTemplate() {
   var t = synTemplates.find(function (x) { return x.id === ($('synTemplate') ? $('synTemplate').value : ''); });
   updateSynTplDel();
+  applyTemplateObject(t);
+}
+function applyTemplateObject(t) {
   var hint = $('synTplHint');
   if (!t) { if (hint) hint.textContent = '模板只作为默认值填入，之后可手工修改；模板不保存 API Key / 地址等敏感参数。'; return; }
   if (t.mode !== undefined) $('synMode').value = t.mode;
