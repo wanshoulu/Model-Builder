@@ -52,6 +52,7 @@ const NOTIFY = require('./notify');
 const AUDIT = require('./audit');
 const PII = require('./pii');
 const TOKENS = require('./tokens');
+const USERS = require('./users');
 const SWEEP = require('./sweep');
 const DV = require('./dataset-versions');
 const DR = require('./dataset-review');
@@ -2165,6 +2166,33 @@ async function handleModelTrainingRequest(req, res) {
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
     const id = (body.data || {}).id;
     if (!id || !TOKENS.deleteToken(String(id))) return sendJson(res, 404, { ok: false, error: '令牌不存在' });
+    return sendJson(res, 200, { ok: true });
+  }
+  // ── 多用户账号管理（仅管理员，网关已按角色拦截）──
+  if (pathname === '/api/model-training/users' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, users: USERS.listUsers() });
+  }
+  if (pathname === '/api/model-training/users' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    const r = USERS.createUser(p.name, p.password, p.role, p.annotator);
+    if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
+    return sendJson(res, 200, { ok: true, user: r.user });
+  }
+  if (pathname === '/api/model-training/users/update' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    const r = USERS.updateUser(p.name, { role: p.role, password: p.password, annotator: p.annotator });
+    if (r.error) return sendJson(res, p.name && /不存在/.test(r.error) ? 404 : 400, { ok: false, error: r.error });
+    return sendJson(res, 200, { ok: true, user: r.user });
+  }
+  if (pathname === '/api/model-training/users/delete' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const name = (body.data || {}).name;
+    if (!name || !USERS.deleteUser(String(name))) return sendJson(res, 404, { ok: false, error: '用户不存在' });
     return sendJson(res, 200, { ok: true });
   }
   if (pathname === '/api/model-training/me' && req.method === 'GET') {

@@ -31,6 +31,7 @@ const { handleDatasetToolsRequest } = require('./routes/dataset-tools-router');
 const { handleExperimentReportRequest } = require('./routes/experiment-report');
 const AUDIT = require('./routes/audit');
 const TOKENS = require('./routes/tokens');
+const USERS = require('./routes/users');
 
 const MIME = {
   '.html': 'text/html;charset=utf-8',
@@ -108,10 +109,17 @@ function safeEq(a, b) {
   if (ba.length !== bb.length) return false;
   return crypto.timingSafeEqual(ba, bb);
 }
+// 校验账号：优先 .env 管理员（MT_USERNAME/MT_PASSWORD），其次 users.json 中的多用户账号。
+// 返回 { actor, role, annotator, envAdmin } 或 null。
 function checkCredentials(username, password) {
   const u = process.env.MT_USERNAME || 'admin';
   const p = process.env.MT_PASSWORD || authToken;   // 未设密码时复用访问令牌
-  return safeEq(username, u) && safeEq(password, p);
+  if (safeEq(username, u) && safeEq(password, p)) {
+    return { actor: username, role: 'admin', annotator: '', envAdmin: true };
+  }
+  const user = USERS.authenticate(username, password);
+  if (user) return { actor: user.name, role: user.role, annotator: user.annotator || '', envAdmin: false };
+  return null;
 }
 
 function handleLogin(req, res, url) {
@@ -133,14 +141,19 @@ function handleLogin(req, res, url) {
       res.end(JSON.stringify({ ok: false, error: '失败次数过多，请 5 分钟后重试' }));
       return;
     }
-    if (checkCredentials(username, password)) {
-      AUDIT.record({ event: 'auth.login_ok', actor: username, ip, method: 'POST', path: url.pathname, status: 200, detail: '登录成功' });
-      // 登录成功：HttpOnly cookie（JS 不可读，XSS 拿不到）；180 天免登
+    const who = checkCredentials(username, password);
+    if (who) {
+      AUDIT.record({ event: 'auth.login_ok', actor: who.actor, ip, method: 'POST', path: url.pathname, status: 200, detail: '登录成功' });
+      // 登录成功：HttpOnly cookie（JS 不可读，XSS 拿不到）；180 天免登。
+      // .env 管理员沿用 mt_token；多用户账号（含绑定标注员）签发签名会话 mt_user。
+      const cookieValue = who.envAdmin
+        ? 'mt_token=' + encodeURIComponent(authToken)
+        : 'mt_user=' + encodeURIComponent(USERS.signSession(authToken, who.actor));
       res.writeHead(200, {
         'Content-Type': 'application/json;charset=utf-8',
-        'Set-Cookie': 'mt_token=' + encodeURIComponent(authToken) + '; Path=/; Max-Age=15552000; HttpOnly; SameSite=Lax' + cookieSecureSuffix(req),
+        'Set-Cookie': cookieValue + '; Path=/; Max-Age=15552000; HttpOnly; SameSite=Lax' + cookieSecureSuffix(req),
       });
-      res.end(JSON.stringify({ ok: true }));
+      res.end(JSON.stringify({ ok: true, username: who.actor, role: who.role }));
     } else {
       recordFailedAttempt(ip);
       AUDIT.record({ event: 'auth.login_failed', actor: username || '(未提供)', ip, method: 'POST', path: url.pathname, status: 401, detail: '用户名或密码错误' });
@@ -189,7 +202,16 @@ function isCookieAuth(req) {
   if (req.headers['x-auth-token']) return false;
   const authz = req.headers['authorization'];
   if (typeof authz === 'string' && authz.startsWith('Bearer ')) return false;
-  return /(?:^|;\s*)mt_token=/.test(req.headers.cookie || '');
+  return /(?:^|;\s*)mt_(token|user)=/.test(req.headers.cookie || '');
+}
+
+// 多用户登录会话 cookie（mt_user），返回当前用户记录或 null
+function extractSession(req) {
+  const m = /(?:^|;\s*)mt_user=([^;]+)/.exec(req.headers.cookie || '');
+  if (!m) return null;
+  let raw;
+  try { raw = decodeURIComponent(m[1]); } catch (e) { raw = m[1]; }
+  return USERS.verifySession(authToken, raw);
 }
 
 // CSRF 防护：浏览器同源写请求会带 Origin，跨站请求的 Origin 与 Host 不一致时拒绝
@@ -388,6 +410,17 @@ const server = http.createServer((req, res) => {
     handleLogin(req, res, url);
     return;
   }
+  if (req.pathname === '/api/auth/logout' && req.method === 'POST') {
+    res.writeHead(200, {
+      'Content-Type': 'application/json;charset=utf-8',
+      'Set-Cookie': [
+        'mt_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax' + cookieSecureSuffix(req),
+        'mt_user=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax' + cookieSecureSuffix(req),
+      ],
+    });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
 
   // ---- 鉴权网关：除登录页/vendor 外全部需要令牌 ----
   if (!isPublicPath(req.pathname)) {
@@ -397,12 +430,18 @@ const server = http.createServer((req, res) => {
       req.authActor = process.env.MT_USERNAME || 'admin';
       req.authRole = 'admin';
     } else {
-      const tk = TOKENS.verifyToken(rawToken);
-      if (tk) {
-        req.authActor = 'token:' + tk.name;
-        req.authRole = tk.role;
-        req.annotatorScope = tk.annotator || '';
+      const sess = extractSession(req);
+      if (sess) {
+        req.authActor = sess.name;
+        req.authRole = sess.role;
+        req.annotatorScope = sess.annotator || '';
       } else {
+        const tk = TOKENS.verifyToken(rawToken);
+        if (tk) {
+          req.authActor = 'token:' + tk.name;
+          req.authRole = tk.role;
+          req.annotatorScope = tk.annotator || '';
+        } else {
       if (req.pathname.startsWith('/api/')) {
         sendJSON(res, 401, { ok: false, error: '未授权：访问令牌缺失或无效' });
       } else {
@@ -410,6 +449,7 @@ const server = http.createServer((req, res) => {
         res.end();
       }
       return;
+        }
       }
     }
     // 通过 ?token= 访问时下发 cookie（兼容自动化脚本）；HttpOnly 防脚本读取
@@ -427,6 +467,10 @@ const server = http.createServer((req, res) => {
     }
     if (req.pathname.startsWith('/api/model-training/tokens')) {
       sendJSON(res, 403, { ok: false, error: '仅管理员可管理个人令牌' });
+      return;
+    }
+    if (req.pathname.startsWith('/api/model-training/users')) {
+      sendJSON(res, 403, { ok: false, error: '仅管理员可管理用户账号' });
       return;
     }
     if (req.authRole === 'member' && isWrite && /^\/api\/model-training\/(servers|settings)(\/|$)/.test(req.pathname)) {

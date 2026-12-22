@@ -124,7 +124,7 @@
 - **审计查询**：`GET /api/model-training/audit?event=&q=&limit=`（需登录），顶栏「审计」入口打开弹窗，可按事件类型筛选、关键词搜索最近 200 条记录。
 - **CSRF 同源防护**：使用 cookie 鉴权的写请求（POST/PUT/DELETE/PATCH，非 GET/HEAD/OPTIONS）如携带 `Origin` 且其 host 与 `Host` 不一致则返回 403「跨站请求被拒绝（CSRF 防护）」；携带 `Authorization: Bearer` 或 `X-Auth-Token` 的脚本调用不受影响；无 `Origin` 的非浏览器客户端照常放行。
 - **测试**：新增 `tests/audit.test.js` 10 项（审计模块倒序/事件过滤/关键词搜索/limit；拉起真实 server.js 验证登录审计、跨站 Origin 403、同源放行、Bearer 不受影响、写 API 审计入账与查询、审计接口需鉴权）；本机全量 300 passed, 0 failed（17 套件）。
-- 剩余未做：多用户账号（独立用户名/密码/角色）、2FA/SSO、按用户配额。
+- 剩余未做：2FA/SSO、按用户配额（多用户账号见 v1.12）。
 
 ### P1 数据治理（已完成 v1：内容指纹、PII 扫描/脱敏）
 - **数据集内容指纹**：`routes/model-training.js` 新增 `datasetContentHash(fileName)`（数据文件内容 SHA-256）。新建数据集时写入 `sha256` 与 `sizeBytes`；`listDatasets()` 对历史 `.meta.json` 自愈补 `sha256`；训练任务对象新增 `datasetSha256`（RLCD / kev / LLaMA-Factory 三个分支），与模型注册表、评估报告的评估集指纹共同构成数据血缘。
@@ -315,4 +315,18 @@
 - **路由**：`dataset-tools-router.js`、`dataset-synthesis.js`、`synth-templates.js` 的 embeddingBackend 白名单加入 `local`。
 - **前端**（`tools/model-training.html`）：导入与合成弹窗的 Embedding 后端下拉新增「本地模型（Python · transformers）」，新增 Python 路径输入框（`impEmbedPython`/`synEmbedPython`），参数收集新增 `embeddingPythonBin`。
 - **验证**：本机 `D:/llm-training/models/bge-small-zh-v1.5` + venv python 经 `/api/dataset-tools/analyze` 实测：3 条样本 → 512 维向量，阈值 0.6 去掉 1 条相似样本（余弦 0.6514），耗时约 10.9s（首次含模型加载约 50s）；`tests/embedding-dedup.test.js` 增至 12 项（local 参数透传、假 Python 脚本子进程向量化/去重/失败脱敏、缺 model 报错、真实服务 local 后端 fail-open）；本机全量 473 passed, 0 failed（31 套件）。
-- 剩余未做：多用户账号（独立用户名/密码/角色）、2FA/SSO、按用户配额。
+- 剩余未做：2FA/SSO、按用户配额。
+
+### P1 协作与安全（补充 v1.12：多用户账号）
+
+- **背景**：此前只有一个 `.env` 管理员账号（`MT_USERNAME/MT_PASSWORD`）和 API 令牌，没有可独立登录的用户账号；多人协作只能共用主口令。
+- **模块**（`routes/users.js`，无新依赖）：
+  - `data/model-training/users.json` 保存用户记录 `{name, role, annotator, salt, hash, createdAt, updatedAt}`；密码用 `crypto.scryptSync(password, 16 字节随机盐, 64)` 存为十六进制哈希，`authenticate` 用 `timingSafeEqual` 比较（用户不存在也跑一次 scrypt 降低时序差异）；`listUsers`/`publicRecord` 不返回 `salt/hash`。
+  - `createUser(name, password, role, annotator)`：用户名 2–32 位 `[A-Za-z0-9_.-]`、大小写不敏感查重、密码 ≥ 8 位、角色 `admin/member/viewer`、上限 200 人；绑定标注员（≤40 字）不能配 `viewer`。
+  - `updateUser(name, patch)`：改角色/改密码（重置盐）/改标注员（传空串清除）；`deleteUser(name)`；均即时落盘。
+  - `signSession(secret, name)` / `verifySession(secret, raw)`：`mt_user` cookie = `base64url({u,exp}) + '.' + HMAC-SHA256(authToken, payload)`，有效期 180 天；每次请求重新查用户表，改角色/删用户**立即生效**（无需重新登录/重启）。
+- **接入**（`server.js`）：`checkCredentials` 改为先比 `.env` 管理员再查用户表，返回 `{actor, role, annotator, envAdmin}`；登录成功时 `.env` 管理员写 `mt_token` cookie，普通用户写 `mt_user` cookie，响应 `{ok, username, role}`；新增 `POST /api/auth/logout` 同时清除两个 cookie；`isCookieAuth` 匹配 `mt_token`/`mt_user`；鉴权网关在固定令牌之后解析 `mt_user` 会话并设置 `req.authRole` / `req.annotatorScope`；角色约束沿用令牌规则（viewer 只读、member 禁改服务器/设置/令牌/用户、仅 admin 可访问 `/api/model-training/users*`），标注员账号自动进入既有标注员范围白名单。
+- **路由**（`routes/model-training.js`）：`GET /api/model-training/users`、`POST /api/model-training/users`（创建）、`POST /api/model-training/users/update`、`POST /api/model-training/users/delete`；`GET /api/model-training/me` 返回 `{ok, role, actor, annotator, envAdmin}`。
+- **前端**（`tools/model-training.html`）：body 增加 `role-admin/role-member/role-viewer` 类与 `.admin-only` 规则（非管理员隐藏用户/令牌/设置等入口）；顶栏新增 admin-only「用户」按钮与「退出」按钮；新增 `#usersModal`（新建：用户名/密码/角色/绑定标注员；编辑：点击列表行自动回填角色与标注员、密码留空不变、留空标注员即清除；列表与删除）；退出调用 `POST /api/auth/logout` 后跳转登录页。
+- **测试**（`tests/users.test.js`，新增）：模块 4 项（创建校验/重名/密码强度/角色/标注员、authenticate、updateUser、签名会话篡改·过期·删除失效）+ 真实服务 10 项（创建与列表校验、`.env` 管理员 `mt_token`、普通用户 `mt_user`、member 角色边界、viewer 只读、改角色立即生效、绑定标注员账号进入隔离范围、删除用户后会话 401、logout 清 cookie 与跨站写 CSRF 拒绝、未鉴权 401）；本机全量 **487 passed, 0 failed（32 套件）**；Edge CDP 冒烟：弹窗打开/创建 uibob（member·alice）/回填编辑为 viewer 并清空标注员/删除、375px 无横向溢出、无 JS 错误。
+- 剩余未做：2FA/SSO、按用户配额。
