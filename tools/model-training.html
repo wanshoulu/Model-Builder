@@ -2249,6 +2249,7 @@ a.btn{text-decoration:none}
 // ── 全局状态 ──
 var state = {
   servers: [],
+  serversLoaded: false,
   datasets: [],
   jobs: [],
   models: [],
@@ -2268,6 +2269,14 @@ var state = {
   currentView: 'home',
   openLogJobId: null,
 };
+
+// 外部快照记录：任务/模型由其他实例同步而来，其所属训练服务器未在本实例配置
+function jobServerMissing(j) {
+  return !!(j && j.serverId && state.serversLoaded && !(state.servers || []).some(function (s) { return s.id === j.serverId; }));
+}
+function modelServerMissing(m) {
+  return !!(m && m.serverId && state.serversLoaded && !(state.servers || []).some(function (s) { return s.id === m.serverId; }));
+}
 
 var $ = function (id) { return document.getElementById(id); };
 function ic(name, extra) {
@@ -2410,6 +2419,7 @@ function closeWizard() { closeModal('trainWizard'); }
 async function loadServers() {
   var data = await api('/servers');
   state.servers = data.servers || [];
+  state.serversLoaded = true;
   renderServers();
 }
 function renderServers() {
@@ -3993,20 +4003,22 @@ function renderJobs() {
     var prog = j.progress ? (j.progress.percent || 0) : 0;
     var open = state.openLogJobId === j.id;
     var canResume = (j.status === 'stopped' || j.status === 'failed') && (j.checkpoints || []).length;
+    var srvMissing = jobServerMissing(j);
     var html = '<div class="job-item">' +
       '<div class="job-head">' +
         '<span class="job-name" title="双击重命名" ondblclick="renameJob(\'' + j.id + '\')">' + esc(j.name) + '</span>' +
         '<span class="job-status ' + j.status + '">' + statusText(j.status) + '</span>' +
         (j.clonedFrom ? '<span class="job-status stopped" title="克隆自 ' + esc(j.clonedFrom) + '">克隆</span>' : '') +
         (j.resumedFrom ? '<span class="job-status stopped" title="从 ' + esc(j.resumedFrom) + ' 续训">续训</span>' : '') +
+        (srvMissing ? '<span class="job-status stopped" title="该任务由其他实例同步而来，所属训练服务器未在本实例配置">外部快照</span>' : '') +
         (j.unreachable ? '<span class="job-status stopped" title="服务器暂时不可达，显示的是缓存状态">服务器不可达</span>' : '') +
         '<div class="job-ops">' +
           '<button class="btn btn-ghost btn-sm" onclick="toggleDetail(\'' + j.id + '\')">' + (open ? '收起详情' : '详情') + '</button>' +
-          (j.status === 'running' ? '<button class="btn btn-danger btn-sm" onclick="stopJob(\'' + j.id + '\')">停止</button>' : '') +
-          (canResume ? '<button class="btn btn-primary btn-sm" title="从最新 checkpoint 恢复训练" onclick="resumeJob(\'' + j.id + '\')">' + ic('repeat') + '续训</button>' : '') +
-          (j.status === 'completed' ? '<button class="btn btn-primary btn-sm" onclick="openChat(\'' + j.id + '\')">' + ic('message') + '测试对话</button>' : '') +
-          (j.status === 'completed' && !j.trainMode ? '<button class="btn btn-ghost btn-sm" title="在训练服务器上执行合并导出并登记为模型" onclick="exportModel(\'' + j.id + '\')">' + ic('package') + '导出模型</button>' : '') +
-          '<button class="btn btn-ghost btn-sm" title="用相同配置提交新任务（可改参数）" onclick="cloneJob(\'' + j.id + '\')">克隆</button>' +
+          (j.status === 'running' && !srvMissing ? '<button class="btn btn-danger btn-sm" onclick="stopJob(\'' + j.id + '\')">停止</button>' : '') +
+          (canResume && !srvMissing ? '<button class="btn btn-primary btn-sm" title="从最新 checkpoint 恢复训练" onclick="resumeJob(\'' + j.id + '\')">' + ic('repeat') + '续训</button>' : '') +
+          (j.status === 'completed' && !srvMissing ? '<button class="btn btn-primary btn-sm" onclick="openChat(\'' + j.id + '\')">' + ic('message') + '测试对话</button>' : '') +
+          (j.status === 'completed' && !j.trainMode && !srvMissing ? '<button class="btn btn-ghost btn-sm" title="在训练服务器上执行合并导出并登记为模型" onclick="exportModel(\'' + j.id + '\')">' + ic('package') + '导出模型</button>' : '') +
+          (!srvMissing ? '<button class="btn btn-ghost btn-sm" title="用相同配置提交新任务（可改参数）" onclick="cloneJob(\'' + j.id + '\')">克隆</button>' : '') +
           '<button class="btn btn-danger btn-sm" onclick="delJob(\'' + j.id + '\')">删除</button>' +
         '</div>' +
       '</div>' +
@@ -4062,7 +4074,8 @@ function renderJobs() {
 }
 function toggleDetail(id) {
   state.openLogJobId = state.openLogJobId === id ? null : id;
-  if (state.openLogJobId) refreshOne(id);
+  var j = state.jobs.find(function (x) { return x.id === state.openLogJobId; });
+  if (state.openLogJobId && !jobServerMissing(j)) refreshOne(id);
   renderJobs();
 }
 async function refreshOne(id) {
@@ -4089,7 +4102,7 @@ async function renderDetail(id) {
   ];
   var html = '<div class="detail-tabs">' + tabs.map(function (t) {
     return '<div class="detail-tab' + (detailTab === t[0] ? ' active' : '') + '" onclick="switchDetailTab(\'' + t[0] + '\',\'' + id + '\')">' + t[1] + '</div>';
-  }).join('') + '</div><div id="detail-body-' + id + '"><div style="color:var(--text3);font-size:12px;padding:16px;text-align:center">加载详情数据中…</div></div>';
+  }).join('') + '</div><div id="detail-ext-' + id + '"></div><div id="detail-body-' + id + '"><div style="color:var(--text3);font-size:12px;padding:16px;text-align:center">加载详情数据中…</div></div>';
   box.innerHTML = html;
   // 详情数据必须用完整接口（列表接口为省流量删除了 lossHistory/yaml/logTail）
   try {
@@ -4102,6 +4115,12 @@ async function renderDetail(id) {
   } catch (e) { /* 掉线时退回列表数据 */ }
   var body = $('detail-body-' + id);
   if (!body) return;
+  var extBox = $('detail-ext-' + id);
+  if (extBox) {
+    extBox.innerHTML = jobServerMissing(j)
+      ? '<div class="note note-info">该任务是从其他实例同步的历史快照：所属训练服务器「' + esc(j.serverLabel || j.serverId) + '」未在本实例配置。可查看已同步的详情、Loss 曲线、评估结果、配置与 YAML；刷新、日志、对话、续训、导出与克隆需到原实例操作。</div>'
+      : '';
+  }
 
   if (detailTab === 'overview') {
     var cfg = j.config || {};
@@ -4183,19 +4202,23 @@ async function renderDetail(id) {
       body.innerHTML = '<div class="note">暂无 checkpoint——训练还未保存过（save_steps=' + ((j.config || {}).saveSteps || 500) + '），或任务刚创建。</div>';
     } else {
       body.innerHTML = '<div class="ckpt-list">' +
-        (j.hasFinalAdapter ? '<div class="ckpt-item"><span class="ckpt-name">(final adapter)</span><span class="spacer"></span><span style="color:var(--green);font-weight:600"> 最终产物</span><button class="btn btn-primary btn-sm" onclick="openChat(\'' + id + '\')">测试</button></div>' : '') +
+        (j.hasFinalAdapter ? '<div class="ckpt-item"><span class="ckpt-name">(final adapter)</span><span class="spacer"></span><span style="color:var(--green);font-weight:600"> 最终产物</span>' + (jobServerMissing(j) ? '' : '<button class="btn btn-primary btn-sm" onclick="openChat(\'' + id + '\')">测试</button>') + '</div>' : '') +
         cks.map(function (c) {
           return '<div class="ckpt-item"><span class="ckpt-name">' + esc(c) + '</span><span class="spacer"></span>' +
-            '<button class="btn btn-ghost btn-sm" onclick="resumeJob(\'' + id + '\',\'' + c + '\')">从此续训</button></div>';
+            (jobServerMissing(j) ? '' : '<button class="btn btn-ghost btn-sm" onclick="resumeJob(\'' + id + '\',\'' + c + '\')">从此续训</button>') + '</div>';
         }).join('') +
       '</div>' +
       '<div class="note">续训说明：LLaMA-Factory 会恢复模型权重 + 优化器 + 学习率调度器状态（<code>optimizer.pt / scheduler.pt / trainer_state.json</code>），从中断步继续。注意不要跨不同 batch size 配置续训。</div>';
     }
   } else if (detailTab === 'log') {
-    body.innerHTML = '<div class="log-box" id="fullLog-' + id + '" style="max-height:420px">加载中…</div>' +
-      '<div class="log-pager" id="logPager-' + id + '"></div>';
-    loadFullLog(id);
-    startJobStream(id);
+    if (jobServerMissing(j)) {
+      body.innerHTML = '<div class="note">该任务是从其他实例同步的历史快照，完整日志保存在原训练服务器上，本实例无法读取。</div>';
+    } else {
+      body.innerHTML = '<div class="log-box" id="fullLog-' + id + '" style="max-height:420px">加载中…</div>' +
+        '<div class="log-pager" id="logPager-' + id + '"></div>';
+      loadFullLog(id);
+      startJobStream(id);
+    }
   } else if (detailTab === 'config') {
     var cfg2 = j.config || {};
     var keys = Object.keys(cfg2).filter(function (k) { return k !== 'serverId'; });
@@ -4420,6 +4443,10 @@ async function renderEvalTab(id, body, j) {
   var defaultDs = (ev && ev.evalDataset && ev.evalDataset.id) ||
     (j.evalConfig && j.evalConfig.evalDatasetId) || j.datasetId || '';
   var defaultEngine = (ev && ev.engine) || (j.evalConfig && j.evalConfig.engine) || 'auto';
+  if (jobServerMissing(j)) {
+    body.innerHTML = html + '<div class="note">该任务是从其他实例同步的历史快照：评估所需的训练服务器未在本实例配置，无法在本实例发起评估；仅可查看已同步的评估结果。</div>';
+    return;
+  }
   html += '<div class="eval-toolbar" style="margin-top:12px">' +
     '<div class="field" style="min-width:220px;margin:0"><label>评估集（留出集）</label><select id="evalDs-' + id + '">' +
       state.datasets.map(function (d) {
@@ -5005,6 +5032,7 @@ function renderModels() {
     var stText = m.status === 'completed' ? '已导出' : m.status === 'failed' ? '导出失败' : '导出中';
     var prov = m.provenance || {};
     var ev = prov.evaluation;
+    var msrvMissing = modelServerMissing(m);
     var meta = [
       '<span>' + ic('cpu') + esc(m.baseModel || '—') + '</span>',
       '<span>' + ic('server') + esc(m.serverLabel || '—') + '</span>',
@@ -5015,7 +5043,9 @@ function renderModels() {
       m.fileCount ? '<span>' + ic('folder') + esc(m.fileCount + ' 个文件 · ' + fmtBytes(m.sizeBytes)) + '</span>' : ''
     ].join('');
     var ops = '';
-    if (m.status === 'completed') {
+    if (msrvMissing) {
+      ops += '<span class="kind-tag" title="该模型由其他实例同步而来，所属训练服务器未在本实例配置，无法在本实例对话/部署/下载">外部快照</span>';
+    } else if (m.status === 'completed') {
       ops += '<button class="btn btn-primary btn-sm" onclick="openModelChat(\'' + m.id + '\')">' + ic('message') + '测试对话</button>';
       ops += '<button class="btn btn-ghost btn-sm" onclick="openSvcModal(\'' + m.id + '\')">' + ic('play') + '部署服务</button>';
       ops += '<button class="btn btn-ghost btn-sm" onclick="openModelFiles(\'' + m.id + '\')">' + ic('file') + '文件清单</button>';
@@ -5025,7 +5055,7 @@ function renderModels() {
     } else if (m.status === 'failed') {
       ops += '<button class="btn btn-primary btn-sm" onclick="retryExportModel(\'' + m.jobId + '\')">' + ic('repeat') + '重试导出</button>';
     }
-    ops += '<button class="btn btn-ghost btn-sm" onclick="openModelLog(\'' + m.id + '\')">' + ic('terminal') + '导出日志</button>';
+    if (!msrvMissing) ops += '<button class="btn btn-ghost btn-sm" onclick="openModelLog(\'' + m.id + '\')">' + ic('terminal') + '导出日志</button>';
     ops += '<button class="btn btn-danger btn-sm" onclick="deleteModelOne(\'' + m.id + '\')">' + ic('trash') + '删除</button>';
     return '<div class="model-item">' +
       '<div class="s-icon">' + ic('package') + '</div>' +

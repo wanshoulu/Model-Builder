@@ -371,6 +371,11 @@ function sanitizeServer(s) {
 function findServer(id) {
   return listServers().find(function (s) { return s.id === id; }) || null;
 }
+// 跨实例同步来的历史任务/模型在本实例找不到所属训练服务器时，给出可操作的中文错误
+function missingServerError(serverId) {
+  return '所属训练服务器未在本实例配置（serverId=' + (serverId || '—') +
+    '），该记录可能是从其他实例同步的历史快照，请到原实例执行此操作';
+}
 
 // ── SSH 执行器（ssh2）──────────────────────────────────────────────────
 
@@ -3327,7 +3332,7 @@ async function handleModelTrainingRequest(req, res) {
 
     if (action === 'refresh' && req.method === 'POST') {
       const server = findServer(job.serverId);
-      if (!server) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+      if (!server) return sendJson(res, 400, { ok: false, error: missingServerError(job.serverId) });
       const fresh = await refreshJobStatus(job, server);
       // 全量重建 lossHistory：增量采集（tail 8000 字节窗口）会漏点（两次刷新之间滑出的行），
       // refresh 时直接读完整日志重建，保证曲线完整不丢点
@@ -3387,7 +3392,7 @@ async function handleModelTrainingRequest(req, res) {
 
     if (action === 'stop' && req.method === 'POST') {
       const server = findServer(job.serverId);
-      if (!server) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+      if (!server) return sendJson(res, 400, { ok: false, error: missingServerError(job.serverId) });
       const workdir = server.remoteWorkdir || '~/ai-harbor-training';
       try {
         // 进程树击杀（旧版只杀直接子进程，python 孙进程漏杀占内存）
@@ -3434,7 +3439,7 @@ async function handleModelTrainingRequest(req, res) {
       const prompt = ((body.data || {}).prompt || '').slice(0, 2000);
       if (!prompt) return sendJson(res, 400, { ok: false, error: 'prompt required' });
       const server = findServer(job.serverId);
-      if (!server) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+      if (!server) return sendJson(res, 400, { ok: false, error: missingServerError(job.serverId) });
       const workdir = server.remoteWorkdir || '~/ai-harbor-training';
       const cfg = job.config || {};
       try {
@@ -3465,7 +3470,7 @@ async function handleModelTrainingRequest(req, res) {
     if (action === 'export' && req.method === 'POST') {
       // 生成 merge 导出的说明与远端 yaml
       const server = findServer(job.serverId);
-      if (!server) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+      if (!server) return sendJson(res, 400, { ok: false, error: missingServerError(job.serverId) });
       const workdir = server.remoteWorkdir || '~/ai-harbor-training';
       const cfg = job.config || {};
       const exportName = (job.name || jobId).replace(/[^\w\u4e00-\u9fa5-]/g, '_');
@@ -3509,7 +3514,7 @@ async function handleModelTrainingRequest(req, res) {
     if (action === 'export-run' && req.method === 'POST') {
       // 一键导出：生成 YAML + 分离式启动远端 llamafactory-cli export，并登记模型记录
       const serverE = findServer(job.serverId);
-      if (!serverE) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+      if (!serverE) return sendJson(res, 400, { ok: false, error: missingServerError(job.serverId) });
       try {
         const bodyQ = await parseRequestBody(req);
         const q = (bodyQ && bodyQ.data) || {};
@@ -3531,7 +3536,7 @@ async function handleModelTrainingRequest(req, res) {
       const body = await parseRequestBody(req);
       const p = body.data || {};
       const server = findServer(job.serverId);
-      if (!server) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+      if (!server) return sendJson(res, 400, { ok: false, error: missingServerError(job.serverId) });
       const workdir = server.remoteWorkdir || '~/ai-harbor-training';
       const lines = Math.max(1, Math.min(parseInt(p.lines, 10) || 300, 3000));   // 一次最多 3000 行
       const skip = Math.max(0, parseInt(p.skip, 10) || 0);                        // 起始行（0-based）
@@ -3557,7 +3562,7 @@ async function handleModelTrainingRequest(req, res) {
     // ── 产物浏览（saves/<id>/ 目录树 + 关键文件，对标 OpenAI checkpoints 面板）──
     if (action === 'artifacts' && req.method === 'POST') {
       const server = findServer(job.serverId);
-      if (!server) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+      if (!server) return sendJson(res, 400, { ok: false, error: missingServerError(job.serverId) });
       const workdir = server.remoteWorkdir || '~/ai-harbor-training';
       try {
         const r = await sshExec(server,
@@ -3580,7 +3585,7 @@ async function handleModelTrainingRequest(req, res) {
         return sendJson(res, 400, { ok: false, error: 'kev 决策模型暂不支持从 checkpoint 断点续训（LLaMA-Factory 的 resume_from_checkpoint 不适用于 kev）；可用「克隆」重跑或用 --init_from 初始化新任务。' });
       }
       const server = findServer(job.serverId);
-      if (!server) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+      if (!server) return sendJson(res, 400, { ok: false, error: missingServerError(job.serverId) });
       if (job.status === 'running') return sendJson(res, 400, { ok: false, error: '任务正在运行，不能续训' });
       // 并发锁：服务器上有其他 running 任务时不能并发续训
       const busyOther = listJobs().find(j => j.serverId === server.id && j.status === 'running' && j.id !== job.id);
@@ -3631,7 +3636,7 @@ async function handleModelTrainingRequest(req, res) {
       // kev 决策模型必须走 kev 训练命令；旧实现无条件套 LLaMA-Factory YAML 会跑错引擎。
       if (job.trainMode === 'kev') {
         const serverK = findServer(job.serverId);
-        if (!serverK) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        if (!serverK) return sendJson(res, 400, { ok: false, error: missingServerError(job.serverId) });
         const dsK = listDatasets().find(function (d) { return d.id === job.datasetId; });
         if (!dsK) return sendJson(res, 400, { ok: false, error: '原决策数据集已删除，无法克隆' });
         const busyK = listJobs().find(j => j.serverId === serverK.id && j.status === 'running');
@@ -3663,7 +3668,7 @@ async function handleModelTrainingRequest(req, res) {
         }
       }
       const server = findServer(job.serverId);
-      if (!server) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+      if (!server) return sendJson(res, 400, { ok: false, error: missingServerError(job.serverId) });
       // 并发锁：LF 克隆同样会在目标服务器上立即起训练进程
       const busyC = listJobs().find(j => j.serverId === server.id && j.status === 'running');
       if (busyC) return sendJson(res, 409, { ok: false, error: '服务器上有任务 ' + busyC.id + ' 正在运行，不能并发克隆' });
@@ -3786,31 +3791,31 @@ async function handleModelTrainingRequest(req, res) {
         return sendJson(res, 200, { ok: true, model: cur });
       }
       if (mAction === 'refresh' && req.method === 'POST') {
-        if (!mServer) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        if (!mServer) return sendJson(res, 400, { ok: false, error: missingServerError(model.serverId) });
         const cur = await MODEL_REGISTRY.refreshModel({ model: model, io: buildModelIo(mServer), modelsFile: MODELS_FILE });
         return sendJson(res, 200, { ok: true, model: cur });
       }
       if (mAction === 'chat' && req.method === 'POST') {
-        if (!mServer) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        if (!mServer) return sendJson(res, 400, { ok: false, error: missingServerError(model.serverId) });
         const body = await parseRequestBody(req);
         const prompt = (body.data || {}).prompt || '';
         const out = await MODEL_REGISTRY.chatWithModel({ model: model, io: buildModelIo(mServer), prompt: prompt });
         return sendJson(res, 200, out);
       }
       if (mAction === 'files' && req.method === 'POST') {
-        if (!mServer) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        if (!mServer) return sendJson(res, 400, { ok: false, error: missingServerError(model.serverId) });
         const out = await MODEL_REGISTRY.listModelFiles({ model: model, io: buildModelIo(mServer) });
         return sendJson(res, 200, { ok: true, files: out.files, totalSize: out.totalSize });
       }
       if (mAction === 'log' && req.method === 'GET') {
-        if (!mServer) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        if (!mServer) return sendJson(res, 400, { ok: false, error: missingServerError(model.serverId) });
         const u = new URL(req.url, 'http://localhost');
         const lines = parseInt(u.searchParams.get('lines'), 10) || 300;
         const out = await MODEL_REGISTRY.readModelLog({ model: model, io: buildModelIo(mServer), lines: lines });
         return sendJson(res, 200, { ok: true, log: out.log, totalLines: out.totalLines });
       }
       if (mAction === 'download' && req.method === 'GET') {
-        if (!mServer) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+        if (!mServer) return sendJson(res, 400, { ok: false, error: missingServerError(model.serverId) });
         if (model.status !== 'completed') return sendJson(res, 400, { ok: false, error: '模型导出尚未完成，无法下载' });
         return streamModelArchive(mServer, model, res);
       }

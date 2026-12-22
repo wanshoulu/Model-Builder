@@ -253,3 +253,13 @@
 - **模型对话修复**：`routes/model-registry.js` 的 `buildChatScript` 对已合并导出模型使用 `finetuning_type: "full"`（LLaMA-Factory 0.9.5 仅接受 `lora/oft/freeze/full`，原 `"none"` 触发 AssertionError）。
 - **测试**：`tests/security-hardening.test.js` 增至 25 项（extraEnv 校验 3 项 + lfEnvPrefix 断言更新）；`tests/model-registry.test.js` 对话脚本断言更新为 `finetuning_type=full`；本机全量 415 passed, 0 failed（25 套件）。
 - **本地端到端验证**（本机 RTX A1000 6GB + Qwen3-0.6B + bank-qa-demo-sft）：服务器探测通过 → 平台新建 LoRA 训练任务 completed（483 行日志，约 65s）→ 任务对话无 Traceback → 导出合并模型 completed（7 文件，1.2GB）→ 导出模型对话无 Traceback、中文正常。
+
+### 工程化（补充：跨实例历史快照任务的只读降级）
+- **背景**：线上 Linux 实例（无 GPU）同步了本机 Windows 实例的 `jobs/` 与 `models.json` 用于查看历史；这些记录的 `serverId`（`srv-mw9kgshe2l5d`）在线上 `servers.json` 中不存在，用户点开任务详情触发 `POST /jobs/:id/refresh` 返回 400（`server config missing`）。
+- **前端**（`tools/model-training.html`）：
+  - `state.serversLoaded` 标记服务器列表是否已加载；新增 `jobServerMissing(j)` / `modelServerMissing(m)`（仅当 serversLoaded 且 serverId 非空且不在已配置服务器中时判定为「外部快照」）。
+  - 任务卡片：外部快照显示「外部快照」标签，隐藏停止/续训/测试对话/导出模型/克隆按钮（保留详情/删除）；`toggleDetail` 不再对外部快照自动发 refresh。
+  - 详情：顶部 `#detail-ext-<id>` 说明条（可查看详情/Loss/评估/配置/YAML，刷新/日志/对话/续训/导出/克隆需到原实例）；日志页签不请求后端；Checkpoint 页签隐藏测试/续训按钮；评估页签不显示发起评估工具条。
+  - 模型卡片：外部快照显示标签，隐藏测试对话/部署服务/文件清单/下载/刷新状态/重试导出/导出日志（保留删除）。
+- **后端**（`routes/model-training.js`）：新增 `missingServerError(serverId)`，任务 refresh/stop/chat/export/export-run/log/artifacts/resume/clone 与模型 refresh/chat/files/log/download 在找不到所属服务器时返回可操作中文错误（含 serverId，提示可能是其他实例同步的历史快照、请到原实例操作）。
+- **测试**：新增 `tests/external-snapshot.test.js` 10 项（两个判断函数的边界、前端降级规则存在性、后端错误文案与路由使用）；本机全量 425 passed, 0 failed（26 套件）。
