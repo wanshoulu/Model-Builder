@@ -138,7 +138,7 @@ function handleLogin(req, res, url) {
       // 登录成功：HttpOnly cookie（JS 不可读，XSS 拿不到）；180 天免登
       res.writeHead(200, {
         'Content-Type': 'application/json;charset=utf-8',
-        'Set-Cookie': 'mt_token=' + encodeURIComponent(authToken) + '; Path=/; Max-Age=15552000; HttpOnly; SameSite=Lax',
+        'Set-Cookie': 'mt_token=' + encodeURIComponent(authToken) + '; Path=/; Max-Age=15552000; HttpOnly; SameSite=Lax' + cookieSecureSuffix(req),
       });
       res.end(JSON.stringify({ ok: true }));
     } else {
@@ -171,9 +171,17 @@ function extractToken(req, url) {
   return '';
 }
 
-// 无需令牌即可访问的静态资源（登录页与其依赖）
+// HTTPS 反向代理后为 cookie 追加 Secure（直连 HTTP 时沿用原行为，避免本地开发无法登录）
+function cookieSecureSuffix(req) {
+  if (req.socket && req.socket.encrypted) return '; Secure';
+  if (process.env.MT_TRUST_PROXY === '1' && String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https') return '; Secure';
+  return '';
+}
+
+// 无需令牌即可访问的静态资源（登录页与其依赖）：逐项放行，不放开整个目录
+const PUBLIC_STATIC = new Set(['/tools/login.html', '/tools/vendor/plotly.min.js', '/tools/vendor/PLOTLY-LICENSE.txt']);
 function isPublicPath(p) {
-  return p === '/tools/login.html' || p.startsWith('/tools/vendor/');
+  return PUBLIC_STATIC.has(p);
 }
 
 // 仅当请求依赖 cookie 鉴权时才做 CSRF 同源校验；携带 Authorization / X-Auth-Token 的脚本调用不受影响
@@ -243,6 +251,21 @@ function auditMutatingApi(req, res) {
 // 预压缩 gzip/brotli，并用 ETag 支持 304 协商。
 const COMPRESSIBLE_EXT = new Set(['.html', '.css', '.js', '.json', '.svg', '.txt']);
 const staticCache = new Map();   // filePath -> { mtimeMs, size, etag, ext, data, gzip, br }
+const TOOLS_DIR = path.join(__dirname, 'tools');
+
+// 静态资源只允许 tools/ 下的页面与前端资源：data/（auth.json 主令牌、servers.json 服务器凭据、
+// 数据集与任务记录）、.env 与后端源码绝不通过静态服务暴露。
+function resolveStaticFile(pathname) {
+  const rel = pathname === '/' ? 'tools/model-training.html' : String(pathname || '').replace(/^\/+/, '');
+  let decoded;
+  try { decoded = decodeURIComponent(rel); } catch (e) { return null; }
+  if (!decoded || decoded.indexOf('\0') !== -1) return null;
+  const abs = path.resolve(__dirname, decoded);
+  if (!abs.startsWith(TOOLS_DIR + path.sep)) return null;
+  const segments = path.relative(TOOLS_DIR, abs).split(path.sep);
+  if (segments.some(s => s.startsWith('.'))) return null;
+  return abs;
+}
 
 function loadStaticFile(filePath, done) {
   fs.stat(filePath, (err, st) => {
@@ -270,11 +293,10 @@ function loadStaticFile(filePath, done) {
 
 function serveStatic(req, res) {
   if (res.headersSent) return;
-  let filePath = path.join(__dirname, req.pathname === '/' ? 'tools/model-training.html' : req.pathname);
-  // 防目录穿越
-  if (!filePath.startsWith(__dirname + path.sep)) {
-    res.writeHead(403, { 'Content-Type': 'text/plain;charset=utf-8' });
-    res.end('403 Forbidden');
+  const filePath = resolveStaticFile(req.pathname);
+  if (!filePath) {
+    res.writeHead(404, { 'Content-Type': 'text/plain;charset=utf-8' });
+    res.end('404 Not Found');
     return;
   }
   loadStaticFile(filePath, (err, entry) => {
@@ -318,7 +340,19 @@ function serveStatic(req, res) {
 }
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, 'http://' + req.headers.host);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  // 畸形 Host / 绝对形式 URL 会让 new URL() 抛异常：必须在这里兜住并回 400，
+  // 否则未捕获异常会直接终止进程（远程 DoS）。
+  let url;
+  try {
+    url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+  } catch (e) {
+    res.writeHead(400, { 'Content-Type': 'text/plain;charset=utf-8' });
+    res.end('400 Bad Request');
+    return;
+  }
   req.pathname = url.pathname;
 
   if (req.pathname === '/') { res.writeHead(302, { Location: '/tools/model-training.html' }); res.end(); return; }
@@ -379,7 +413,7 @@ const server = http.createServer((req, res) => {
     }
     // 通过 ?token= 访问时下发 cookie（兼容自动化脚本）；HttpOnly 防脚本读取
     if (queryToken && tokenEquals(queryToken) && !req.headers.cookie) {
-      res.setHeader('Set-Cookie', 'mt_token=' + encodeURIComponent(queryToken) + '; Path=/; Max-Age=15552000; HttpOnly; SameSite=Lax');
+      res.setHeader('Set-Cookie', 'mt_token=' + encodeURIComponent(queryToken) + '; Path=/; Max-Age=15552000; HttpOnly; SameSite=Lax' + cookieSecureSuffix(req));
     }
   }
 

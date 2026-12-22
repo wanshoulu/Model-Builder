@@ -2812,6 +2812,7 @@ async function analyzeImport() {
         '<b>布局嗅探</b>：' + esc(data.layout.layout) + '（置信度 ' + Math.round(data.layout.confidence * 100) + '%）— ' + esc(data.layout.reason) + '<br>' +
         '<b>质检漏斗（7 段）</b>：' + f.total + ' 条 → <b>' + f.passed + ' 条</b> 通过（' + (f.passRate * 100).toFixed(0) + '%）<br>' +
         f.stages.filter(s => s.removed > 0).map(s => '· ' + esc(s.stage) + ' 拦 ' + s.removed + ' 条：' + esc(s.reason)).join('<br>') +
+        thresholdHintHtml(f) +
         (f.mergedCount ? '<br><b>去重策略</b>：合并（' + f.mergedCount + ' 条重复样本并入保留样本）' : '') +
         qHtml +
       '</div>' +
@@ -3179,6 +3180,14 @@ async function stopSynthTask(taskId, mode) {
 }
 // 渲染合成结果（同步与任务模式共用；isTask=任务模式允许部分结果）
 var synLastResult = null;
+// 语义去重阈值建议（来自后端 dataset-tools 的 suggestedThreshold）
+function thresholdHintHtml(f) {
+  if (!f || !Array.isArray(f.stages)) return '';
+  var st = f.stages.filter(function (s) { return s && s.stage === 'semantic_dedup' && s.suggestedThreshold; })[0];
+  if (!st) return '';
+  var used = st.reason && (st.reason.match(/≥\s*([0-9.]+)/) || [])[1];
+  return '<br><span class="hint">语义去重阈值建议：' + st.suggestedThreshold + (used ? '（本次实际 ' + used + '）' : '') + '</span>';
+}
 function renderSynthResult(data, mode, isTask) {
   synLastResult = Object.assign({ mode: mode }, data);
   var f = data.funnel || { total: 0, passed: 0, stages: [] };
@@ -3187,6 +3196,7 @@ function renderSynthResult(data, mode, isTask) {
   var html = '<div class="note note-ok">' +
     '<b>' + title + '</b>：原始 ' + (data.rawCount !== undefined ? data.rawCount : f.total) + ' 条 → 漏斗通过 <b>' + (f.passed || samples.length) + '</b> 条<br>' +
     f.stages.filter(s => s.removed > 0).map(s => '· ' + esc(s.stage) + ' 拦 ' + s.removed).join('<br>') +
+    thresholdHintHtml(f) +
     '</div>';
     if (f.quality) html += '<div class="hint">质量评分（⑥）：均值 ' + f.quality.average + ' · 中位 ' + f.quality.median + ' · 阈值 ' + f.quality.threshold + '</div>';
     if (f.llmJudge) html += '<div class="hint">LLM 裁判（⑦）：判定 ' + f.llmJudge.judgedOk + '/' + f.llmJudge.judged + ' 条 · 均分 ' + (f.llmJudge.average == null ? '—' : f.llmJudge.average) + ' · 失败 ' + f.llmJudge.failed + ' · 未覆盖 ' + f.llmJudge.unjudged + '</div>';

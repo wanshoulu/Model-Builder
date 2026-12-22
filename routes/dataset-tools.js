@@ -191,6 +191,7 @@ function qualityFunnel(samples, opts) {
     }
     report.stages.push(entry);
     cur = kept;
+    return entry;
   };
 
   // ① 精确去重（规范化后哈希——空格/大小写折叠）
@@ -270,6 +271,9 @@ function qualityFunnel(samples, opts) {
     };
     const grams = cur.map(s => ngrams(fpText(s), 3));
     const kept = [], keptGrams = [], merges = [];
+    // 每条样本与已保留样本的最相似值（用于阈值自动推荐；重复样本在命中阈值后提前结束，
+    // 其 best 是“至少 ≥ threshold”，不影响推荐方向）
+    const bestSims = [];
     // 倒排索引预筛：只对共享 ≥1 个 gram 的候选对计算 Jaccard（inter=0 时必为 0，跳过
     // 不改变结果）——不相似语料从 O(n²) 全对比降为近似线性，避免大库同步阻塞事件循环
     const gramIndex = new Map();
@@ -277,6 +281,7 @@ function qualityFunnel(samples, opts) {
       const a = grams[i];
       let dup = false;
       let dupJ = -1;
+      let best = 0;
       if (a.size) {
         const cand = new Set();
         for (const g of a) { const list = gramIndex.get(g); if (list) for (const j of list) cand.add(j); }
@@ -285,9 +290,11 @@ function qualityFunnel(samples, opts) {
           let inter = 0;
           for (const g of a) if (b.has(g)) inter++;
           const jaccard = inter / (a.size + b.size - inter);
+          if (jaccard > best) best = jaccard;
           if (jaccard >= threshold) { dup = true; dupJ = j; break; }
         }
       }
+      bestSims.push(best);
       if (!dup) {
         kept.push(cur[i]); keptGrams.push(a); merges.push([]);
         const idx = keptGrams.length - 1;
@@ -297,9 +304,31 @@ function qualityFunnel(samples, opts) {
       }
     }
     if (strategy === 'merge') merges.forEach((idx, k) => { if (idx.length) addMerge('semantic_dedup', k, idx); });
-    drop('semantic_dedup', kept,
+    const semEntry = drop('semantic_dedup', kept,
       `3-gram Jaccard ≥ ${threshold}（近似语义重复）` + (strategy === 'merge' ? '（合并策略：保留首条并记录合并数）' : ''),
       merges);
+    // 阈值推荐：统计「与已保留样本最相似度」在若干候选阈值上的分布，取分布骤降处
+    //（高相似重复簇的边界）。纯启发式、只作建议，不改动本次实际使用的阈值。
+    {
+      const cands = [0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 0.92, 0.95, 0.98];
+      const counts = {};
+      for (const t of cands) {
+        let c = 0;
+        for (const v of bestSims) if (v >= t) c++;
+        counts[t] = c;
+      }
+      let suggested = 0.85;
+      if (counts[0.6] > 0) {
+        let bestDrop = 0, bestT = 0;
+        for (let k = 0; k < cands.length - 1; k++) {
+          const d = counts[cands[k]] - counts[cands[k + 1]];
+          if (d > bestDrop) { bestDrop = d; bestT = cands[k]; }
+        }
+        if (bestDrop > 0) suggested = bestT;
+      }
+      semEntry.suggestedThreshold = suggested;
+      semEntry.similarityCounts = counts;
+    }
   }
 
   // ⑤ 结构完整性（按目标 kind 检查必填字段——与工作台保存校验同源）

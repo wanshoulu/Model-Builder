@@ -177,7 +177,7 @@
 - **接口**：`POST /api/dataset-tools/analyze`、`POST /api/dataset-tools/convert`、`POST /api/dataset-tools/synthesize`、`POST /api/dataset-tools/synth-tasks` 接受 `embeddingDedup/embeddingBackend/embeddingModel/embeddingBaseUrl/embeddingApiKey/embeddingThreshold/embeddingMaxSamples`；返回 `funnel.embeddingDedup` 摘要；转换 provenance 与合成 task.rules 记录 embedding 配置（密钥不落盘）。
 - **前端**：导入弹窗与合成弹窗的「高级选项」增加「Embedding 语义去重」勾选、后端（cloud/remote）、阈值、模型、Base URL、Key、最大样本数；报告与合成结果展示 embedding 去重统计（embedded/removed/skipped/failed）。
 - **测试**：新增 `tests/embedding-dedup.test.js` 9 项（余弦/归一化、阈值与保留先出现者、maxSamples 截断、fail-open 脱敏、embedderFromParams、qualityFunnelAsync 集成；真实服务未鉴权 401、analyze 远端假 embedding 服务去重、非法地址 fail-open）；本机全量 379 passed, 0 failed（24 套件）；浏览器冒烟（导入弹窗新增字段存在、375px 无横向溢出、无 JS 错误）通过。
-- 剩余未做：本地 embedding 模型（需 Python 运行时）、去重阈值自动推荐、跨数据集去重。
+- 剩余未做：本地 embedding 模型（需 Python 运行时）、跨数据集去重。
 
 ### P1 数据合成（补充 v1：合成模板）
 - **模块**：新增 `routes/synth-templates.js`（`data/model-training/synth-templates.json`，原子写，最多 100 个）：内置 3 个模板（客服问答·标准 SFT / 文档问答·RAG SFT / 偏好对·A/B 对比），自定义模板字段白名单（敏感字段 apiKey/baseUrl/judgeApiKey 不落盘），内置模板不可修改/删除，`applyTemplate` 只补缺省值（显式参数优先），引用不存在的模板 fail-closed。
@@ -242,7 +242,7 @@
   - `routes/model-training.js`：`compactFunnel` 保留 `dedupStrategy / mergedCount`，`normalizeProvenance` 白名单新增 `dedupStrategy`。
 - **前端**：导入弹窗新增「去重策略」下拉（删除重复样本 / 合并重复样本），`impQualityParams()` 随 analyze / convert 一并提交；质检报告展示合并条数。
 - **测试**：`tests/synth-capabilities.test.js` 增至 11 项（新增 4 项：drop 默认、merge 精确去重合并组与下标、merge 语义去重合并组、无重复）；新增 `tests/dedup-merge.test.js` 6 项（模块 3 项 + 真实服务 3 项：analyze merge/drop 报告、convert 血缘 rules 与 funnel.mergedCount）；本机全量 412 passed, 0 failed（25 套件）。
-- 剩余未做：跨数据集去重、去重阈值自动推荐。
+- 剩余未做：跨数据集去重、按标注员权限隔离、κ 多分类版本。
 
 ### 工程化（补充：训练服务器自定义环境变量 extraEnv + 本地端到端验证）
 - **背景**：本地环境同时存在 LLaMA-Factory 0.9.5（要求 transformers<=5.6.0）与 kev（要求 transformers>=5.17）的版本冲突；平台需允许在不改全局 venv 的前提下为 LLaMA-Factory 命令注入环境变量。
@@ -263,3 +263,14 @@
   - 模型卡片：外部快照显示标签，隐藏测试对话/部署服务/文件清单/下载/刷新状态/重试导出/导出日志（保留删除）。
 - **后端**（`routes/model-training.js`）：新增 `missingServerError(serverId)`，任务 refresh/stop/chat/export/export-run/log/artifacts/resume/clone 与模型 refresh/chat/files/log/download 在找不到所属服务器时返回可操作中文错误（含 serverId，提示可能是其他实例同步的历史快照、请到原实例操作）。
 - **测试**：新增 `tests/external-snapshot.test.js` 10 项（两个判断函数的边界、前端降级规则存在性、后端错误文案与路由使用）；本机全量 425 passed, 0 failed（26 套件）。
+
+### 安全（补充：静态文件暴露收敛 + HTTP 健壮性 + 响应头）
+- **背景**：审计发现 `serveStatic` 把任意路径映射到仓库根目录，已认证用户（含 viewer 令牌）可读取 `/data/model-training/auth.json`（含主令牌）、`servers.json`（服务器凭据）、`tokens.json` 与后端源码；畸形 Host 或非法 URL 会使 `new URL()` 抛未捕获异常导致进程退出。
+- **修复**（`server.js`）：新增 `resolveStaticFile(pathname)`，仅允许 `tools/` 目录内文件（`/` → `tools/model-training.html`），拒绝 `..`、以 `.` 开头的路径段、空字节与解析后越界；`PUBLIC_STATIC` 白名单收紧为登录页与 Plotly 脚本/许可三个文件；静态响应统一加 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`；入口对 `new URL()` 做 try/catch，异常返回 `400 Bad Request`。
+- **Cookie**：新增 `cookieSecureSuffix(req)`（`req.socket.encrypted` 或 `MT_TRUST_PROXY=1` 且 `x-forwarded-proto` 首值为 https 时加 `Secure`），应用到登录 Set-Cookie 与 `?token=` 下发 cookie。
+- **测试**：新增 `tests/static-exposure.test.js` 10 项与 `tests/http-robustness.test.js` 4 项；本机全量 439 passed, 0 failed（28 套件）。
+
+### P1 数据治理（补充 v1.6：语义去重阈值自动推荐）
+- **后端**（`routes/dataset-tools.js` 质量漏斗 ④）：记录每条样本与已保留样本的最佳相似度，按候选阈值 [0.6,0.7,0.75,0.8,0.85,0.9,0.92,0.95,0.98] 统计分布（`similarityCounts`），取分布骤降处作为 `suggestedThreshold`（无近似重复时回落 0.85）；仅作建议，不改变本次实际阈值；`drop()` 返回阶段对象以便附加字段。
+- **前端**（`tools/model-training.html`）：新增 `thresholdHintHtml(f)`，在导入质检报告与合成结果中显示「语义去重阈值建议：0.90（本次实际 0.85）」。
+- **测试**：新增 `tests/dedup-threshold.test.js` 4 项（无重复默认 0.85、高相似簇建议 ≥0.9 边界、合并策略同样输出、阈值 1.01 关闭去重时仍给建议）；本机全量 443 passed, 0 failed（29 套件）。
