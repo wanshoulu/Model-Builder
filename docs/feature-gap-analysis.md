@@ -242,7 +242,7 @@
   - `routes/model-training.js`：`compactFunnel` 保留 `dedupStrategy / mergedCount`，`normalizeProvenance` 白名单新增 `dedupStrategy`。
 - **前端**：导入弹窗新增「去重策略」下拉（删除重复样本 / 合并重复样本），`impQualityParams()` 随 analyze / convert 一并提交；质检报告展示合并条数。
 - **测试**：`tests/synth-capabilities.test.js` 增至 11 项（新增 4 项：drop 默认、merge 精确去重合并组与下标、merge 语义去重合并组、无重复）；新增 `tests/dedup-merge.test.js` 6 项（模块 3 项 + 真实服务 3 项：analyze merge/drop 报告、convert 血缘 rules 与 funnel.mergedCount）；本机全量 412 passed, 0 failed（25 套件）。
-- 剩余未做：跨数据集去重、按标注员权限隔离、κ 多分类版本。
+- 剩余未做：按标注员权限隔离、κ 多分类版本（跨数据集去重见 v1.7）。
 
 ### 工程化（补充：训练服务器自定义环境变量 extraEnv + 本地端到端验证）
 - **背景**：本地环境同时存在 LLaMA-Factory 0.9.5（要求 transformers<=5.6.0）与 kev（要求 transformers>=5.17）的版本冲突；平台需允许在不改全局 venv 的前提下为 LLaMA-Factory 命令注入环境变量。
@@ -274,3 +274,12 @@
 - **后端**（`routes/dataset-tools.js` 质量漏斗 ④）：记录每条样本与已保留样本的最佳相似度，按候选阈值 [0.6,0.7,0.75,0.8,0.85,0.9,0.92,0.95,0.98] 统计分布（`similarityCounts`），取分布骤降处作为 `suggestedThreshold`（无近似重复时回落 0.85）；仅作建议，不改变本次实际阈值；`drop()` 返回阶段对象以便附加字段。
 - **前端**（`tools/model-training.html`）：新增 `thresholdHintHtml(f)`，在导入质检报告与合成结果中显示「语义去重阈值建议：0.90（本次实际 0.85）」。
 - **测试**：新增 `tests/dedup-threshold.test.js` 4 项（无重复默认 0.85、高相似簇建议 ≥0.9 边界、合并策略同样输出、阈值 1.01 关闭去重时仍给建议）；本机全量 443 passed, 0 failed（29 套件）。
+
+### P1 数据治理（补充 v1.7：跨数据集去重）
+- **模块**：新增 `routes/cross-dataset-dedup.js`：
+  - `scan(datasets, {threshold, maxPairs})`：按传入顺序把靠前数据集视为保留方，只在「跨数据集」之间比较（同一数据集内部重复仍由导入质检漏斗负责）；精确重复按规范化 JSON（小写 + 空白折叠），近似重复按 3-gram Jaccard ≥ threshold（默认 0.85，钳制到 [0,1]），用精确 map + gram 倒排索引预筛（单样本最多 4000 个候选）。返回 `threshold / datasetCount / totalSamples / duplicateSamples / pairCount / pairs / truncated / byDataset / marks`，`marks[i]` 与数据集样本对齐。
+  - `applyMarks(datasets, marks)`：纯函数，按标记计算每个数据集保留样本与 `before/after/removed`。
+- **路由**（`routes/dataset-tools-router.js`）：`POST /api/dataset-tools/cross-dedup`，请求 `{datasetIds:[...], threshold, apply|mode:'apply'}`；校验至少两个数据集、ID 合法（`^[A-Za-z0-9_.-]+$` 且不含 `..`）、每个数据集不超过 20 万样本；`report` 模式只读返回报告与样本对预览（最多 300 对）；`apply` 模式只清理被标记样本：JSONL 重写 JSONL、其余写 JSON，更新 meta（`count / sizeBytes / sha256 / updatedAt`，`provenance.crossDedup = {at, removed, before, after, datasetIds, threshold, keptByOrder}`），数据集版本在下次同步时自动生成新快照。
+- **前端**（`tools/model-training.html`）：数据集视图工具栏新增「跨数据集去重」按钮；弹窗 `crossDedupModal` 列出数据集（勾选生成优先级，可 ↑/↓ 调序）、阈值输入、扫描/清理按钮；报告显示比较数据集数/样本数/重复条数/样本对表格（保留方与重复方名称、序号、预览、相似度、精确/近似），清理前 `confirm` 确认，完成后刷新数据集列表。
+- **测试**：新增 `tests/cross-dataset-dedup.test.js` 11 项（模块 6 项：跨数据集精确重复、近似阈值命中/拒绝、同数据集内部不标记、三数据集每样本只记一次、applyMarks 计数、阈值钳制与默认值；真实服务 5 项：report 只读、apply 清理 + 血缘 + 自动版本、至少两个数据集/非法 ID/不存在数据集三类 400）；本机全量 454 passed, 0 failed（30 套件）；Edge CDP 冒烟通过（弹窗打开、勾选优先级、扫描报告 1 对重复、清理后数据集 B 变为 1 条、375px 无横向溢出、0 异常）。
+- 剩余未做：按标注员权限隔离、κ 多分类版本。

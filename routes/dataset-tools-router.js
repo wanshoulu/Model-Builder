@@ -27,7 +27,9 @@ const { synthesize, listEngines, createLlmJudge, startSynthTask, getSynthTask, s
 const { embedderFromParams } = require('./embedding-dedup');
 const synthTemplates = require('./synth-templates');
 const { guardImportPath } = require('./path-guard');
-const { normalizeProvenance } = require('./model-training');  // 导入与合成注册共用同一套血缘规范
+const { normalizeProvenance, parseDatasetFile } = require('./model-training');  // 导入与合成注册共用同一套血缘规范
+const CD = require('./cross-dataset-dedup');
+const crypto = require('node:crypto');
 
 // 质检参数统一构造：导入与合成共用同一套 7 段漏斗，避免两处阈值漂移
 function buildFunnelOptions(p, sniff, targetKind) {
@@ -430,6 +432,73 @@ async function handleDatasetToolsRequest(req, res) {
       return sendJson(res, 200, { ok: true, task });
     }
     return sendJson(res, 200, { ok: true, task });
+  }
+
+  // ── 跨数据集去重：只读分析（report）或按优先级清理（apply）──
+  if (pathname === '/api/dataset-tools/cross-dedup' && req.method === 'POST') {
+    const body = await parseRequestBody(req, 10 * 1024 * 1024);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    const ids = Array.isArray(p.datasetIds) ? p.datasetIds.slice(0, 20) : [];
+    if (ids.length < 2) return sendJson(res, 400, { ok: false, error: '至少选择两个数据集进行跨数据集去重' });
+    if (ids.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_.-]+$/.test(id) || id.includes('..'))) {
+      return sendJson(res, 400, { ok: false, error: '非法数据集 ID' });
+    }
+    const apply = p.apply === true || p.mode === 'apply';
+    let loaded;
+    try {
+      loaded = ids.map(id => {
+        const metaFile = path.join(DATASETS_DIR, id + '.meta.json');
+        if (!fs.existsSync(metaFile)) throw new Error('数据集不存在：' + id);
+        const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+        const file = path.join(DATASETS_DIR, String(meta.fileName || ''));
+        if (!meta.fileName || !fs.existsSync(file)) throw new Error('数据文件不存在：' + (meta.name || id));
+        const samples = parseDatasetFile(meta.fileName, fs.readFileSync(file, 'utf8'));
+        if (!Array.isArray(samples)) throw new Error('数据集解析结果不是数组：' + (meta.name || id));
+        return { id: meta.id, name: meta.name, kind: meta.kind, formatting: meta.formatting, fileName: meta.fileName, meta, samples };
+      });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
+    if (loaded.some(d => d.samples.length > 200000)) return sendJson(res, 400, { ok: false, error: '单个数据集样本数超过 20 万上限' });
+    const report = CD.scan(loaded, { threshold: p.threshold });
+    let applied = null;
+    if (apply && report.duplicateSamples > 0) {
+      const kept = CD.applyMarks(loaded, report.marks);
+      applied = [];
+      for (let i = 0; i < loaded.length; i++) {
+        const d = loaded[i], k = kept[i];
+        if (!k.removed) { applied.push({ id: d.id, name: d.name, removed: 0, count: d.samples.length }); continue; }
+        const file = path.join(DATASETS_DIR, d.fileName);
+        if (/\.jsonl$/i.test(d.fileName)) {
+          fs.writeFileSync(file, k.samples.map(s => JSON.stringify(s)).join('\n') + '\n', 'utf8');
+        } else {
+          STORE.writeJsonSync(file, k.samples);
+        }
+        const prov = Object.assign({}, d.meta.provenance || {}, {
+          crossDedup: {
+            at: Date.now(), removed: k.removed, before: k.before, after: k.after,
+            datasetIds: ids, threshold: report.threshold, keptByOrder: true,
+          },
+        });
+        const buf = fs.readFileSync(file);
+        const newMeta = Object.assign({}, d.meta, {
+          count: k.after, provenance: prov, sizeBytes: buf.length,
+          sha256: crypto.createHash('sha256').update(buf).digest('hex'), updatedAt: Date.now(),
+        });
+        STORE.writeJsonSync(path.join(DATASETS_DIR, d.id + '.meta.json'), Object.assign({}, newMeta, { samples: undefined }));
+        applied.push({ id: d.id, name: d.name, removed: k.removed, count: k.after });
+      }
+    }
+    return sendJson(res, 200, {
+      ok: true, applied,
+      report: {
+        threshold: report.threshold, datasetCount: report.datasetCount,
+        totalSamples: report.totalSamples, duplicateSamples: report.duplicateSamples,
+        pairCount: report.pairCount, truncated: report.truncated,
+        byDataset: report.byDataset, pairs: report.pairs,
+      },
+    });
   }
 
   return false;

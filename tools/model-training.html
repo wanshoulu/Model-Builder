@@ -778,6 +778,7 @@ a.btn{text-decoration:none}
         <button class="btn btn-ghost" onclick="openDsModal()"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>手动新建</button>
         <button class="btn btn-primary" onclick="openImportModal()"><svg class="ic" aria-hidden="true"><use href="#i-import"/></svg>导入并质检</button>
         <button class="btn btn-ghost" onclick="openSynthModal()"><svg class="ic" aria-hidden="true"><use href="#i-sparkles"/></svg>自动合成</button>
+        <button class="btn btn-ghost" onclick="openCrossDedup()"><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>跨数据集去重</button>
       </div>
       <div class="note">
         <b>格式说明</b>（LLaMA-Factory 标准）：<br>
@@ -2218,6 +2219,24 @@ a.btn{text-decoration:none}
   </div>
 </div>
 
+<div class="modal-mask" id="crossDedupModal" role="dialog" aria-modal="true" aria-labelledby="crossDedupTitle">
+  <div class="modal" style="width:min(900px,94vw)">
+    <h3 id="crossDedupTitle">跨数据集去重</h3>
+    <div class="panel-desc">按下方顺序比较多个数据集：靠前数据集视为「保留方」，靠后数据集中与之重复（精确或近似）的样本会被标记；确认后可一键清理被标记的样本（会记录到数据集血缘并自动生成新版本）。</div>
+    <div id="cdDsList" style="display:flex;flex-direction:column;gap:6px;max-height:30vh;overflow:auto;margin-bottom:8px"></div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      <label class="note" style="margin:0;border:0;padding:0;background:none;display:inline-flex;align-items:center;gap:4px">相似度阈值
+        <input id="cdThreshold" type="number" min="0" max="1" step="0.01" value="0.85" style="width:90px" aria-label="相似度阈值">
+      </label>
+      <button class="btn btn-ghost btn-sm" onclick="runCrossDedup(false)">扫描重复</button>
+      <button class="btn btn-primary btn-sm" onclick="runCrossDedup(true)">清理重复样本</button>
+      <button class="btn btn-ghost btn-sm" onclick="closeModal('crossDedupModal')">关闭</button>
+    </div>
+    <div id="cdReport" class="note" style="margin:0 0 8px"></div>
+    <div id="cdReportList" style="max-height:38vh;overflow:auto"></div>
+  </div>
+</div>
+
 <div class="modal-mask" id="tokensModal" role="dialog" aria-modal="true" aria-labelledby="tokensModalTitle">
   <div class="modal" style="width:min(780px,94vw)">
     <h3 id="tokensModalTitle">个人 API 令牌 <span style="font-size:12px;color:var(--text3);font-weight:400">用于脚本/CI 调用，明文只显示一次；主令牌仍可在 .env 配置</span></h3>
@@ -2662,6 +2681,92 @@ function renderDatasetOptions() {
     ev.innerHTML = '<option value="">— 与训练集相同（会有泄漏警告）—</option>' + options;
     ev.value = state.datasets.some(function (d) { return d.id === prev; }) ? prev : '';
   }
+}
+// ── 跨数据集去重 ──
+var crossDedupSel = [];
+function openCrossDedup() {
+  crossDedupSel = [];
+  $('cdReport').textContent = '';
+  $('cdReportList').innerHTML = '';
+  $('cdThreshold').value = '0.85';
+  renderCrossDedupList();
+  openModal('crossDedupModal');
+}
+function renderCrossDedupList() {
+  var wrap = $('cdDsList');
+  if (!state.datasets.length) { wrap.innerHTML = '<div class="empty">还没有数据集</div>'; return; }
+  wrap.innerHTML = state.datasets.map(function (d) {
+    var idx = crossDedupSel.indexOf(d.id);
+    var sel = idx >= 0;
+    var kindName = { sft: '指令微调', preference: '偏好', pretrain: '预训练', decision: '决策' }[d.kind] || d.kind;
+    return '<div class="ds-item" style="cursor:default">' +
+      '<input type="checkbox" style="width:auto" aria-label="选择 ' + esc(d.name) + '" ' + (sel ? 'checked ' : '') +
+        'onchange="toggleCrossDedup(\'' + d.id + '\', this.checked)">' +
+      '<span class="kind-tag ' + esc(d.kind) + '">' + kindName + '</span>' +
+      '<div class="d-main">' +
+        '<div class="d-title">' + esc(d.name) + (sel ? ' <span class="tag tag-blue">优先级 ' + (idx + 1) + '</span>' : '') + '</div>' +
+        '<div class="d-meta">' + (d.count || 0) + ' 条样本</div>' +
+      '</div>' +
+      (sel ? '<div class="s-ops">' +
+        '<button class="btn btn-ghost btn-sm" aria-label="上移" ' + (idx === 0 ? 'disabled ' : '') + 'onclick="moveCrossDedup(\'' + d.id + '\',-1)">↑</button>' +
+        '<button class="btn btn-ghost btn-sm" aria-label="下移" ' + (idx === crossDedupSel.length - 1 ? 'disabled ' : '') + 'onclick="moveCrossDedup(\'' + d.id + '\',1)">↓</button>' +
+      '</div>' : '') +
+    '</div>';
+  }).join('');
+}
+function toggleCrossDedup(id, checked) {
+  var i = crossDedupSel.indexOf(id);
+  if (checked && i < 0) crossDedupSel.push(id);
+  if (!checked && i >= 0) crossDedupSel.splice(i, 1);
+  renderCrossDedupList();
+}
+function moveCrossDedup(id, dir) {
+  var i = crossDedupSel.indexOf(id);
+  var j = i + dir;
+  if (i < 0 || j < 0 || j >= crossDedupSel.length) return;
+  var t = crossDedupSel[i]; crossDedupSel[i] = crossDedupSel[j]; crossDedupSel[j] = t;
+  renderCrossDedupList();
+}
+function renderCrossDedupReport(res, applied) {
+  var rep = res.report || {};
+  var html = '比较 ' + (rep.datasetCount || 0) + ' 个数据集、共 ' + (rep.totalSamples || 0) + ' 条样本：发现 ' +
+    (rep.duplicateSamples || 0) + ' 条跨数据集重复（' + (rep.pairCount || 0) + ' 对' +
+    (rep.truncated ? '，明细已截断' : '') + '）';
+  if (applied && res.applied) {
+    html += '。已清理：' + res.applied.filter(function (x) { return x.removed > 0; })
+      .map(function (x) { return esc(x.name) + ' 移除 ' + x.removed + ' 条'; }).join('；');
+  }
+  $('cdReport').textContent = html;
+  var pairs = rep.pairs || [];
+  if (!pairs.length) { $('cdReportList').innerHTML = '<div class="empty">没有发现跨数据集重复</div>'; return; }
+  $('cdReportList').innerHTML = '<div class="dsp-table-wrap"><table class="dsp-table"><thead><tr>' +
+    '<th>保留方（靠前数据集）</th><th>重复方（被清理）</th><th style="width:80px">相似度</th><th style="width:70px">类型</th>' +
+    '</tr></thead><tbody>' +
+    pairs.slice(0, 300).map(function (p) {
+      return '<tr>' +
+        '<td>' + esc(p.kept.datasetName) + ' #' + (p.kept.index + 1) + '<br><span style="color:var(--text2)">' + esc(p.kept.preview) + '</span></td>' +
+        '<td>' + esc(p.dup.datasetName) + ' #' + (p.dup.index + 1) + '<br><span style="color:var(--text2)">' + esc(p.dup.preview) + '</span></td>' +
+        '<td>' + Number(p.similarity).toFixed(3) + '</td>' +
+        '<td>' + (p.type === 'exact' ? '精确' : '近似') + '</td>' +
+      '</tr>';
+    }).join('') + '</tbody></table></div>';
+}
+async function runCrossDedup(apply) {
+  if (crossDedupSel.length < 2) { toast('请至少选择两个数据集', 'err'); return; }
+  var thr = parseFloat($('cdThreshold').value);
+  if (!isFinite(thr)) thr = 0.85;
+  if (apply) {
+    if (!confirm('将按优先级顺序删除靠后数据集中的重复样本，并更新数据集血缘与版本。确定继续？')) return;
+  }
+  try {
+    var res = await api2('/api/dataset-tools/cross-dedup', 'POST', { datasetIds: crossDedupSel.slice(), threshold: thr, apply: !!apply });
+    renderCrossDedupReport(res, apply);
+    if (apply) {
+      toast('已清理跨数据集重复样本');
+      await loadDatasets();
+      renderCrossDedupList();
+    }
+  } catch (e) { toast(e.message || '跨数据集去重失败', 'err'); }
 }
 // ── 数据集导入质检（模块A）──
 function openImportModal() {
