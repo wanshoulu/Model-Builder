@@ -953,6 +953,22 @@ async function refreshJobStatus(job, server) {
       if (gpuHistory.length > 300) gpuHistory = gpuHistory.slice(-300);
     }
     const prevStatus = job.status;
+    // 超时策略：运行中的任务超过 maxRuntimeMin 分钟自动终止（杀进程树 + 标记 failed + 触发重试）
+    let timedOut = false;
+    let timeoutError = '';
+    if (status === 'running' && Number(job.maxRuntimeMin) > 0) {
+      const startedAt = Number(job.startedAt || job.createdAt || 0);
+      const limitMs = Number(job.maxRuntimeMin) * 60000;
+      if (startedAt && Date.now() - startedAt > limitMs) {
+        timedOut = true;
+        timeoutError = '运行超时（超过 ' + job.maxRuntimeMin + ' 分钟），已自动终止';
+        try {
+          await sshExec(server, buildKillTreeCommand(job.id, workdir), 30000);
+          if (isLocal(server)) killTreeWindows(job.id);
+        } catch (e) { /* 杀进程失败也标记超时，避免无限运行 */ }
+        status = 'failed';
+      }
+    }
 
     const updated = Object.assign({}, job, {
       status: status,
@@ -973,6 +989,11 @@ async function refreshJobStatus(job, server) {
       // 且低频对账（每10分钟）会因此跳过它们）
       unreachable: false,
     });
+    if (timedOut) {
+      updated.error = timeoutError;
+      updated.timedOut = true;
+      updated.endedAt = Date.now();
+    }
     console.log('[refresh-debug]', job.id, '| final status=', status, '| hasFinalAdapter=', hasFinalAdapter, '| unreachable-was=', !!job.unreachable);
     saveJob(updated);
     // 训练刚完成 → 排队自动评估（异步，不阻塞状态刷新；只在配置了评估集时触发一次）
@@ -983,6 +1004,11 @@ async function refreshJobStatus(job, server) {
         jobId: updated.id, jobName: updated.name, serverLabel: updated.serverLabel,
         datasetName: updated.datasetName, loss: updated.loss, progress: updated.progress,
       }).catch(function () {});
+      // 终态后推进队列：失败自动重试（受 maxRetries 限制）+ 启动下一个排队任务
+      if (status === 'failed') {
+        try { queueRetryIfNeeded(updated); } catch (e) { /* 重试入队失败不影响刷新 */ }
+      }
+      drainJobQueue(server.id).catch(function () {});
     }
     return updated;
   } catch (e) {
@@ -1773,7 +1799,7 @@ async function tickSweeps() {
         if (changed) SWEEP.saveSweep(sweep, SWEEPS_DIR);
         continue;
       }
-      const busy = jobs.some(function (j) { return j.serverId === sweep.serverId && j.status === 'running'; });
+      const busy = jobs.some(function (j) { return j.serverId === sweep.serverId && (j.status === 'running' || j.status === 'queued'); });
       if (busy) {
         if (changed) SWEEP.saveSweep(sweep, SWEEPS_DIR);
         continue;
@@ -1791,6 +1817,7 @@ async function tickSweeps() {
           sweepId: sweep.id,
           sweepRunIndex: next.index,
           createdBy: sweep.createdBy || '',
+          __noQueue: true,
         });
         out = await submitTrainingJob(p);
       } catch (e) {
@@ -1861,13 +1888,6 @@ async function submitTrainingJob(p) {
     const qErr = quotaError(createdBy, 'job');
     if (qErr) return jobOut(429, { ok: false, error: qErr });
 
-    // GPU 并发锁：同一服务器已有 running 任务时拒绝新训练（训练+评估同卡并发会
-    // 打爆显存/互踩 output_dir；历史缺陷：无任何并发约束）
-    const busyJob = listJobs().find(j => j.serverId === server.id && j.status === 'running');
-    if (busyJob) {
-      return jobOut(409, { ok: false, error: '服务器「' + (server.name || server.id) + '」上任务 ' + busyJob.id + ' 正在运行，同一服务器不允许并发训练；请等待完成或先停止' });
-    }
-
     // ── 后端硬校验（codex 审核 P0：错误配置必须在远端副作用开始前失败）──
     const isRlcd = p.trainMethod === 'rlcd';
     const isDecision = ds.kind === 'decision';
@@ -1923,9 +1943,72 @@ async function submitTrainingJob(p) {
       }
     }
 
-    const jobId = newId('job');
+    // 队列/优先级/超时/重试参数校验
+    const qOptErr = validateQueueOpts(p);
+    if (qOptErr) return jobOut(400, { ok: false, error: qOptErr });
+    const qOpts = parseQueueOpts(p);
+
+    // GPU 并发锁：同一服务器已有 running 任务时，普通提交进入排队（status=queued），
+    // 服务器空闲后由 drainJobQueue 按优先级自动启动；扫描（__noQueue）与队列回放
+    // （__queued）维持 409 语义，由调用方处理。
+    const busyJob = listJobs().find(j => j.serverId === server.id && j.status === 'running');
+    if (busyJob) {
+      if (p.__queued || p.__noQueue) {
+        return jobOut(409, { ok: false, error: '服务器「' + (server.name || server.id) + '」上任务 ' + busyJob.id + ' 正在运行，同一服务器不允许并发训练；请等待完成或先停止' });
+      }
+      const queuedId = newId('job');
+      const workdirQ = server.remoteWorkdir || '~/ai-harbor-training';
+      const cfgQ = Object.assign({}, stripInternal(p), {
+        dataset: ds.name.replace(/\s+/g, '_'),
+        outputDir: 'saves/' + queuedId,
+        isLocal: isLocal(server),
+        serverIsWindows: !!server.windowsShell,
+        seed: p.seed != null ? Number(p.seed) : 42,
+        resolvedAt: Date.now(),
+        resolvedEnv: {
+          node: process.version,
+          platform: process.platform,
+          serverId: server.id,
+          serverName: server.name || (server.username ? server.username + '@' + server.host : '本机'),
+          serverLocal: !!server.local,
+          workdir: workdirQ,
+          datasetFingerprint: ds.id,
+        },
+      });
+      const queuedJob = {
+        id: queuedId,
+        name: p.name || (cfgQ.modelName + ' ' + (cfgQ.stage || 'sft') + ' ' + (cfgQ.finetuningType || 'lora')),
+        serverId: server.id,
+        serverLabel: (server.username || '') + '@' + (server.host || ''),
+        datasetId: ds.id,
+        datasetName: ds.name,
+        datasetSha256: ds.sha256 || datasetContentHash(ds.fileName),
+        config: cfgQ,
+        yaml: '',
+        evalConfig: p.evalConfig || null,
+        status: 'queued',
+        priority: qOpts.priority,
+        maxRuntimeMin: qOpts.maxRuntimeMin,
+        maxRetries: qOpts.maxRetries,
+        retries: Number(p.retries) || 0,
+        retryOf: p.retryOf || null,
+        createdBy: createdBy,
+        createdAt: Date.now(),
+        queuedAt: Date.now(),
+        logLines: 0,
+        logTail: '',
+      };
+      saveJob(queuedJob);
+      return jobOut(200, { ok: true, job: queuedJob, queued: true });
+    }
+
+    const existingQueued = p.__queuedId ? getJob(String(p.__queuedId)) : null;
+    if (p.__queuedId && (!existingQueued || existingQueued.status !== 'queued')) {
+      return jobOut(409, { ok: false, error: '排队任务已不存在或状态已变更' });
+    }
+    const jobId = existingQueued ? existingQueued.id : newId('job');
     const workdir = server.remoteWorkdir || '~/ai-harbor-training';
-    const cfg = Object.assign({}, p, {
+    const cfg = Object.assign({}, stripInternal(p), {
       dataset: ds.name.replace(/\s+/g, '_'),
       outputDir: 'saves/' + jobId,
       isLocal: isLocal(server),   // Windows 本地训练时 dataloader_num_workers 强制 0
@@ -2008,6 +2091,7 @@ async function submitTrainingJob(p) {
           logLines: 0,
           logTail: '',
         };
+        attachQueueMeta(job, p, qOpts, existingQueued);
         saveJob(job);
         return jobOut(200, { ok: true, job });
       }
@@ -2071,6 +2155,7 @@ async function submitTrainingJob(p) {
           logLines: 0,
           logTail: '',
         };
+        attachQueueMeta(job, p, qOpts, existingQueued);
         saveJob(job);
         return jobOut(200, { ok: true, job });
       }
@@ -2130,6 +2215,7 @@ async function submitTrainingJob(p) {
         logLines: 0,
         logTail: '',
       };
+      attachQueueMeta(job, p, qOpts, existingQueued);
       saveJob(job);
       return jobOut(200, { ok: true, job });
     } catch (e) {
@@ -2146,12 +2232,174 @@ async function submitTrainingJob(p) {
         status: 'failed',
         error: '提交失败: ' + e.message,
         createdBy: createdBy,
-        createdAt: Date.now(),
+        createdAt: existingQueued ? (existingQueued.createdAt || Date.now()) : Date.now(),
+        priority: existingQueued ? (Number(existingQueued.priority) || 0) : qOpts.priority,
+        maxRuntimeMin: existingQueued ? (Number(existingQueued.maxRuntimeMin) || 0) : qOpts.maxRuntimeMin,
+        maxRetries: existingQueued ? (Number(existingQueued.maxRetries) || 0) : qOpts.maxRetries,
+        retries: Number(p.retries != null ? p.retries : (existingQueued ? existingQueued.retries : 0)) || 0,
+        retryOf: p.retryOf || (existingQueued && existingQueued.retryOf) || null,
       };
       saveJob(job);
       return jobOut(500, { ok: false, error: e.message, job });
     }
 }
+
+// ── 任务队列：优先级 / 超时 / 失败重试 ──────────────────────────────────
+function stripInternal(p) {
+  const o = {};
+  Object.keys(p || {}).forEach(function (k) { if (k.indexOf('__') !== 0) o[k] = p[k]; });
+  return o;
+}
+function validateQueueOpts(p) {
+  const errs = [];
+  if (p.priority != null && p.priority !== '') {
+    const v = Number(p.priority);
+    if (!Number.isFinite(v) || v < -100 || v > 100) errs.push('priority 必须在 [-100, 100] 内');
+  }
+  if (p.maxRuntimeMin != null && p.maxRuntimeMin !== '') {
+    const v = Number(p.maxRuntimeMin);
+    if (!Number.isFinite(v) || v < 0 || v > 10080) errs.push('maxRuntimeMin 必须在 [0, 10080] 内（0=不限）');
+  }
+  if (p.maxRetries != null && p.maxRetries !== '') {
+    const v = Number(p.maxRetries);
+    if (!Number.isFinite(v) || v < 0 || v > 10 || Math.floor(v) !== v) errs.push('maxRetries 必须是 0~10 的整数');
+  }
+  return errs.join('；');
+}
+function parseQueueOpts(p) {
+  let priority = p.priority != null && p.priority !== '' ? Math.round(Number(p.priority)) : 0;
+  if (!Number.isFinite(priority)) priority = 0;
+  priority = Math.max(-100, Math.min(100, priority));
+  let maxRuntimeMin = p.maxRuntimeMin != null && p.maxRuntimeMin !== '' ? Number(p.maxRuntimeMin) : 0;
+  if (!Number.isFinite(maxRuntimeMin) || maxRuntimeMin < 0) maxRuntimeMin = 0;
+  maxRuntimeMin = Math.min(10080, maxRuntimeMin);
+  let maxRetries = p.maxRetries != null && p.maxRetries !== '' ? Math.round(Number(p.maxRetries)) : 0;
+  if (!Number.isFinite(maxRetries) || maxRetries < 0) maxRetries = 0;
+  maxRetries = Math.min(10, maxRetries);
+  return { priority: priority, maxRuntimeMin: maxRuntimeMin, maxRetries: maxRetries };
+}
+function attachQueueMeta(job, p, qOpts, existingQueued) {
+  job.priority = existingQueued ? (Number(existingQueued.priority) || 0) : qOpts.priority;
+  job.maxRuntimeMin = existingQueued ? (Number(existingQueued.maxRuntimeMin) || 0) : qOpts.maxRuntimeMin;
+  job.maxRetries = existingQueued ? (Number(existingQueued.maxRetries) || 0) : qOpts.maxRetries;
+  job.retries = Number(p.retries != null ? p.retries : (existingQueued ? existingQueued.retries : 0)) || 0;
+  job.retryOf = p.retryOf || (existingQueued && existingQueued.retryOf) || null;
+  job.startedAt = Date.now();
+  if (existingQueued) {
+    job.createdAt = existingQueued.createdAt || job.createdAt;
+    job.queuedAt = existingQueued.queuedAt || null;
+  }
+  return job;
+}
+/** 失败自动重试：创建一个新的排队任务（retryOf 指向最初任务），受 maxRetries 限制 */
+function queueRetryIfNeeded(job) {
+  if (!job || job.status !== 'failed') return null;
+  if (job.sweepId || (job.config && job.config.sweepId)) return null;   // 扫描任务由扫描调度器自己推进
+  const maxRetries = Number(job.maxRetries) || 0;
+  const retries = Number(job.retries) || 0;
+  if (maxRetries <= 0 || retries >= maxRetries) return null;
+  const server = findServer(job.serverId);
+  if (!server) return null;
+  const ds = listDatasets().find(d => d.id === job.datasetId);
+  if (!ds) return null;
+  const retryId = newId('job');
+  const cfg = Object.assign({}, stripInternal(job.config || {}), { outputDir: 'saves/' + retryId });
+  const retry = {
+    id: retryId,
+    name: job.name + '（重试 ' + (retries + 1) + '）',
+    serverId: job.serverId,
+    serverLabel: job.serverLabel,
+    datasetId: job.datasetId,
+    datasetName: job.datasetName,
+    datasetSha256: job.datasetSha256,
+    config: cfg,
+    yaml: '',
+    evalConfig: job.evalConfig || null,
+    status: 'queued',
+    priority: Number(job.priority) || 0,
+    maxRuntimeMin: Number(job.maxRuntimeMin) || 0,
+    maxRetries: maxRetries,
+    retries: retries + 1,
+    retryOf: job.retryOf || job.id,
+    createdBy: job.createdBy || '',
+    createdAt: Date.now(),
+    queuedAt: Date.now(),
+    logLines: 0,
+    logTail: '',
+  };
+  saveJob(retry);
+  return retry;
+}
+let _queueDrainBusy = false;
+function pickNextQueued(jobs, serverId) {
+  return jobs.filter(j => j.serverId === serverId && j.status === 'queued')
+    .sort(function (a, b) {
+      const pa = Number(a.priority) || 0, pb = Number(b.priority) || 0;
+      if (pb !== pa) return pb - pa;
+      return (a.queuedAt || a.createdAt || 0) - (b.queuedAt || b.createdAt || 0);
+    })[0] || null;
+}
+/** 服务器空闲时按优先级启动下一个排队任务（同一时间只允许一个 drain 在跑） */
+async function drainJobQueue(serverId) {
+  if (!serverId || _queueDrainBusy) return;
+  const jobs0 = listJobs();
+  if (jobs0.some(j => j.serverId === serverId && j.status === 'running')) return;
+  if (!pickNextQueued(jobs0, serverId)) return;
+  _queueDrainBusy = true;
+  try {
+    while (true) {
+      const cur = listJobs();
+      if (cur.some(j => j.serverId === serverId && j.status === 'running')) break;
+      const next = pickNextQueued(cur, serverId);
+      if (!next) break;
+      const server = findServer(serverId);
+      if (!server) {
+        saveJob(Object.assign({}, next, { status: 'failed', error: '训练服务器不存在或已删除', endedAt: Date.now() }));
+        continue;
+      }
+      const p = Object.assign({}, stripInternal(next.config || {}), {
+        serverId: serverId,
+        datasetId: next.datasetId,
+        name: next.name,
+        createdBy: next.createdBy || '',
+        evalConfig: next.evalConfig || null,
+        priority: next.priority,
+        maxRuntimeMin: next.maxRuntimeMin,
+        maxRetries: next.maxRetries,
+        retries: next.retries,
+        retryOf: next.retryOf || null,
+        __queued: true,
+        __queuedId: next.id,
+      });
+      let out;
+      try { out = await submitTrainingJob(p); }
+      catch (e) { out = { ok: false, status: 500, error: String((e && e.message) || e) }; }
+      if (out && out.ok && out.job) {
+        if (out.job.status === 'running') break;
+        continue;
+      }
+      if (out && out.status === 409) break;   // 服务器已被其他任务占用，保持排队等待下次触发
+      saveJob(Object.assign({}, next, {
+        status: 'failed',
+        error: String((out && out.error) || '排队任务启动失败').slice(0, 500),
+        endedAt: Date.now(),
+      }));
+    }
+  } finally {
+    _queueDrainBusy = false;
+  }
+}
+async function drainAllQueues() {
+  const jobs = listJobs();
+  const sids = [];
+  jobs.forEach(function (j) { if (j.status === 'queued' && sids.indexOf(j.serverId) < 0) sids.push(j.serverId); });
+  for (const sid of sids) {
+    try { await drainJobQueue(sid); } catch (e) { /* 单个服务器失败不影响其他服务器 */ }
+  }
+}
+// 定时推进队列：前端未轮询时也能让排队任务在服务器空闲后启动（unref 不阻止进程退出）
+const _queueTimer = setInterval(function () { drainAllQueues().catch(function () {}); }, 15000);
+if (_queueTimer.unref) _queueTimer.unref();
 
 async function handleModelTrainingRequest(req, res) {
   const pathname = req.pathname || req.url;
@@ -3312,7 +3560,7 @@ async function handleModelTrainingRequest(req, res) {
     const body = await parseRequestBody(req);
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
     const r = await submitTrainingJob(Object.assign({}, body.data || {}, { createdBy: actorOf(req) }));
-    if (r.ok) return sendJson(res, 200, { ok: true, job: r.job });
+    if (r.ok) return sendJson(res, 200, { ok: true, job: r.job, queued: r.queued === true });
     return sendJson(res, r.status || 400, { ok: false, error: r.error, job: r.job });
   }
 
@@ -3332,7 +3580,7 @@ async function handleModelTrainingRequest(req, res) {
     // 终态低频对账：远端手动重启/清理后，平台不能永远停在旧的 completed/failed 状态。
     // 每 10 分钟最多对账 2 条，避免列表接口变成 SSH 风暴。
     const staleDone = jobs.filter(function (j) {
-      return j.status !== 'running' && !j.unreachable &&
+      return j.status !== 'running' && j.status !== 'queued' && !j.unreachable &&
         (!j.lastCheckedAt || Date.now() - j.lastCheckedAt > 10 * 60 * 1000);
     }).slice(0, 2);
     await Promise.all(staleDone.map(async j => {
@@ -3340,6 +3588,7 @@ async function handleModelTrainingRequest(req, res) {
       if (server) await refreshJobStatus(j, server);
     }));
     await tickSweeps();
+    await drainAllQueues();
     jobs = listJobs();
     // 服务重启后不会重放「刚完成」事件，这里对已完成且配置了自动评估的任务补一次排队
     jobs.forEach(function (j) { if (j.status === 'completed') autoEvaluateIfNeeded(j); });
@@ -3558,6 +3807,12 @@ async function handleModelTrainingRequest(req, res) {
     }
 
     if (action === 'stop' && req.method === 'POST') {
+      if (job.status === 'queued') {
+        const stoppedQ = Object.assign({}, job, { status: 'stopped', stoppedAt: Date.now() });
+        saveJob(stoppedQ);
+        drainJobQueue(job.serverId).catch(function () {});
+        return sendJson(res, 200, { ok: true, job: stoppedQ });
+      }
       const server = findServer(job.serverId);
       if (!server) return sendJson(res, 400, { ok: false, error: missingServerError(job.serverId) });
       const workdir = server.remoteWorkdir || '~/ai-harbor-training';
@@ -3568,6 +3823,7 @@ async function handleModelTrainingRequest(req, res) {
         const updated = Object.assign({}, job, { status: 'stopped', stoppedAt: Date.now() });
         saveJob(updated);
         tickSweeps().catch(function () {});
+        drainJobQueue(job.serverId).catch(function () {});
         return sendJson(res, 200, { ok: true, job: updated });
       } catch (e) {
         return sendJson(res, 500, { ok: false, error: e.message });
@@ -3594,6 +3850,12 @@ async function handleModelTrainingRequest(req, res) {
         } catch (e) { /* 删记录优先，远端清理失败不阻塞（孤儿可后续用 cleanup-orphans 兜底） */ }
       }
       try { fs.unlinkSync(path.join(JOBS_DIR, jobId + '.json')); } catch (e) {}
+      // 删除任务时一并移除排队中的重试子任务（避免孤儿重试继续运行）
+      listJobs().forEach(function (j) {
+        if (j.retryOf === jobId && j.status === 'queued') {
+          try { fs.unlinkSync(path.join(JOBS_DIR, j.id + '.json')); } catch (e) {}
+        }
+      });
       return sendJson(res, 200, { ok: true });
     }
 
@@ -4132,4 +4394,5 @@ module.exports = {
   // 供回归测试直接调用（不改变线上行为）
   parseDatasetFile, buildFieldStats, loadPreviewData, normalizeProvenance, inferProvenance,
   quotaError,
+  validateQueueOpts, parseQueueOpts, queueRetryIfNeeded, drainJobQueue,
 };

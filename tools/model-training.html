@@ -265,6 +265,7 @@ a.btn{text-decoration:none}
 .job-status.completed{background:var(--green-soft);color:var(--green)}
 .job-status.failed{background:var(--red-soft);color:var(--red)}
 .job-status.stopped,.job-status.pending{background:var(--soft);color:var(--text3)}
+.job-status.queued{background:var(--amber-soft);color:var(--amber)}
 .job-meta{font-size:11.5px;color:var(--text3);margin-top:8px;display:flex;gap:6px 16px;flex-wrap:wrap}
 .job-meta>span{display:inline-flex;align-items:center;gap:4px;min-width:0}
 .job-meta .ic{width:13px;height:13px;vertical-align:-2px;opacity:.8}
@@ -736,6 +737,7 @@ a.btn{text-decoration:none}
         <input id="jobSearch" type="search" aria-label="搜索任务" placeholder="搜索任务名 / 模型 / 服务器…" oninput="renderJobs()">
         <select id="jobStatusFilter" aria-label="按状态筛选任务" onchange="renderJobs()">
           <option value="">全部状态</option>
+          <option value="queued">排队中</option>
           <option value="running">训练中</option>
           <option value="completed">已完成</option>
           <option value="failed">失败</option>
@@ -1626,6 +1628,38 @@ a.btn{text-decoration:none}
           </div>
         </div>
         <div class="note"><b>口径</b>：分类任务报 accuracy（含弃权样本）、macro / micro / weighted F1 与 Wilson 95% CI；生成任务报 SQuAD exact_match、token-F1、ROUGE-L；kev 额外保留官方 ECE / Brier / NLL。训练 loss 不等于留出集精度。</div>
+      </div>
+    </div>
+
+    <!-- ── 分组 5：队列与容错（可选）── -->
+    <div class="cfg-group">
+      <div class="cfg-group-head" onclick="toggleCfgGroup(this)">
+        <span class="cfg-group-num">5</span>
+        <div>
+          <div class="cfg-group-title">队列与容错（可选）</div>
+          <div class="cfg-group-desc">服务器忙时自动排队并按优先级调度；可设运行超时与失败自动重试</div>
+        </div>
+        <span class="cfg-group-arrow">▾</span>
+      </div>
+      <div class="cfg-group-body">
+        <div class="form-grid">
+          <div class="field">
+            <label>队列优先级</label>
+            <input id="cfgPriority" type="number" value="0" min="-100" max="100" step="1">
+            <div class="hint">-100 ~ 100，越大越先启动；默认 0</div>
+          </div>
+          <div class="field">
+            <label>运行超时（分钟）</label>
+            <input id="cfgMaxRuntime" type="number" value="0" min="0" max="10080" step="1">
+            <div class="hint">0 = 不限时；超时自动终止并标记失败</div>
+          </div>
+          <div class="field">
+            <label>失败自动重试次数</label>
+            <input id="cfgMaxRetries" type="number" value="0" min="0" max="10" step="1">
+            <div class="hint">0 = 不重试；失败后自动创建排队重试任务</div>
+          </div>
+        </div>
+        <div class="note"><b>说明</b>：同一服务器同时只运行一个训练任务。服务器忙时新任务进入「排队中」，当前任务结束或取消后自动按优先级启动队首任务。</div>
       </div>
     </div>
 
@@ -4171,6 +4205,9 @@ function collectConfig() {
     evalStrategy: $('cfgEval').checked ? 'steps' : undefined,
     logEvery: parseInt(($('cfgLogEvery') || {}).value, 10) || 2,
     serverId: state.selectedServerId,
+    priority: parseInt(($('cfgPriority') || {}).value, 10) || 0,
+    maxRuntimeMin: parseFloat(($('cfgMaxRuntime') || {}).value) || 0,
+    maxRetries: parseInt(($('cfgMaxRetries') || {}).value, 10) || 0,
   };
   if ($('cfgAutoEval') && $('cfgAutoEval').checked) {
     cfg.evalConfig = {
@@ -4212,8 +4249,8 @@ async function submitJob() {
   $('btnSubmit').disabled = true;
   $('btnSubmit').textContent = '提交中…';
   try {
-    await api('/jobs', 'POST', cfg);
-    toast('训练任务已提交 ', 'ok');
+    var submitRes = await api('/jobs', 'POST', cfg);
+    toast(submitRes && submitRes.queued ? '服务器忙，任务已加入队列（排队中）' : '训练任务已提交 ', 'ok');
     closeWizard();
     switchView('home');
     await loadJobs(true);
@@ -4236,7 +4273,7 @@ async function loadJobs(showToast) {
   } catch (e) { toast(e.message, 'err'); }
 }
 function statusText(s) {
-  return { running: ' 训练中', completed: ' 已完成', failed: ' 失败', stopped: ' 已停止', pending: '等待中' }[s] || s;
+  return { queued: '排队中', running: ' 训练中', completed: ' 已完成', failed: ' 失败', stopped: ' 已停止', pending: '等待中' }[s] || s;
 }
 function filterJobs() {
   var q = ($('jobSearch').value || '').toLowerCase();
@@ -4269,11 +4306,14 @@ function renderJobs() {
         '<span class="job-status ' + j.status + '">' + statusText(j.status) + '</span>' +
         (j.clonedFrom ? '<span class="job-status stopped" title="克隆自 ' + esc(j.clonedFrom) + '">克隆</span>' : '') +
         (j.resumedFrom ? '<span class="job-status stopped" title="从 ' + esc(j.resumedFrom) + ' 续训">续训</span>' : '') +
+        (j.retryOf ? '<span class="job-status stopped" title="重试自 ' + esc(j.retryOf) + '（第 ' + (j.retries || 1) + ' 次）">重试 #' + (j.retries || 1) + '</span>' : '') +
+        (Number(j.priority) ? '<span class="job-status stopped" title="队列优先级（越大越先启动）">P' + j.priority + '</span>' : '') +
+        (j.timedOut ? '<span class="job-status failed" title="超过运行时限自动终止">超时</span>' : '') +
         (srvMissing ? '<span class="job-status stopped" title="该任务由其他实例同步而来，所属训练服务器未在本实例配置">外部快照</span>' : '') +
         (j.unreachable ? '<span class="job-status stopped" title="服务器暂时不可达，显示的是缓存状态">服务器不可达</span>' : '') +
         '<div class="job-ops">' +
           '<button class="btn btn-ghost btn-sm" onclick="toggleDetail(\'' + j.id + '\')">' + (open ? '收起详情' : '详情') + '</button>' +
-          (j.status === 'running' && !srvMissing ? '<button class="btn btn-danger btn-sm" onclick="stopJob(\'' + j.id + '\')">停止</button>' : '') +
+          ((j.status === 'running' || j.status === 'queued') && !srvMissing ? '<button class="btn btn-danger btn-sm" onclick="stopJob(\'' + j.id + '\')">' + (j.status === 'queued' ? '取消排队' : '停止') + '</button>' : '') +
           (canResume && !srvMissing ? '<button class="btn btn-primary btn-sm" title="从最新 checkpoint 恢复训练" onclick="resumeJob(\'' + j.id + '\')">' + ic('repeat') + '续训</button>' : '') +
           (j.status === 'completed' && !srvMissing ? '<button class="btn btn-primary btn-sm" onclick="openChat(\'' + j.id + '\')">' + ic('message') + '测试对话</button>' : '') +
           (j.status === 'completed' && !j.trainMode && !srvMissing ? '<button class="btn btn-ghost btn-sm" title="在训练服务器上执行合并导出并登记为模型" onclick="exportModel(\'' + j.id + '\')">' + ic('package') + '导出模型</button>' : '') +
@@ -4291,6 +4331,9 @@ function renderJobs() {
         (j.loss ? '<span>loss: ' + j.loss + '</span>' : '') +
         (j.gradNorm ? '<span>grad_norm: ' + j.gradNorm + '</span>' : '') +
         ((j.checkpoints || []).length ? '<span>checkpoints: ' + j.checkpoints.length + '</span>' : '') +
+        (j.status === 'queued' ? '<span>' + ic('clock') + '排队中' + (j.queuedAt ? ' · ' + new Date(j.queuedAt).toLocaleString() : '') + '</span>' : '') +
+        (Number(j.maxRuntimeMin) ? '<span>超时: ' + j.maxRuntimeMin + ' 分钟</span>' : '') +
+        (Number(j.maxRetries) ? '<span>重试: ' + (j.retries || 0) + '/' + j.maxRetries + '</span>' : '') +
       '</div>';
     // 耗时 / ETA（对标 job header 模式：elapsed + 剩余时间估计）
     if (j.status === 'running' || j.progress) {
@@ -4402,6 +4445,11 @@ async function renderDetail(id) {
     ];
     if (j.resumedFrom) rows.push(['续训自', j.resumedFrom]);
     if (j.clonedFrom) rows.push(['克隆自', j.clonedFrom]);
+    if (Number(j.priority)) rows.push(['队列优先级', String(j.priority)]);
+    if (Number(j.maxRuntimeMin)) rows.push(['运行超时（分钟）', String(j.maxRuntimeMin)]);
+    if (Number(j.maxRetries)) rows.push(['重试次数', (j.retries || 0) + ' / ' + j.maxRetries]);
+    if (j.retryOf) rows.push(['重试自', j.retryOf]);
+    if (j.queuedAt) rows.push(['入队时间', new Date(j.queuedAt).toLocaleString()]);
     var gpuHist = j.gpuHistory || [];
     if (gpuHist.length) {
       var lastGpu = gpuHist[gpuHist.length - 1];

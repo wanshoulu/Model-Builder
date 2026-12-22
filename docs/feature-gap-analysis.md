@@ -48,7 +48,7 @@
 ### P2
 
 7. **多模态与量化训练**：VLM/音频数据布局与引擎透传（Axolotl/LLaMA-Factory）；QAT；继续扩展训练引擎适配器（Unsloth/Axolotl）。
-8. **调度与规模**：多 GPU 分配、任务队列/优先级、失败重试与超时策略。
+8. **调度与规模**：多 GPU 分配、任务队列/优先级、失败重试与超时策略。（任务队列/优先级/超时/失败自动重试已实现，见 v1.17；多 GPU 分配未做）
 9. **工程化**：前端组件化拆分、OpenAPI 文档、CI、i18n、插件/适配器接口。
 
 ## 4. 结论与建议
@@ -363,3 +363,17 @@
 - **前端**（`tools/model-training.html`）：顶栏新增 `#btn2fa`「两步验证」按钮（仅用户账号显示，`/me.twoFactor !== null`）；新增 `#twofaModal`（开始设置 → 密钥/otpauth/备份码 → 6 位确认码启用；已启用 → 密码+验证码关闭）；JS：`openTwofaModal` / `loadTwofa` / `renderTwofa` / `startTwofaSetup` / `enableTwofa` / `disableTwofa` / `copyTwofaSecret`。
 - **测试**（`tests/twofactor.test.js`，新增 9 项）：模块 5 项（Base32 往返 + RFC 6238 向量 94287082、±1 窗口与错误码、otpauth URI 与备份码、用户记录 setup→enable→verify→disable、挑战令牌与会话令牌互不冒用）；真实服务 4 项（/2fa 自助设置与启用、第一步 need2fa 无 cookie / 错误码 401 / 正确码发 mt_user cookie / 挑战一次性、备份码一次性与挑战令牌不能当 cookie、annotator 账号可访问 /2fa 与关闭后恢复普通登录）；本机全量 **501 passed, 0 failed（33 套件）**。
 - 剩余未做：SSO（需外部 IdP 配置，暂缓）；其余 P2 项（标准基准执行等）见前文。
+
+### P2 调度与规模（补充 v1.17：任务队列 / 优先级 / 超时 / 失败自动重试）
+- **背景**：原实现同一服务器已有 running 任务时 `POST /jobs` 直接返回 409，用户只能手动等待或稍后重试；缺少排队、优先级、运行超时与失败自动重试。
+- **队列参数**（`routes/model-training.js`）：`validateQueueOpts(p)` 校验 `priority`（-100~100 整数，越大越先启动）、`maxRuntimeMin`（0~10080 分钟，0=不限）、`maxRetries`（0~10 整数）；`parseQueueOpts(p)` 归一化默认 `{priority:0,maxRuntimeMin:0,maxRetries:0}`；非法参数返回 400。
+- **排队与调度**：
+  - `submitTrainingJob`：服务器忙时普通提交不再 409，而是落库 `status:'queued'` 任务（保留完整 config/evalConfig/createdBy/queuedAt）并返回 `{ok:true, job, queued:true}`；`__queued` / `__noQueue`（队列回放与 sweep 子任务）维持 409 语义。
+  - `pickNextQueued(jobs, serverId)`：按 `priority` 降序、`queuedAt` 升序取队首；`drainJobQueue(serverId)` 在服务器空闲时用 `__queued:true,__queuedId` 回放提交，成功 running 即停，409 保持排队，其他失败标记 failed 继续下一条；`drainAllQueues()` 遍历所有服务器；模块级 15s 定时器兜底推进队列。
+  - 触发点：`refreshJobStatus` 终态跃迁后、`GET /jobs`（刷新 + `tickSweeps` + `drainAllQueues`）、`stop`（含取消排队任务）、`delete`、任务终态后均触发调度。
+  - `stripInternal(p)` 去除 `__` 前缀内部字段；`attachQueueMeta` 在 RLCD/kev/LF 各分支写入 `priority/maxRuntimeMin/maxRetries/retries/retryOf/startedAt` 并保留原 `createdAt/queuedAt`。
+- **超时**：`refreshJobStatus` 对 running 任务检查 `Date.now() - (startedAt||createdAt) > maxRuntimeMin*60000`，超时执行 `buildKillTreeCommand`（本地再调 `killTreeWindows`）杀进程树，标记 `status:'failed'`、`timedOut:true`、`error:'运行超时（超过 N 分钟），已自动终止'`。
+- **失败自动重试**：`queueRetryIfNeeded(job)` 仅处理 `status==='failed'` 且非 sweep 任务（`job.sweepId`/`config.sweepId` 跳过），`retries >= maxRetries` 返回 null；否则新建 queued 重试任务（新 id、`name` 追加「（重试 N）」、`retryOf = job.retryOf || job.id`、`retries+1`、继承 priority/maxRuntimeMin/maxRetries/evalConfig/createdBy、`config.outputDir` 更新为新任务目录）。删除任务时联动删除其 `retryOf === jobId && status==='queued'` 的重试子任务。
+- **前端**（`tools/model-training.html`）：CSS 新增 `.job-status.queued`；状态筛选新增「排队中」；表单新增「分组 5：队列与容错（可选）」（优先级 `#cfgPriority`、运行超时 `#cfgMaxRuntime`、失败重试 `#cfgMaxRetries`）；`collectConfig` 收集三字段；`submitJob` 对 `queued:true` 提示「服务器忙，任务已加入队列（排队中）」；`statusText` 加 `queued:'排队中'`；任务卡片新增重试/优先级/超时徽标与排队中元信息，停止按钮覆盖 queued（文案「取消排队」）；详情概览新增队列优先级/运行超时/重试次数/重试自/入队时间。
+- **测试**（`tests/job-queue.test.js`，新增 10 项）：模块 3 项（参数边界校验、归一化默认值、`queueRetryIfNeeded` 非失败/无 maxRetries/达上限/扫描任务返回 null）+ 真实服务 7 项（本地假 CLI 脚本：忙时提交 queued 不并发且高优先级先启动、排队任务可取消且不再调度、运行超时自动终止 failed+timedOut、失败自动重试入队并重试成功、创建服务器/数据集与参数非法 400）；`tests/external-snapshot.test.js` 停止按钮断言同步覆盖 queued。本机全量 **511 passed, 0 failed（34 套件）**。
+- 剩余未做：多 GPU 分配；标准基准执行（lm-eval MMLU/C-Eval/GSM8K）；VLM/音频多模态与 QAT；前端组件化拆分/OpenAPI/CI/i18n；SSO。
