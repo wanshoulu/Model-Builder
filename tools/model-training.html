@@ -138,6 +138,7 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none;bor
 .panel-title .tag{font-size:11px;font-weight:600;padding:2px 8px;border-radius:4px;background:var(--violet-soft);color:var(--violet)}
 .panel-desc{font-size:12.5px;color:var(--text2);margin-bottom:18px}
 .hidden{display:none!important}
+body.annotator-scope .admin-only{display:none!important}
 
 /* ── 标签 / 徽章 ── */
 .tag{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:600;padding:2px 7px;border-radius:4px;background:var(--soft);color:var(--text2);vertical-align:middle}
@@ -2137,22 +2138,26 @@ a.btn{text-decoration:none}
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
       <button class="btn btn-ghost btn-sm" onclick="reviewApproveAll()">本页全部通过</button>
       <button class="btn btn-ghost btn-sm" onclick="reviewRejectAll()">本页全部拒绝</button>
+      <span class="admin-only" style="display:contents">
       <button class="btn btn-primary btn-sm" onclick="reviewExport('approved')">导出通过样本</button>
       <button class="btn btn-ghost btn-sm" onclick="reviewExport('rejected')">导出拒绝样本</button>
+      </span>
     </div>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
       <input id="reviewAnnotator" placeholder="标注员（默认）" style="width:130px" aria-label="标注员名称" onchange="saveReviewAnnotator()">
+      <span class="admin-only" style="display:contents">
       <button class="btn btn-ghost btn-sm" onclick="showReviewKappa()">标注员一致性 κ</button>
       <span id="reviewKappa" class="note" style="margin:0;border:0;padding:0;background:none"></span>
+      </span>
     </div>
-    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+    <div class="admin-only" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
       <label class="note" for="reviewMinVotes" style="margin:0;border:0;padding:0;background:none">最少票数</label>
       <input id="reviewMinVotes" type="number" min="1" max="9" value="2" style="width:64px" aria-label="仲裁最少票数">
       <button class="btn btn-ghost btn-sm" onclick="showArbitration()">多数票仲裁</button>
       <button class="btn btn-primary btn-sm" onclick="applyReviewArbitration()">应用多数票</button>
       <button class="btn btn-ghost btn-sm" onclick="showReviewProgress()">标注进度</button>
     </div>
-    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+    <div class="admin-only" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
       <input id="reviewAssignAnnotators" placeholder="分派标注员（逗号分隔）" style="width:200px" aria-label="分派标注员">
       <select id="reviewAssignMode" aria-label="分派方式" style="width:120px">
         <option value="all">全部分配</option><option value="round-robin">轮流分配</option>
@@ -2184,19 +2189,21 @@ a.btn{text-decoration:none}
       <span id="prefCounts" class="note" style="margin:0;border:0;padding:0;background:none"></span>
       <button class="btn btn-ghost btn-sm" onclick="closeModal('prefModal')">关闭</button>
     </div>
-    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+    <div class="admin-only" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
       <button class="btn btn-primary btn-sm" onclick="prefExport()">导出偏好数据集</button>
       <label class="note" style="margin:0;border:0;padding:0;background:none;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="prefIncludeTie"> 平局也保留（按 A 在前）</label>
     </div>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
       <input id="prefAnnotator" placeholder="标注员（默认）" style="width:130px" aria-label="偏好标注员" onchange="savePrefAnnotator()">
+      <span class="admin-only" style="display:contents">
       <select id="prefKappaWeighted" aria-label="κ 加权方式" style="width:110px">
         <option value="none">不加权</option><option value="linear">线性加权</option><option value="quadratic">二次加权</option>
       </select>
       <button class="btn btn-ghost btn-sm" onclick="showPrefKappa()">偏好一致性 κ</button>
       <span id="prefKappa" class="note" style="margin:0;border:0;padding:0;background:none"></span>
+      </span>
     </div>
-    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+    <div class="admin-only" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
       <select id="prefMinVotes" aria-label="最少票数" style="width:110px" onchange="showPrefConflicts()">
         <option value="1">最少 1 票</option><option value="2" selected>最少 2 票</option><option value="3">最少 3 票</option>
       </select>
@@ -2204,7 +2211,7 @@ a.btn{text-decoration:none}
       <span id="prefConfSummary" class="note" style="margin:0;border:0;padding:0;background:none"></span>
     </div>
     <div id="prefConflictBox" class="hidden" style="max-height:22vh;overflow:auto;margin-bottom:8px"></div>
-    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+    <div class="admin-only" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
       <span class="note" style="margin:0;border:0;padding:0;background:none">合并偏好：</span>
       <span id="prefMergeList" style="display:flex;gap:8px;flex-wrap:wrap"></span>
       <input id="prefMergeName" placeholder="合并后名称（可选）" style="width:150px" aria-label="合并后名称">
@@ -2254,6 +2261,7 @@ a.btn{text-decoration:none}
         <option value="90">90 天</option>
         <option value="365">365 天</option>
       </select>
+      <input id="tokenAnnotator" placeholder="绑定标注员（可选）" style="width:200px" aria-label="绑定标注员">
       <button class="btn btn-primary btn-sm" onclick="submitToken()"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-plus"/></svg>生成令牌</button>
     </div>
     <div id="tokenNew" style="margin-top:10px"></div>
@@ -2287,6 +2295,7 @@ var state = {
   svcChatId: null,
   currentView: 'home',
   openLogJobId: null,
+  annotatorScope: '',
 };
 
 // 外部快照记录：任务/模型由其他实例同步而来，其所属训练服务器未在本实例配置
@@ -6660,6 +6669,7 @@ var _reviewMatched = 0;
 var _reviewItems = [];
 var _reviewTimer = null;
 function reviewAnnotator() {
+  if (state.annotatorScope) return state.annotatorScope;
   var el = $('reviewAnnotator');
   return el ? el.value.trim() : '';
 }
@@ -6667,6 +6677,11 @@ function saveReviewAnnotator() {
   try { localStorage.setItem('mb-review-annotator', reviewAnnotator()); } catch (e) {}
 }
 function restoreReviewAnnotator() {
+  if (state.annotatorScope) {
+    if ($('reviewAnnotator')) $('reviewAnnotator').value = state.annotatorScope;
+    if ($('prefAnnotator')) $('prefAnnotator').value = state.annotatorScope;
+    return;
+  }
   try {
     var v = localStorage.getItem('mb-review-annotator');
     if (v && $('reviewAnnotator')) $('reviewAnnotator').value = v;
@@ -6918,6 +6933,7 @@ var _prefMatched = 0;
 var _prefItems = [];
 var _prefTimer = null;
 function prefAnnotator() {
+  if (state.annotatorScope) return state.annotatorScope;
   var el = $('prefAnnotator');
   return el ? el.value.trim() : '';
 }
@@ -7117,6 +7133,7 @@ function prefSearchDebounce() {
 async function openTokensModal() {
   $('tokenNew').innerHTML = '';
   $('tokenName').value = '';
+  if ($('tokenAnnotator')) $('tokenAnnotator').value = '';
   openModal('tokensModal');
   await loadTokens();
 }
@@ -7131,9 +7148,9 @@ async function loadTokens() {
 function renderTokens(list) {
   var box = $('tokenList');
   if (!list.length) { box.innerHTML = '<div class="note">还没有个人令牌。生成后请立即复制保存，平台只保存哈希。</div>'; return; }
-  box.innerHTML = '<table class="dsp-table"><thead><tr><th>名称</th><th>角色</th><th>前缀</th><th>创建时间</th><th>最近使用</th><th>有效期</th><th></th></tr></thead><tbody>' + list.map(function (t) {
+  box.innerHTML = '<table class="dsp-table"><thead><tr><th>名称</th><th>角色</th><th>绑定标注员</th><th>前缀</th><th>创建时间</th><th>最近使用</th><th>有效期</th><th></th></tr></thead><tbody>' + list.map(function (t) {
     var exp = t.expiresAt ? (new Date(Number(t.expiresAt)).toLocaleDateString() + (t.expired ? '（已过期）' : '')) : '永不过期';
-    return '<tr><td>' + esc(t.name) + '</td><td>' + esc(t.role) + '</td><td><code>' + esc(t.prefix) + '…</code></td><td>' + new Date(Number(t.createdAt)).toLocaleString() + '</td><td>' + (t.lastUsedAt ? new Date(Number(t.lastUsedAt)).toLocaleString() : '—') + '</td><td>' + esc(exp) + '</td>' +
+    return '<tr><td>' + esc(t.name) + '</td><td>' + esc(t.role) + '</td><td>' + esc(t.annotator || '—') + '</td><td><code>' + esc(t.prefix) + '…</code></td><td>' + new Date(Number(t.createdAt)).toLocaleString() + '</td><td>' + (t.lastUsedAt ? new Date(Number(t.lastUsedAt)).toLocaleString() : '—') + '</td><td>' + esc(exp) + '</td>' +
       '<td><button class="btn btn-danger btn-sm" onclick="delToken(\'' + esc(t.id) + '\')">吊销</button></td></tr>';
   }).join('') + '</tbody></table>';
 }
@@ -7141,10 +7158,11 @@ async function submitToken() {
   var name = ($('tokenName').value || '').trim();
   if (!name) { toast('请填写令牌名称', 'err'); return; }
   try {
-    var data = await api('/tokens', 'POST', { name: name, role: $('tokenRole').value, expiresInDays: Number(($('tokenExpiry') || {}).value || 0) });
+    var data = await api('/tokens', 'POST', { name: name, role: $('tokenRole').value, expiresInDays: Number(($('tokenExpiry') || {}).value || 0), annotator: ($('tokenAnnotator') && $('tokenAnnotator').value || '').trim() });
     var raw = data.token || '';
     $('tokenNew').innerHTML = '<div class="note" style="border:1px solid var(--border);border-radius:6px;padding:8px">新令牌（只显示这一次，请立即保存）：<div style="display:flex;gap:8px;align-items:center;margin-top:6px"><code id="tokenRaw" style="flex:1;word-break:break-all">' + esc(raw) + '</code><button class="btn btn-ghost btn-sm" onclick="copyTokenRaw()">复制</button></div></div>';
     $('tokenName').value = '';
+    if ($('tokenAnnotator')) $('tokenAnnotator').value = '';
     await loadTokens();
   } catch (e) { toast('生成失败：' + e.message, 'err'); }
 }
@@ -7326,22 +7344,40 @@ function labelizeFields() {
 }
 
 // ── 初始化 ──
+async function loadMe() {
+  try {
+    var me = await api('/me');
+    state.annotatorScope = me.annotator || '';
+    if (state.annotatorScope) {
+      document.body.classList.add('annotator-scope');
+      ['reviewAnnotator', 'prefAnnotator'].forEach(function (id) {
+        var el = $(id);
+        if (el) { el.value = state.annotatorScope; el.disabled = true; }
+      });
+    }
+  } catch (e) { /* 忽略：老版本或公开页 */ }
+}
 (async function init() {
   labelizeFields();
+  await loadMe();
   // 支持 ?view=report 直达实验报告页签，便于分享 / 预览
   var initView = new URLSearchParams(location.search).get('view');
-  switchView(VIEWS.indexOf(initView) >= 0 ? initView : 'home');   // 首页 = 任务仪表盘（有任务看任务，没任务有空状态引导）
+  switchView(VIEWS.indexOf(initView) >= 0 ? initView : (state.annotatorScope ? 'dataset' : 'home'));   // 首页 = 任务仪表盘（有任务看任务，没任务有空状态引导）
   try {
-    await Promise.all([loadServers(), loadDatasets(), loadJobs(), loadModels(), loadSweeps()]);
+    if (state.annotatorScope) {
+      await loadDatasets();
+    } else {
+      await Promise.all([loadServers(), loadDatasets(), loadJobs(), loadModels(), loadSweeps()]);
+    }
   } catch (e) {
     toast('初始化失败：' + e.message, 'err');
   }
   // 默认选中第一个服务器，方便向导直接提交
-  if (state.servers.length && !state.selectedServerId) {
+  if (!state.annotatorScope && state.servers.length && !state.selectedServerId) {
     state.selectedServerId = state.servers[0].id;
     renderServers();
   }
-  renderHeroStats();
+  if (!state.annotatorScope) renderHeroStats();
 })();
 </script>
 </body>

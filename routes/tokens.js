@@ -10,6 +10,12 @@ const STORE = require('./json-store');
 const TOKENS_FILE = path.join(__dirname, '..', 'data', 'model-training', 'tokens.json');
 const ROLES = ['admin', 'member', 'viewer'];
 const MAX_TOKENS = 200;
+const MAX_ANNOTATOR = 40;
+
+// 与 dataset-review.js 的 cleanAnnotator 保持一致：trim + 折叠空白 + 截断
+function cleanAnnotator(name) {
+  return String(name == null ? '' : name).trim().replace(/\s+/g, ' ').slice(0, MAX_ANNOTATOR);
+}
 
 function load() {
   const data = STORE.readJsonDetailed(TOKENS_FILE, []);
@@ -31,6 +37,7 @@ function publicRecord(t) {
   return {
     id: t.id, name: t.name, role: t.role, prefix: t.prefix, createdAt: t.createdAt,
     lastUsedAt: t.lastUsedAt || 0, expiresAt: expiresAt, expired: !!(expiresAt && expiresAt <= Date.now()),
+    annotator: t.annotator || '',
   };
 }
 
@@ -38,10 +45,12 @@ function listTokens() {
   return load().map(publicRecord);
 }
 
-function createToken(name, role, expiresInDays) {
+function createToken(name, role, expiresInDays, annotator) {
   const n = String(name || '').trim();
   if (!n || n.length > 60) return { error: '令牌名称必填且不超过 60 字' };
   const r = ROLES.includes(role) ? role : 'member';
+  const boundAnnotator = cleanAnnotator(annotator);
+  if (boundAnnotator && r === 'viewer') return { error: '标注员令牌需要「成员」或「管理员」角色' };
   let days = 0;
   if (expiresInDays != null && expiresInDays !== '' && expiresInDays !== 0 && expiresInDays !== '0') {
     days = Number(expiresInDays);
@@ -58,6 +67,7 @@ function createToken(name, role, expiresInDays) {
     createdAt: Date.now(),
     lastUsedAt: 0,
     expiresAt: days ? Date.now() + days * 86400000 : 0,
+    annotator: boundAnnotator,
   };
   const list = load();
   if (list.length >= MAX_TOKENS) return { error: '令牌数量已达上限（' + MAX_TOKENS + '）' };
@@ -88,7 +98,7 @@ function verifyToken(raw) {
       save(list);
     } catch (e) { /* 忽略节流更新时间写失败 */ }
   }
-  return { id: hit.id, name: hit.name, role: hit.role };
+  return { id: hit.id, name: hit.name, role: hit.role, annotator: hit.annotator || '' };
 }
 
 module.exports = { TOKENS_FILE, ROLES, listTokens, createToken, deleteToken, verifyToken, hashToken };

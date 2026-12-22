@@ -2156,7 +2156,7 @@ async function handleModelTrainingRequest(req, res) {
     const body = await parseRequestBody(req);
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
     const p = body.data || {};
-    const r = TOKENS.createToken(p.name, p.role, p.expiresInDays);
+    const r = TOKENS.createToken(p.name, p.role, p.expiresInDays, p.annotator);
     if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
     return sendJson(res, 200, { ok: true, token: r.token, record: r.record });
   }
@@ -2166,6 +2166,9 @@ async function handleModelTrainingRequest(req, res) {
     const id = (body.data || {}).id;
     if (!id || !TOKENS.deleteToken(String(id))) return sendJson(res, 404, { ok: false, error: '令牌不存在' });
     return sendJson(res, 200, { ok: true });
+  }
+  if (pathname === '/api/model-training/me' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, actor: req.authActor || 'token', role: req.authRole || 'admin', annotator: req.annotatorScope || '' });
   }
   if (pathname === '/api/model-training/audit/export' && req.method === 'GET') {
     const u = new URL(req.url, 'http://localhost');
@@ -2638,6 +2641,7 @@ async function handleModelTrainingRequest(req, res) {
       q: qu.searchParams.get('q') || '',
       annotator: qu.searchParams.get('annotator') || '',
       onlyAssigned: qu.searchParams.get('assigned') === '1',
+      scopeAnnotator: req.annotatorScope || '',
     });
     return sendJson(res, 200, {
       ok: true,
@@ -2668,7 +2672,7 @@ async function handleModelTrainingRequest(req, res) {
     let samples;
     try { samples = readDatasetSamplesById(p.id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
     try {
-      const r = DR.decide(p.id, samples, p.index, p.status, p.note, p.annotator);
+      const r = DR.decide(p.id, samples, p.index, p.status, p.note, p.annotator, { scopeAnnotator: req.annotatorScope || '' });
       return sendJson(res, 200, { ok: true, review: r });
     } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
   }
@@ -2681,8 +2685,10 @@ async function handleModelTrainingRequest(req, res) {
     if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
     let samples;
     try { samples = readDatasetSamplesById(p.id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
-    const r = DR.decideMany(p.id, samples, p.indices || [], p.status, p.note, p.annotator);
-    return sendJson(res, 200, { ok: true, review: r });
+    try {
+      const r = DR.decideMany(p.id, samples, p.indices || [], p.status, p.note, p.annotator, { scopeAnnotator: req.annotatorScope || '' });
+      return sendJson(res, 200, { ok: true, review: r });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
   }
   // ── 多数票仲裁 / 标注进度 ──
   if (pathname === '/api/model-training/datasets/review/arbitration' && req.method === 'GET') {
@@ -2785,6 +2791,7 @@ async function handleModelTrainingRequest(req, res) {
       limit: qu.searchParams.get('limit') || 50,
       q: qu.searchParams.get('q') || '',
       annotator: qu.searchParams.get('annotator') || '',
+      scopeAnnotator: req.annotatorScope || '',
     });
     return sendJson(res, 200, {
       ok: true,
@@ -2802,7 +2809,7 @@ async function handleModelTrainingRequest(req, res) {
     let samples;
     try { samples = readDatasetSamplesById(p.id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
     try {
-      const r = DR.decidePreference(p.id, samples, p.index, p.choice, p.note, p.annotator);
+      const r = DR.decidePreference(p.id, samples, p.index, p.choice, p.note, p.annotator, { scopeAnnotator: req.annotatorScope || '' });
       return sendJson(res, 200, { ok: true, preference: r });
     } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
   }

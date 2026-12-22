@@ -135,6 +135,27 @@ function counts(samples, rec) {
   return c;
 }
 
+/** 某标注员是否被分派了该样本键 */
+function isAssigned(rec, who, key) {
+  const arr = rec && rec.assign ? rec.assign[who] : null;
+  return Array.isArray(arr) && arr.indexOf(key) >= 0;
+}
+
+/** 按标注员隔离的统计：只统计分派给该标注员的样本，状态只取该标注员自己的判定 */
+function scopedCounts(samples, rec, who) {
+  const c = { approved: 0, rejected: 0, pending: 0, total: 0, reviewed: 0 };
+  const bucket = rec && rec.marks[who] ? rec.marks[who] : null;
+  (samples || []).forEach(function (s) {
+    const key = sampleKey(s);
+    if (!isAssigned(rec, who, key)) return;
+    c.total++;
+    const it = bucket ? bucket[key] : null;
+    c[normalizeStatus(it && it.status)]++;
+  });
+  c.reviewed = c.approved + c.rejected;
+  return c;
+}
+
 /**
  * 分页/筛选列出审核项。
  * opts: { filter: 'all'|'pending'|'approved'|'rejected', offset, limit, q, annotator }
@@ -148,11 +169,12 @@ function listReview(id, samples, opts) {
   const limit = Math.max(1, Math.min(Number(opts.limit) || 50, 200));
   const offset = Math.max(0, Number(opts.offset) || 0);
   const q = String(opts.q || '').trim().toLowerCase().slice(0, 120);
-  const who = opts.annotator ? cleanAnnotator(opts.annotator) : '';
+  const scope = opts.scopeAnnotator ? cleanAnnotator(opts.scopeAnnotator) : '';
+  const who = scope || (opts.annotator ? cleanAnnotator(opts.annotator) : '');
   const bucket = who && rec.marks[who] ? rec.marks[who] : null;
   const assignedKeys = who && Array.isArray(rec.assign[who]) ? rec.assign[who] : null;
   const assignedSet = assignedKeys ? new Set(assignedKeys) : null;
-  const onlyAssigned = !!opts.onlyAssigned || filter === 'assigned';
+  const onlyAssigned = !!scope || !!opts.onlyAssigned || filter === 'assigned';
   const rows = [];
   list.forEach(function (sample, index) {
     const key = sampleKey(sample);
@@ -167,13 +189,13 @@ function listReview(id, samples, opts) {
       by: (it && it.by) || (who || ''),
     });
   });
-  const c = counts(list, rec);
+  const c = scope ? scopedCounts(list, rec, scope) : counts(list, rec);
   return {
     id: id, total: c.total, counts: c, filter: filter, q: q,
     offset: offset, limit: limit,
     matched: rows.length,
     items: rows.slice(offset, offset + limit),
-    annotators: listAnnotators(rec),
+    annotators: scope ? [scope] : listAnnotators(rec),
     annotator: who || null,
     assigned: assignedSet ? assignedSet.size : 0,
   };
@@ -196,27 +218,37 @@ function applyDecision(rec, key, status, note, who) {
 }
 
 /** 对指定索引的样本做判定：approved | rejected | pending（pending = 撤回） */
-function decide(id, samples, index, status, note, annotator) {
+function decide(id, samples, index, status, note, annotator, opts) {
   if (!isSafeId(id)) throw httpError(400, '非法数据集 id');
   const list = Array.isArray(samples) ? samples : [];
   const i = Number(index);
   if (!Number.isInteger(i) || i < 0 || i >= list.length) throw httpError(400, '样本索引越界');
   if (STATUSES.indexOf(status) < 0) throw httpError(400, '非法状态（approved / rejected / pending）');
-  const who = cleanAnnotator(annotator);
+  const scope = opts && opts.scopeAnnotator ? cleanAnnotator(opts.scopeAnnotator) : '';
+  const who = scope || cleanAnnotator(annotator);
   const key = sampleKey(list[i]);
   const rec = loadReview(id);
+  if (scope && !isAssigned(rec, scope, key)) throw httpError(403, '该样本未分派给你，无法操作');
   const cleanNote = String(note == null ? '' : note).slice(0, MAX_NOTE);
   applyDecision(rec, key, status, cleanNote, who);
   saveReview(rec);
-  return { id: id, index: i, key: key, status: status, note: cleanNote, by: who, counts: counts(list, rec) };
+  return { id: id, index: i, key: key, status: status, note: cleanNote, by: who, counts: scope ? scopedCounts(list, rec, scope) : counts(list, rec) };
 }
 
 /** 批量按索引判定（供「全部通过」等快捷操作）；返回成功数 */
-function decideMany(id, samples, indices, status, note, annotator) {
+function decideMany(id, samples, indices, status, note, annotator, opts) {
   const list = Array.isArray(samples) ? samples : [];
   const arr = Array.isArray(indices) ? indices : [];
   const rec = loadReview(id);
-  const who = cleanAnnotator(annotator);
+  const scope = opts && opts.scopeAnnotator ? cleanAnnotator(opts.scopeAnnotator) : '';
+  const who = scope || cleanAnnotator(annotator);
+  if (scope) {
+    arr.forEach(function (raw) {
+      const i = Number(raw);
+      if (!Number.isInteger(i) || i < 0 || i >= list.length) return;
+      if (!isAssigned(rec, scope, sampleKey(list[i]))) throw httpError(403, '包含未分派给你的样本，无法批量操作');
+    });
+  }
   const cleanNote = String(note == null ? '' : note).slice(0, MAX_NOTE);
   let changed = 0;
   arr.forEach(function (raw) {
@@ -228,7 +260,7 @@ function decideMany(id, samples, indices, status, note, annotator) {
     changed++;
   });
   if (changed) saveReview(rec);
-  return { changed: changed, counts: counts(list, rec) };
+  return { changed: changed, counts: scope ? scopedCounts(list, rec, scope) : counts(list, rec) };
 }
 
 /** 取出全部「通过」样本（保持原顺序） */
@@ -382,6 +414,22 @@ function prefCounts(samples, rec) {
   return c;
 }
 
+/** 按标注员隔离的偏好统计：只统计分派给该标注员的样本 */
+function scopedPrefCounts(samples, rec, who) {
+  const c = { A: 0, B: 0, tie: 0, pending: 0, total: 0, decided: 0 };
+  const bucket = rec && rec.prefMarks[who] ? rec.prefMarks[who] : null;
+  (samples || []).forEach(function (s) {
+    const key = sampleKey(s);
+    if (!isAssigned(rec, who, key)) return;
+    c.total++;
+    const it = bucket ? bucket[key] : null;
+    const ch = it && CHOICES.indexOf(it.choice) >= 0 ? it.choice : 'pending';
+    c[ch]++;
+  });
+  c.decided = c.A + c.B + c.tie;
+  return c;
+}
+
 function listPreference(id, samples, opts) {
   opts = opts || {};
   const rec = loadReview(id);
@@ -390,11 +438,15 @@ function listPreference(id, samples, opts) {
   const limit = Math.max(1, Math.min(Number(opts.limit) || 50, 200));
   const offset = Math.max(0, Number(opts.offset) || 0);
   const q = String(opts.q || '').trim().toLowerCase().slice(0, 120);
-  const who = opts.annotator ? cleanAnnotator(opts.annotator) : '';
+  const scope = opts.scopeAnnotator ? cleanAnnotator(opts.scopeAnnotator) : '';
+  const who = scope || (opts.annotator ? cleanAnnotator(opts.annotator) : '');
   const pbucket = who && rec.prefMarks[who] ? rec.prefMarks[who] : null;
+  const assignedKeys = scope && Array.isArray(rec.assign[scope]) ? rec.assign[scope] : null;
+  const assignedSet = assignedKeys ? new Set(assignedKeys) : null;
   const rows = [];
   list.forEach(function (sample, index) {
     const key = sampleKey(sample);
+    if (scope && (!assignedSet || !assignedSet.has(key))) return;
     const it = who ? (pbucket ? pbucket[key] : null) : rec.prefs[key];
     const choice = it && CHOICES.indexOf(it.choice) >= 0 ? it.choice : 'pending';
     if (filter !== 'all' && filter !== choice) return;
@@ -405,23 +457,26 @@ function listPreference(id, samples, opts) {
     });
   });
   return {
-    id: id, total: list.length, counts: prefCounts(list, rec), filter: filter, q: q,
+    id: id, total: scope ? (assignedSet ? assignedSet.size : 0) : list.length,
+    counts: scope ? scopedPrefCounts(list, rec, scope) : prefCounts(list, rec), filter: filter, q: q,
     offset: offset, limit: limit, matched: rows.length,
     items: rows.slice(offset, offset + limit),
     annotator: who || null,
-    annotators: Object.keys(rec.prefMarks || {}).sort(),
+    annotators: scope ? [scope] : Object.keys(rec.prefMarks || {}).sort(),
   };
 }
 
-function decidePreference(id, samples, index, choice, note, annotator) {
+function decidePreference(id, samples, index, choice, note, annotator, opts) {
   if (!isSafeId(id)) throw httpError(400, '非法数据集 id');
   const list = Array.isArray(samples) ? samples : [];
   const i = Number(index);
   if (!Number.isInteger(i) || i < 0 || i >= list.length) throw httpError(400, '样本索引越界');
   if (choice !== 'pending' && CHOICES.indexOf(choice) < 0) throw httpError(400, '非法偏好选择（A / B / tie / pending）');
-  const who = cleanAnnotator(annotator);
+  const scope = opts && opts.scopeAnnotator ? cleanAnnotator(opts.scopeAnnotator) : '';
+  const who = scope || cleanAnnotator(annotator);
   const key = sampleKey(list[i]);
   const rec = loadReview(id);
+  if (scope && !isAssigned(rec, scope, key)) throw httpError(403, '该样本未分派给你，无法操作');
   const cleanNote = String(note == null ? '' : note).slice(0, MAX_NOTE);
   if (!rec.prefMarks[who]) rec.prefMarks[who] = {};
   if (choice === 'pending') {
@@ -445,7 +500,7 @@ function decidePreference(id, samples, index, choice, note, annotator) {
     else rec.prefs[key] = entry;
   }
   saveReview(rec);
-  return { id: id, index: i, key: key, choice: choice, note: cleanNote, by: who, counts: prefCounts(list, rec) };
+  return { id: id, index: i, key: key, choice: choice, note: cleanNote, by: who, counts: scope ? scopedPrefCounts(list, rec, scope) : prefCounts(list, rec) };
 }
 
 /** 汇总某偏好样本在所有标注员处的 A/B/tie 票数 */

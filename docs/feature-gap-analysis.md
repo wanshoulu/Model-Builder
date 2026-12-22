@@ -283,3 +283,13 @@
 - **前端**（`tools/model-training.html`）：数据集视图工具栏新增「跨数据集去重」按钮；弹窗 `crossDedupModal` 列出数据集（勾选生成优先级，可 ↑/↓ 调序）、阈值输入、扫描/清理按钮；报告显示比较数据集数/样本数/重复条数/样本对表格（保留方与重复方名称、序号、预览、相似度、精确/近似），清理前 `confirm` 确认，完成后刷新数据集列表。
 - **测试**：新增 `tests/cross-dataset-dedup.test.js` 11 项（模块 6 项：跨数据集精确重复、近似阈值命中/拒绝、同数据集内部不标记、三数据集每样本只记一次、applyMarks 计数、阈值钳制与默认值；真实服务 5 项：report 只读、apply 清理 + 血缘 + 自动版本、至少两个数据集/非法 ID/不存在数据集三类 400）；本机全量 454 passed, 0 failed（30 套件）；Edge CDP 冒烟通过（弹窗打开、勾选优先级、扫描报告 1 对重复、清理后数据集 B 变为 1 条、375px 无横向溢出、0 异常）。
 - 剩余未做：按标注员权限隔离、κ 多分类版本。
+
+### P1 数据治理（补充 v1.8：按标注员权限隔离）
+- **背景**：v1.3 的标注分派只是软分配，任何成员都能查看全部样本并对任意样本做判定；需要把分派变成硬约束。
+- **令牌**（`routes/tokens.js`）：`createToken(name, role, expiresInDays, annotator)` 新增可选 `annotator` 绑定（`cleanAnnotator` 清洗、最长 40 字；标注员令牌不能为 viewer）；`verifyToken` 返回 `{ id, name, role, annotator }`；`publicRecord` 暴露 `annotator`。
+- **服务端鉴权**（`server.js`）：鉴权通过后设置 `req.annotatorScope = tk.annotator || ''`；标注员令牌在 `/api/` 下仅放行 `GET /api/model-training/datasets`、`GET /api/model-training/me`、`GET /api/model-training/datasets/review`、`GET /api/model-training/datasets/preference`，以及 `POST` 的 `datasets/review/decide`、`review/decide-many`、`preference/decide`，其余返回 403。
+- **审核模块**（`routes/dataset-review.js`）：`listReview` / `listPreference` 支持 `opts.scopeAnnotator`（强制只看分派给自己的样本、计数按范围统计、忽略 query 的 annotator 参数）；`decide` / `decideMany` / `decidePreference` 在 scoped 下校验样本已分派，未分派返回 403（批量中含未分派样本整体拒绝）；新增 `isAssigned`、`scopedCounts`、`scopedPrefCounts`。
+- **路由**（`routes/model-training.js`）：tokens 创建路由传 `annotator`；审核/偏好路由传 `scopeAnnotator`；新增 `GET /api/model-training/me` 返回 `{ ok, actor, role, annotator }`。
+- **前端**（`tools/model-training.html`）：新增 `body.annotator-scope .admin-only{display:none!important}`；审核/偏好弹窗的管理控件（导出、κ、仲裁、进度、分派、冲突队列、偏好冲突/合并）包裹 `.admin-only`；`state.annotatorScope` 由 `loadMe()` 在 `init()` 时加载，标注员范围下切到数据集视图、隐藏管理控件、锁定标注员输入框（`reviewAnnotator()/prefAnnotator()` 直接返回 scope）；令牌弹窗新增「绑定标注员」输入与列表列。
+- **测试**：新增 `tests/annotator-scope.test.js` 13 项（模块 5 + 令牌 1 + 真实服务 7：范围列表/计数/忽略参数、未分派 403、批量拒绝、偏好范围隔离、未绑定令牌不受影响等）；本机全量 467 passed, 0 failed（31 套件）；Edge CDP 冒烟（标注员令牌登录、管理控件隐藏、`review` 只列分派样本 2 条 idx [0,2]、`preference` 同、无 JS 错误）通过。
+- 剩余未做：κ 多分类版本、GPU/loss 时序可视化图表、本地 embedding 模型、多用户账号/2FA/SSO、按用户配额。

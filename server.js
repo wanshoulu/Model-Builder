@@ -401,6 +401,7 @@ const server = http.createServer((req, res) => {
       if (tk) {
         req.authActor = 'token:' + tk.name;
         req.authRole = tk.role;
+        req.annotatorScope = tk.annotator || '';
       } else {
       if (req.pathname.startsWith('/api/')) {
         sendJSON(res, 401, { ok: false, error: '未授权：访问令牌缺失或无效' });
@@ -430,6 +431,20 @@ const server = http.createServer((req, res) => {
     }
     if (req.authRole === 'member' && isWrite && /^\/api\/model-training\/(servers|settings)(\/|$)/.test(req.pathname)) {
       sendJSON(res, 403, { ok: false, error: '成员令牌无权修改训练服务器配置或通知设置' });
+      return;
+    }
+  }
+
+  // ---- 标注员令牌：只能访问被分派的审核/偏好标注接口 ----
+  if (req.annotatorScope && req.pathname.startsWith('/api/')) {
+    const allow = (req.method === 'GET' && (req.pathname === '/api/model-training/datasets'
+        || req.pathname === '/api/model-training/me'
+        || req.pathname === '/api/model-training/datasets/review'
+        || req.pathname === '/api/model-training/datasets/preference'))
+      || (req.method === 'POST' && (/^\/api\/model-training\/datasets\/review\/decide(-many)?$/.test(req.pathname)
+        || req.pathname === '/api/model-training/datasets/preference/decide'));
+    if (!allow) {
+      sendJSON(res, 403, { ok: false, error: '标注员令牌仅可访问分派给自己的审核/偏好标注接口' });
       return;
     }
   }
