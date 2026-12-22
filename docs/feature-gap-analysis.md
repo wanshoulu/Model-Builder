@@ -352,3 +352,14 @@
 - **前端**（`tools/model-training.html`）：合成弹窗模板行新增共享库搜索框 `#synSharedQ`、「发布共享/取消共享」按钮 `#synTplShareBtn`、「刷新共享库」按钮与共享列表 `#synSharedBox`（展示来源/作者/使用次数/标签，每项「套用」直接填参或「导入」复制到我的模板库）；`applyTemplateObject()` 复用套用逻辑；模板列表加载时同步加载共享库。
 - **测试**（`tests/synth-templates.test.js` 扩至 13 项）：模块新增 1 项（共享发布/取消共享、标签过滤、搜索、使用计数、导入复制加后缀、非创建者与管理员权限、内置保护、共享库不含 apiKey/baseUrl）；真实服务新增 1 项（发布→共享查询/标签过滤→导入复制→取消共享→内置 400→清理）；本机全量 **492 passed, 0 failed（32 套件）**。
 - 剩余未做：2FA/SSO。
+
+### P1 协作与安全（补充 v1.16：两步验证 TOTP + 一次性备份码）
+- **背景**：多用户账号（v1.12）只有密码登录；泄漏密码即可直接进入工作台。本轮为用户账号增加 TOTP 两步验证（Google Authenticator / Microsoft Authenticator 等），纯 Node 无新依赖。
+- **模块**（`routes/twofactor.js`，纯 Node）：Base32 编解码、`generateSecret()`（20 字节随机 → 32 字符 Base32）、`hotp`/`totp`（HMAC-SHA1，6 位，30 秒步长，RFC 6238）、`verifyTotp`（±1 步窗口，`timingSafeEqual`）、`otpauthUri()`（`otpauth://totp/Model%20Builder:name?secret=...&issuer=...`）、`generateBackupCodes(8)`（8 个一次性 8 位十六进制码，仅存 SHA-256 哈希）、`matchBackup`。
+- **用户记录**（`routes/users.js`）：记录新增 `twoFactorEnabled` / `totpSecret` / `totpPending` / `backupHashes` / `backupPending`；`publicRecord` 仅暴露 `twoFactor` 布尔；`twoFactorStatus` / `needsTwoFactor` / `beginTwoFactor`（生成挂起密钥与备份码）/ `enableTwoFactor`（验证码确认后才启用）/ `disableTwoFactor`（密码 + 验证码/备份码）/ `verifyTwoFactor`（TOTP 或一次性备份码，用后即焚）/ `signChallenge`（5 分钟短期令牌 `p:'2fa'`）/ `verifyChallenge`；`verifySession` 拒绝带 `p` 的挑战令牌。
+- **登录流程**（`server.js`）：`POST /api/auth/login` 对已启用两步验证的用户返回 `{ok:true, need2fa:true, username, challenge}` 且**不下发会话 cookie**；新增 `POST /api/auth/login-2fa {challenge, code}`（挑战一次性、5 分钟有效、失败计入限流、校验通过后下发 `mt_user` cookie），审计记录 `auth.login_2fa` 与带「两步验证登录成功」的 `auth.login_ok`；标注员令牌白名单放行 `GET /api/model-training/2fa` 与 `POST /api/model-training/2fa/(setup|enable|disable)`。
+- **路由**（`routes/model-training.js`）：`GET /api/model-training/2fa`（当前账号状态；`.env` 管理员/API 令牌返回 `supported:false` 与说明）、`POST /api/model-training/2fa/setup`、`POST /api/model-training/2fa/enable {code}`、`POST /api/model-training/2fa/disable {password, code}`；`GET /me` 新增 `twoFactor`。
+- **前端**（`tools/login.html`）：支持 `need2fa` 分支（显示「两步验证码」输入框，提交走到 `/api/auth/login-2fa`，失败/过期处理与按钮文案切换）。
+- **前端**（`tools/model-training.html`）：顶栏新增 `#btn2fa`「两步验证」按钮（仅用户账号显示，`/me.twoFactor !== null`）；新增 `#twofaModal`（开始设置 → 密钥/otpauth/备份码 → 6 位确认码启用；已启用 → 密码+验证码关闭）；JS：`openTwofaModal` / `loadTwofa` / `renderTwofa` / `startTwofaSetup` / `enableTwofa` / `disableTwofa` / `copyTwofaSecret`。
+- **测试**（`tests/twofactor.test.js`，新增 9 项）：模块 5 项（Base32 往返 + RFC 6238 向量 94287082、±1 窗口与错误码、otpauth URI 与备份码、用户记录 setup→enable→verify→disable、挑战令牌与会话令牌互不冒用）；真实服务 4 项（/2fa 自助设置与启用、第一步 need2fa 无 cookie / 错误码 401 / 正确码发 mt_user cookie / 挑战一次性、备份码一次性与挑战令牌不能当 cookie、annotator 账号可访问 /2fa 与关闭后恢复普通登录）；本机全量 **501 passed, 0 failed（33 套件）**。
+- 剩余未做：SSO（需外部 IdP 配置，暂缓）；其余 P2 项（标准基准执行等）见前文。

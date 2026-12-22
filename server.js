@@ -142,6 +142,13 @@ function handleLogin(req, res, url) {
       return;
     }
     const who = checkCredentials(username, password);
+    // 已启用两步验证的账号：不直接发会话 cookie，返回短期挑战令牌，等待第二步验证码
+    if (who && !who.envAdmin && USERS.needsTwoFactor(who.actor)) {
+      AUDIT.record({ event: 'auth.login_2fa', actor: who.actor, ip, method: 'POST', path: url.pathname, status: 200, detail: '需要两步验证' });
+      res.writeHead(200, { 'Content-Type': 'application/json;charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, need2fa: true, username: who.actor, challenge: USERS.signChallenge(authToken, who.actor) }));
+      return;
+    }
     if (who) {
       AUDIT.record({ event: 'auth.login_ok', actor: who.actor, ip, method: 'POST', path: url.pathname, status: 200, detail: '登录成功' });
       // 登录成功：HttpOnly cookie（JS 不可读，XSS 拿不到）；180 天免登。
@@ -160,6 +167,55 @@ function handleLogin(req, res, url) {
       res.writeHead(401, { 'Content-Type': 'application/json;charset=utf-8' });
       res.end(JSON.stringify({ ok: false, error: '用户名或密码错误' }));
     }
+  });
+}
+
+// 两步验证登录第二步：校验挑战令牌 + TOTP 验证码/备份码 → 签发 mt_user 会话 cookie。
+// 挑战令牌一次性使用（成功登录后作废），有效期 5 分钟。
+const usedChallenges = new Map();
+function handleLogin2fa(req, res, url) {
+  let body = '';
+  req.on('data', c => { body += c; if (body.length > 8192) req.destroy(); });
+  req.on('end', () => {
+    let challenge = '', code = '';
+    try { const j = JSON.parse(body); challenge = String(j.challenge || ''); code = String(j.code || ''); } catch (e) { /* fallthrough */ }
+    const ip = clientIp(req);
+    if (tooManyAttempts(ip)) {
+      AUDIT.record({ event: 'auth.login_blocked', actor: '(2fa)', ip, method: 'POST', path: url.pathname, status: 429, detail: '5 分钟内失败次数过多' });
+      res.writeHead(429, { 'Content-Type': 'application/json;charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: '失败次数过多，请 5 分钟后重试' }));
+      return;
+    }
+    const now = Date.now();
+    for (const [k, exp] of usedChallenges) if (exp < now) usedChallenges.delete(k);
+    const name = USERS.verifyChallenge(authToken, challenge);
+    if (!name || usedChallenges.has(challenge)) {
+      AUDIT.record({ event: 'auth.login_failed', actor: '(2fa)', ip, method: 'POST', path: url.pathname, status: 401, detail: '两步验证挑战无效或已过期' });
+      res.writeHead(401, { 'Content-Type': 'application/json;charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: '验证已过期，请重新登录' }));
+      return;
+    }
+    const v = USERS.verifyTwoFactor(name, code);
+    if (!v.ok) {
+      recordFailedAttempt(ip);
+      AUDIT.record({ event: 'auth.login_failed', actor: name, ip, method: 'POST', path: url.pathname, status: 401, detail: '两步验证码错误' });
+      res.writeHead(401, { 'Content-Type': 'application/json;charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: '两步验证码不正确' }));
+      return;
+    }
+    usedChallenges.set(challenge, now + 10 * 60 * 1000);
+    const u = USERS.getUser(name);
+    if (!u) {
+      res.writeHead(401, { 'Content-Type': 'application/json;charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: '用户不存在' }));
+      return;
+    }
+    AUDIT.record({ event: 'auth.login_ok', actor: u.name, ip, method: 'POST', path: url.pathname, status: 200, detail: '两步验证登录成功' + (v.via === 'backup' ? '（备份码）' : '') });
+    res.writeHead(200, {
+      'Content-Type': 'application/json;charset=utf-8',
+      'Set-Cookie': 'mt_user=' + encodeURIComponent(USERS.signSession(authToken, u.name)) + '; Path=/; Max-Age=15552000; HttpOnly; SameSite=Lax' + cookieSecureSuffix(req),
+    });
+    res.end(JSON.stringify({ ok: true, username: u.name, role: u.role }));
   });
 }
 
@@ -410,6 +466,10 @@ const server = http.createServer((req, res) => {
     handleLogin(req, res, url);
     return;
   }
+  if (req.pathname === '/api/auth/login-2fa' && req.method === 'POST') {
+    handleLogin2fa(req, res, url);
+    return;
+  }
   if (req.pathname === '/api/auth/logout' && req.method === 'POST') {
     res.writeHead(200, {
       'Content-Type': 'application/json;charset=utf-8',
@@ -483,9 +543,11 @@ const server = http.createServer((req, res) => {
   if (req.annotatorScope && req.pathname.startsWith('/api/')) {
     const allow = (req.method === 'GET' && (req.pathname === '/api/model-training/datasets'
         || req.pathname === '/api/model-training/me'
+        || req.pathname === '/api/model-training/2fa'
         || req.pathname === '/api/model-training/datasets/review'
         || req.pathname === '/api/model-training/datasets/preference'))
       || (req.method === 'POST' && (/^\/api\/model-training\/datasets\/review\/decide(-many)?$/.test(req.pathname)
+        || /^\/api\/model-training\/2fa\/(setup|enable|disable)$/.test(req.pathname)
         || req.pathname === '/api/model-training/datasets/review/rating'
         || req.pathname === '/api/model-training/datasets/preference/decide'));
     if (!allow) {

@@ -2235,7 +2235,34 @@ async function handleModelTrainingRequest(req, res) {
     return sendJson(res, 200, { ok: true });
   }
   if (pathname === '/api/model-training/me' && req.method === 'GET') {
-    return sendJson(res, 200, { ok: true, actor: req.authActor || 'token', role: req.authRole || 'admin', annotator: req.annotatorScope || '' });
+    const st = USERS.twoFactorStatus(req.authActor || '');
+    return sendJson(res, 200, { ok: true, actor: req.authActor || 'token', role: req.authRole || 'admin', annotator: req.annotatorScope || '', twoFactor: st ? st.enabled : null });
+  }
+  // ── 两步验证（TOTP，当前登录账号自助设置；.env 管理员/API 令牌不支持）──
+  if (pathname === '/api/model-training/2fa' && req.method === 'GET') {
+    const st = USERS.twoFactorStatus(req.authActor || '');
+    if (!st) return sendJson(res, 200, { ok: true, supported: false, enabled: false, pending: false, note: '当前登录为 .env 管理员或 API 令牌，不支持两步验证；请用「用户」里创建的账号登录后设置' });
+    return sendJson(res, 200, { ok: true, supported: true, enabled: st.enabled, pending: st.pending });
+  }
+  if (pathname === '/api/model-training/2fa/setup' && req.method === 'POST') {
+    const r = USERS.beginTwoFactor(req.authActor || '');
+    if (r.error) return sendJson(res, /不存在/.test(r.error) ? 404 : 400, { ok: false, error: r.error });
+    return sendJson(res, 200, { ok: true, secret: r.secret, otpauthUri: r.otpauthUri, backupCodes: r.backupCodes });
+  }
+  if (pathname === '/api/model-training/2fa/enable' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const r = USERS.enableTwoFactor(req.authActor || '', String((body.data || {}).code || ''));
+    if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
+    return sendJson(res, 200, { ok: true, user: r.user });
+  }
+  if (pathname === '/api/model-training/2fa/disable' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    const r = USERS.disableTwoFactor(req.authActor || '', String(p.password || ''), String(p.code || ''));
+    if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
+    return sendJson(res, 200, { ok: true, user: r.user });
   }
   if (pathname === '/api/model-training/audit/export' && req.method === 'GET') {
     const u = new URL(req.url, 'http://localhost');

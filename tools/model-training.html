@@ -701,6 +701,7 @@ a.btn{text-decoration:none}
       <button class="btn btn-ghost btn-sm" onclick="openAuditModal()" title="操作审计日志"><svg class="ic" aria-hidden="true"><use href="#i-history"/></svg>审计</button>
       <button class="btn btn-ghost btn-sm" onclick="openTokensModal()" title="个人 API 令牌"><svg class="ic" aria-hidden="true"><use href="#i-key"/></svg>令牌</button>
       <button class="btn btn-ghost btn-sm admin-only" onclick="openUsersModal()" title="多用户账号管理"><svg class="ic" aria-hidden="true"><use href="#i-user"/></svg>用户</button>
+      <button class="btn btn-ghost btn-sm" id="btn2fa" onclick="openTwofaModal()" title="两步验证（TOTP 动态验证码）" style="display:none"><svg class="ic" aria-hidden="true"><use href="#i-key"/></svg>两步验证</button>
       <button class="btn btn-ghost btn-sm" onclick="logoutSession()" title="退出登录"><svg class="ic" aria-hidden="true"><use href="#i-arrow-right"/></svg>退出</button>
       <span class="env-chip"><span class="dot" aria-hidden="true"></span>远端 GPU 执行</span>
     </header>
@@ -2326,6 +2327,14 @@ a.btn{text-decoration:none}
     </div>
     <div id="userList" style="margin-top:12px;max-height:42vh;overflow:auto"></div>
     <div class="actions" style="margin-top:14px"><button class="btn btn-ghost" onclick="closeModal('usersModal')">关闭</button></div>
+  </div>
+</div>
+
+<div class="modal-mask" id="twofaModal" role="dialog" aria-modal="true" aria-labelledby="twofaModalTitle">
+  <div class="modal" style="width:min(580px,94vw)">
+    <h3 id="twofaModalTitle">两步验证 <span style="font-size:12px;color:var(--text3);font-weight:400">TOTP 动态验证码（Google Authenticator / Microsoft Authenticator 等）</span></h3>
+    <div id="twofaBody" style="margin-top:10px"></div>
+    <div class="actions" style="margin-top:14px"><button class="btn btn-ghost" onclick="closeModal('twofaModal')">关闭</button></div>
   </div>
 </div>
 
@@ -7509,6 +7518,87 @@ async function logoutSession() {
   try { await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }); } catch (e) { /* 忽略 */ }
   location.href = '/tools/login.html';
 }
+// ── 两步验证（TOTP，当前用户自助设置）──
+var twofaState = { supported: false, enabled: false, pending: false, secret: '', otpauthUri: '', backupCodes: [], note: '' };
+async function openTwofaModal() {
+  openModal('twofaModal');
+  twofaState.secret = ''; twofaState.otpauthUri = ''; twofaState.backupCodes = [];
+  await loadTwofa();
+}
+async function loadTwofa() {
+  var box = $('twofaBody');
+  box.innerHTML = '<div class="note">加载中…</div>';
+  try {
+    var r = await api('/2fa');
+    twofaState.supported = !!r.supported;
+    twofaState.enabled = !!r.enabled;
+    twofaState.pending = !!r.pending || !!twofaState.secret;
+    twofaState.note = r.note || '';
+    renderTwofa();
+  } catch (e) { box.innerHTML = '<div class="note" style="color:var(--red)">加载失败：' + esc(e.message) + '</div>'; }
+}
+function renderTwofa() {
+  var box = $('twofaBody');
+  if (!twofaState.supported) {
+    box.innerHTML = '<div class="note">' + esc(twofaState.note || '当前账号不支持两步验证') + '</div>';
+    return;
+  }
+  if (twofaState.secret) {
+    box.innerHTML = '<div class="note" style="margin-bottom:10px">用验证器 App 添加下面的密钥（或手动输入），然后输入 App 显示的 6 位验证码确认启用：</div>' +
+      '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px"><code style="font-size:15px;letter-spacing:1px">' + esc(twofaState.secret) + '</code><button class="btn btn-ghost btn-sm" onclick="copyTwofaSecret()">复制密钥</button></div>' +
+      '<div class="note" style="margin-bottom:8px;word-break:break-all">otpauth 链接：<code>' + esc(twofaState.otpauthUri || '') + '</code></div>' +
+      '<div class="note" style="margin-bottom:6px">一次性备份码（请立即保存；验证器丢失时每个可用一次）：</div>' +
+      '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">' + (twofaState.backupCodes || []).map(function (c) { return '<code>' + esc(c) + '</code>'; }).join('') + '</div>' +
+      '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input id="twofaEnableCode" inputmode="numeric" maxlength="6" placeholder="输入 6 位验证码确认启用" style="flex:1;min-width:180px" aria-label="两步验证确认码"><button class="btn btn-primary btn-sm" onclick="enableTwofa()">确认启用</button></div>';
+    return;
+  }
+  if (twofaState.enabled) {
+    box.innerHTML = '<div class="note" style="margin-bottom:10px">两步验证已启用：登录时除密码外还需 6 位动态验证码（验证器 App 生成）或一次性备份码。</div>' +
+      '<div class="section-title">关闭两步验证</div>' +
+      '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input id="twofaDisablePass" type="password" placeholder="密码" autocomplete="current-password" style="flex:1;min-width:150px" aria-label="关闭两步验证的密码"><input id="twofaDisableCode" inputmode="numeric" maxlength="12" placeholder="验证码或备份码" style="width:170px" aria-label="关闭两步验证的验证码"><button class="btn btn-danger btn-sm" onclick="disableTwofa()">关闭两步验证</button></div>';
+    return;
+  }
+  box.innerHTML = '<div class="note" style="margin-bottom:10px">未启用两步验证。启用后登录需额外输入 6 位 TOTP 动态验证码（Google Authenticator / Microsoft Authenticator 等）。' + (twofaState.pending ? ' <b>已生成待确认密钥</b>，重新开始会覆盖它。' : '') + '</div>' +
+    '<button class="btn btn-primary btn-sm" onclick="startTwofaSetup()">开始设置两步验证</button>';
+}
+async function startTwofaSetup() {
+  try {
+    var r = await api('/2fa/setup', 'POST', {});
+    twofaState.secret = r.secret || '';
+    twofaState.otpauthUri = r.otpauthUri || '';
+    twofaState.backupCodes = r.backupCodes || [];
+    renderTwofa();
+  } catch (e) { toast('设置失败：' + e.message, 'err'); }
+}
+async function enableTwofa() {
+  var code = (($('twofaEnableCode') || {}).value || '').trim();
+  if (!/^\d{6}$/.test(code)) { toast('请输入 6 位验证码', 'err'); return; }
+  try {
+    await api('/2fa/enable', 'POST', { code: code });
+    toast('两步验证已启用');
+    twofaState.secret = ''; twofaState.otpauthUri = ''; twofaState.backupCodes = []; twofaState.enabled = true;
+    renderTwofa();
+  } catch (e) { toast('启用失败：' + e.message, 'err'); }
+}
+async function disableTwofa() {
+  var pass = ($('twofaDisablePass') || {}).value || '';
+  var code = (($('twofaDisableCode') || {}).value || '').trim();
+  if (!pass || !code) { toast('请输入密码和验证码', 'err'); return; }
+  if (!confirm('确定关闭两步验证？')) return;
+  try {
+    await api('/2fa/disable', 'POST', { password: pass, code: code });
+    toast('已关闭两步验证');
+    twofaState.enabled = false; twofaState.secret = ''; twofaState.backupCodes = [];
+    renderTwofa();
+  } catch (e) { toast('关闭失败：' + e.message, 'err'); }
+}
+function copyTwofaSecret() {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(twofaState.secret).then(function () { toast('已复制密钥'); }, function () { toast('复制失败，请手动选择', 'err'); });
+    return;
+  }
+  toast('当前环境不支持一键复制，请手动选择', 'err');
+}
 async function loadTokens() {
   var box = $('tokenList');
   box.innerHTML = '<div class="note">加载中…</div>';
@@ -7723,6 +7813,10 @@ async function loadMe() {
     state.authActor = me.actor || '';
     document.body.classList.add('role-' + (state.authRole === 'member' || state.authRole === 'viewer' || state.authRole === 'admin' ? state.authRole : 'member'));
     state.annotatorScope = me.annotator || '';
+    if (me.twoFactor !== null && me.twoFactor !== undefined) {
+      var b2 = $('btn2fa');
+      if (b2) b2.style.display = '';
+    }
     if (state.annotatorScope) {
       document.body.classList.add('annotator-scope');
       ['reviewAnnotator', 'prefAnnotator'].forEach(function (id) {

@@ -248,6 +248,10 @@
               <label for="password">密码</label>
               <input id="password" type="password" autocomplete="current-password" placeholder="请输入密码">
             </div>
+            <div class="field" id="twofaField" hidden>
+              <label for="twofaCode">两步验证码</label>
+              <input id="twofaCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12" placeholder="6 位动态验证码，或一次性备份码">
+            </div>
             <button id="btn" type="submit"><span class="spinner" aria-hidden="true"></span><span id="btnText">登录</span></button>
           </form>
           <div class="msg" id="msg" role="status" aria-live="polite"></div>
@@ -270,11 +274,14 @@
   var btnText = document.getElementById('btnText');
   var userInput = document.getElementById('username');
   var passInput = document.getElementById('password');
+  var twofaField = document.getElementById('twofaField');
+  var twofaCode = document.getElementById('twofaCode');
+  var challenge = '';
 
   function setBusy(busy) {
     btn.disabled = busy;
     btn.setAttribute('aria-busy', busy ? 'true' : 'false');
-    btnText.textContent = busy ? '验证中…' : '登录';
+    btnText.textContent = busy ? '验证中…' : (challenge ? '验证并登录' : '登录');
   }
   function showMsg(text, kind) {
     msg.className = 'msg' + (kind ? ' ' + kind : '');
@@ -292,6 +299,17 @@
       return r.json().then(function (j) { return { status: r.status, body: j }; });
     }).then(function (r) {
       if (r.status === 200 && r.body.ok) {
+        if (r.body.need2fa) {
+          // 两步验证：保存短期挑战令牌，展开验证码输入框，不跳转
+          challenge = r.body.challenge || '';
+          twofaField.hidden = false;
+          setBusy(false);
+          btnText.textContent = '验证并登录';
+          showMsg('请输入两步验证器里的 6 位验证码，或使用备份码');
+          twofaCode.value = '';
+          twofaCode.focus();
+          return;
+        }
         // cookie 由服务端下发（HttpOnly），浏览器自动携带，无需 JS 设置
         showMsg('登录成功，正在跳转…', 'ok');
         setTimeout(function () { location.replace(next); }, 300);
@@ -306,10 +324,45 @@
     });
   }
 
+  function tryLogin2fa(code) {
+    showMsg('验证中…');
+    setBusy(true);
+    fetch('/api/auth/login-2fa', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challenge: challenge, code: code })
+    }).then(function (r) {
+      return r.json().then(function (j) { return { status: r.status, body: j }; });
+    }).then(function (r) {
+      if (r.status === 200 && r.body.ok) {
+        showMsg('登录成功，正在跳转…', 'ok');
+        setTimeout(function () { location.replace(next); }, 300);
+      } else {
+        showMsg((r.body && r.body.error) || '两步验证失败', 'err');
+        if (r.body && /过期|重新登录/.test(r.body.error || '')) {
+          challenge = '';
+          twofaField.hidden = true;
+          twofaCode.value = '';
+        }
+        setBusy(false);
+        twofaCode.focus(); twofaCode.select();
+      }
+    }).catch(function () {
+      showMsg('网络错误，请稍后重试', 'err');
+      setBusy(false);
+    });
+  }
+
   document.getElementById('f').addEventListener('submit', function (e) {
     e.preventDefault();
     var u = userInput.value.trim();
     var p = passInput.value;
+    if (challenge) {
+      var code = twofaCode.value.trim();
+      if (!code) { showMsg('请输入两步验证码或备份码', 'err'); twofaCode.focus(); return; }
+      tryLogin2fa(code);
+      return;
+    }
     if (!u || !p) { showMsg('请输入用户名和密码', 'err'); return; }
     tryLogin(u, p);
   });
