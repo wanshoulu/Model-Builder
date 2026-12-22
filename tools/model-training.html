@@ -4230,7 +4230,7 @@ async function renderDetail(id) {
   var j = state.jobs.find(function (x) { return x.id === id; });
   if (!j) return;
   var tabs = [
-    ['overview', '概览'], ['loss', 'Loss 曲线'], ['eval', '评估结果'], ['ckpt', 'Checkpoints'],
+    ['overview', '概览'], ['loss', 'Loss 曲线'], ['gpu', 'GPU 趋势'], ['eval', '评估结果'], ['ckpt', 'Checkpoints'],
     ['log', '完整日志'], ['config', '配置'], ['yaml', 'YAML'],
   ];
   var html = '<div class="detail-tabs">' + tabs.map(function (t) {
@@ -4325,6 +4325,16 @@ async function renderDetail(id) {
         (evalHist.length ? ' · 最新 eval loss: <b>' + evalHist[evalHist.length - 1] + '</b>' : '') +
         ' · 共 <b>' + hist.length + '</b> 个记录点（完整日志全量重建，不丢点）。细线为原始值，粗线为 EMA 平滑。</div>';
       drawLossChart($('lossChart-' + id), hist, evalHist);
+    }
+  } else if (detailTab === 'gpu') {
+    var gpuHist = j.gpuHistory || [];
+    if (!gpuHist.length) {
+      body.innerHTML = '<div class="note">暂无 GPU 采样记录——训练进行中对账时每秒/每轮采集一次 nvidia-smi 指标（需要任务所在服务器有 NVIDIA GPU 且 nvidia-smi 可用）。</div>';
+    } else {
+      body.innerHTML = '<div class="loss-chart" id="gpuChart-' + id + '"></div>' +
+        '<div class="note">共 <b>' + gpuHist.length + '</b> 个采样点（最近 300 个）。实线 = GPU 算力利用率（左轴 %），虚线 = 显存占用（右轴 MiB）。' +
+        ' 最新采样于 ' + esc(new Date(gpuHist[gpuHist.length - 1].t).toLocaleString()) + '。</div>';
+      drawGpuChart($('gpuChart-' + id), gpuHist);
     }
   } else if (detailTab === 'eval') {
     body.innerHTML = '<div class="note">读取评估结果…</div>';
@@ -4856,6 +4866,116 @@ function drawLossChart(container, hist, evalHist) {
       '<text x="' + (lx + 36) + '" y="' + (ly + 29) + '" font-size="10" fill="' + INK + '">eval loss (raw + EMA)</text>' +
       '<text x="' + (lx + 10) + '" y="' + (ly + 41) + '" font-size="9" fill="' + TICK + '" font-family="' + MONO + '">final: train ' + raw[raw.length - 1] + (evalHist.length ? ' · eval ' + evalRaw[evalRaw.length - 1] : '') + '</text>';
   }
+  svg += '</g></svg>';
+  container.innerHTML = svg;
+}
+function drawGpuChart(container, gpuHist) {
+  if (!container || !gpuHist || !gpuHist.length) return;
+  var W = 760, H = 320;
+  var PAD = { l: 64, r: 68, t: 44, b: 54 };
+  var SERIF = 'Georgia, "Times New Roman", "Songti SC", serif';
+  var COLORS = ['#2060cc', '#2f9e6e', '#d9822b', '#8040cc', '#c0392b', '#0e8a9a'];
+  var GRID = '#dfe3ea', TICK = '#8a94a6', INK = '#3a4250';
+  var idxs = [];
+  gpuHist.forEach(function (s) {
+    (s.gpus || []).forEach(function (g) {
+      var k = g.index != null ? g.index : 0;
+      if (idxs.indexOf(k) < 0) idxs.push(k);
+    });
+  });
+  if (!idxs.length) { container.innerHTML = '<div class="note">该任务没有 GPU 指标字段。</div>'; return; }
+  idxs.sort(function (a, b) { return a - b; });
+  function series(gi, field) {
+    return gpuHist.map(function (s) {
+      var g = (s.gpus || []).filter(function (x) { return (x.index != null ? x.index : 0) === gi; })[0];
+      return g && typeof g[field] === 'number' ? g[field] : null;
+    });
+  }
+  var util = {}, mem = {}, allMem = [], hasUtil = false, hasMem = false;
+  idxs.forEach(function (gi) {
+    util[gi] = series(gi, 'utilizationPct');
+    mem[gi] = series(gi, 'memoryUsedMiB');
+    util[gi].forEach(function (v) { if (v != null) hasUtil = true; });
+    mem[gi].forEach(function (v) { if (v != null) { hasMem = true; allMem.push(v); } });
+  });
+  if (!hasUtil && !hasMem) { container.innerHTML = '<div class="note">采样中没有可用的算力或显存数据。</div>'; return; }
+  var maxMem = hasMem ? Math.max.apply(null, allMem) : 0;
+  maxMem = Math.max(maxMem * 1.15, 100);
+  var N = gpuHist.length;
+  function x(i) { return PAD.l + (W - PAD.l - PAD.r) * (N <= 1 ? 0.5 : i / (N - 1)); }
+  function yU(v) { return H - PAD.b - (H - PAD.t - PAD.b) * Math.max(0, Math.min(100, v)) / 100; }
+  function yM(v) { return H - PAD.b - (H - PAD.t - PAD.b) * Math.max(0, Math.min(maxMem, v)) / maxMem; }
+  function pathFor(vals, yFn) {
+    var d = '', started = false;
+    vals.forEach(function (v, i) {
+      if (v == null) { started = false; return; }
+      d += (started ? ' L' : 'M') + x(i).toFixed(1) + ',' + yFn(v).toFixed(1);
+      started = true;
+    });
+    return d;
+  }
+  var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;background:#fff" xmlns="http://www.w3.org/2000/svg" font-family="' + SERIF + '">';
+  svg += '<text x="' + PAD.l + '" y="22" font-size="13" font-weight="bold" fill="' + INK + '">GPU Utilization &amp; Memory Timeline</text>' +
+    '<text x="' + PAD.l + '" y="38" font-size="10.5" fill="' + TICK + '">' + N + ' samples · ' + idxs.length + ' GPU(s) · solid = utilization %, dashed = memory MiB</text>';
+  // 网格与左轴（算力 %）
+  for (var g = 0; g <= 4; g++) {
+    var gy = H - PAD.b - (H - PAD.t - PAD.b) * g / 4;
+    svg += '<line x1="' + PAD.l + '" y1="' + gy.toFixed(1) + '" x2="' + (W - PAD.r) + '" y2="' + gy.toFixed(1) + '" stroke="' + GRID + '" stroke-width="0.8"/>' +
+      '<text x="' + (PAD.l - 8) + '" y="' + (gy + 3.5).toFixed(1) + '" font-size="10" fill="' + TICK + '" text-anchor="end">' + (g * 25) + '%</text>';
+    if (hasMem) {
+      svg += '<text x="' + (W - PAD.r + 8) + '" y="' + (gy + 3.5).toFixed(1) + '" font-size="10" fill="' + TICK + '" text-anchor="start">' + Math.round(maxMem * g / 4) + '</text>';
+    }
+  }
+  // x 刻度（时间）
+  for (var t = 0; t <= 4; t++) {
+    var ti = Math.round((N - 1) * t / 4);
+    var tx = x(ti);
+    svg += '<line x1="' + tx.toFixed(1) + '" y1="' + (H - PAD.b) + '" x2="' + tx.toFixed(1) + '" y2="' + (H - PAD.b + 5) + '" stroke="' + TICK + '" stroke-width="1"/>' +
+      '<text x="' + tx.toFixed(1) + '" y="' + (H - PAD.b + 18) + '" font-size="9.5" fill="' + TICK + '" text-anchor="middle">' + esc(new Date(gpuHist[ti].t).toLocaleTimeString()) + '</text>';
+  }
+  // 轴线
+  svg += '<line x1="' + PAD.l + '" y1="' + PAD.t + '" x2="' + PAD.l + '" y2="' + (H - PAD.b) + '" stroke="' + INK + '" stroke-width="1.2"/>' +
+    '<line x1="' + PAD.l + '" y1="' + (H - PAD.b) + '" x2="' + (W - PAD.r) + '" y2="' + (H - PAD.b) + '" stroke="' + INK + '" stroke-width="1.2"/>';
+  if (hasMem) {
+    svg += '<line x1="' + (W - PAD.r) + '" y1="' + PAD.t + '" x2="' + (W - PAD.r) + '" y2="' + (H - PAD.b) + '" stroke="' + INK + '" stroke-width="1.2"/>';
+  }
+  svg += '<text x="' + ((W + PAD.l - PAD.r) / 2) + '" y="' + (H - 12) + '" font-size="11.5" fill="' + INK + '" text-anchor="middle">Sample Time</text>' +
+    '<text x="16" y="' + ((H - PAD.b + PAD.t) / 2) + '" font-size="11.5" fill="' + INK + '" text-anchor="middle" transform="rotate(-90 16 ' + ((H - PAD.b + PAD.t) / 2) + ')">GPU Utilization (%, left)</text>';
+  if (hasMem) {
+    svg += '<text x="' + (W - 10) + '" y="' + ((H - PAD.b + PAD.t) / 2) + '" font-size="11.5" fill="' + INK + '" text-anchor="middle" transform="rotate(90 ' + (W - 10) + ' ' + ((H - PAD.b + PAD.t) / 2) + ')">GPU Memory Used (MiB, right)</text>';
+  }
+  // 曲线
+  idxs.forEach(function (gi, ci) {
+    var col = COLORS[ci % COLORS.length];
+    if (hasUtil) {
+      var du = pathFor(util[gi], yU);
+      if (du) svg += '<path d="' + du + '" fill="none" stroke="' + col + '" stroke-width="2"/>';
+    }
+    if (hasMem) {
+      var dm = pathFor(mem[gi], yM);
+      if (dm) svg += '<path d="' + dm + '" fill="none" stroke="' + col + '" stroke-width="1.6" stroke-dasharray="6 3" opacity="0.75"/>';
+    }
+  });
+  // 数据点 + hover（≤80 点）
+  if (N <= 80) {
+    idxs.forEach(function (gi, ci) {
+      var col = COLORS[ci % COLORS.length];
+      if (hasUtil) {
+        svg += util[gi].map(function (v, i) {
+          if (v == null) return '';
+          return '<circle cx="' + x(i).toFixed(1) + '" cy="' + yU(v).toFixed(1) + '" r="2.4" fill="' + col + '" fill-opacity="0.85"><title>GPU ' + gi + ' · ' + esc(new Date(gpuHist[i].t).toLocaleTimeString()) + '\nutil: ' + v + '%' + (mem[gi][i] != null ? '\nmem: ' + mem[gi][i] + ' MiB' : '') + '</title></circle>';
+        }).join('');
+      }
+    });
+  }
+  // legend
+  var lx = W - PAD.r - 168, ly = PAD.t + 4;
+  svg += '<g><rect x="' + lx + '" y="' + ly + '" width="160" height="' + (14 + idxs.length * 13) + '" rx="3" fill="#fff" fill-opacity="0.92" stroke="#c8ccd4" stroke-width="0.8"/>';
+  idxs.forEach(function (gi, ci) {
+    var yy = ly + 14 + ci * 13;
+    svg += '<line x1="' + (lx + 8) + '" y1="' + yy + '" x2="' + (lx + 24) + '" y2="' + yy + '" stroke="' + COLORS[ci % COLORS.length] + '" stroke-width="2"/>' +
+      '<text x="' + (lx + 30) + '" y="' + (yy + 3.5) + '" font-size="10" fill="' + INK + '">GPU ' + gi + '</text>';
+  });
   svg += '</g></svg>';
   container.innerHTML = svg;
 }
