@@ -423,6 +423,74 @@ function request(port, method, p, opts) {
     } finally { DR.removeReviews(pid); }
   });
 
+  await check('多分类评级：标签集 / setRating / listReview 回显 / multiKappa 加权', async function () {
+    const ms = [
+      { instruction: 'm1', output: 'o1' }, { instruction: 'm2', output: 'o2' },
+      { instruction: 'm3', output: 'o3' }, { instruction: 'm4', output: 'o4' },
+    ];
+    const mid = dsId + '-multi';
+    try {
+      assert.deepStrictEqual(DR.loadReview(mid).labels, ['1', '2', '3', '4', '5']);
+      // 标签校验：不足 2 个 / 重复 / 非法类型 → 400
+      assert.throws(function () { DR.setLabels(mid, ['only']); }, function (e) { return e.status === 400; });
+      assert.throws(function () { DR.setLabels(mid, ['a', 'a']); }, function (e) { return e.status === 400; });
+      assert.throws(function () { DR.setLabels(mid, 'not-array'); }, function (e) { return e.status === 400; });
+      assert.throws(function () { DR.setLabels(mid, new Array(13).fill(0).map(function (_, i) { return 'L' + i; })); }, function (e) { return e.status === 400; });
+      const sl = DR.setLabels(mid, ['差', '中', '好']);
+      assert.deepStrictEqual(sl.labels, ['差', '中', '好']);
+      // 评级值不在标签集中 → 400
+      assert.throws(function () { DR.setRating(mid, ms, 0, '优', '', '甲'); }, function (e) { return e.status === 400; });
+      assert.throws(function () { DR.setRating(mid, ms, 99, '好', '', '甲'); }, function (e) { return e.status === 400; });
+      DR.setRating(mid, ms, 0, '好', '', '甲');
+      DR.setRating(mid, ms, 0, '好', '', '乙');
+      DR.setRating(mid, ms, 1, '中', '', '甲');
+      DR.setRating(mid, ms, 1, '中', '', '乙');
+      DR.setRating(mid, ms, 2, '差', '', '甲');
+      DR.setRating(mid, ms, 2, '中', '', '乙');
+      DR.setRating(mid, ms, 3, '中', '', '甲');
+      DR.setRating(mid, ms, 3, '差', '', '乙');
+      // listReview 回显评级
+      const lr = DR.listReview(mid, ms, { annotator: '甲' });
+      const row0 = lr.items.find(function (it) { return it.index === 0; });
+      assert.strictEqual(row0.rating, '好');
+      assert.deepStrictEqual(lr.labels, ['差', '中', '好']);
+      // 未加权 κ：matrix [[0,1,0],[1,1,0],[0,0,1]] → po=0.5, pe=0.375, κ=0.2
+      const k = DR.multiKappa(mid, ms, { a: '甲', b: '乙' });
+      assert.strictEqual(k.n, 4);
+      assert.deepStrictEqual(k.categories, ['差', '中', '好']);
+      assert.strictEqual(k.counts[0][1], 1);
+      assert.strictEqual(k.counts[1][1], 1);
+      assert.strictEqual(k.counts[2][2], 1);
+      assert.strictEqual(k.po, 0.5);
+      assert.strictEqual(k.pe, 0.375);
+      assert.strictEqual(k.kappa, 0.2);
+      // 线性加权 κ 应更高
+      const kl = DR.multiKappa(mid, ms, { a: '甲', b: '乙', weighted: 'linear' });
+      assert.strictEqual(kl.weighted, 'linear');
+      assert.ok(kl.kappa > k.kappa, '线性加权 κ 应大于未加权 κ');
+      const kq = DR.multiKappa(mid, ms, { a: '甲', b: '乙', weighted: 'quadratic' });
+      assert.strictEqual(kq.weighted, 'quadratic');
+      assert.ok(kq.kappa > k.kappa, '二次加权 κ 应大于未加权 κ');
+      // 同人 / 不足两人 / 非法 id
+      assert.throws(function () { DR.multiKappa(mid, ms, { a: '甲', b: '甲' }); }, function (e) { return e.status === 400; });
+      const only = DR.multiKappa(dsId + '-none', ms, {});
+      assert.strictEqual(only.kappa, null);
+      assert.strictEqual(only.interpretation, 'insufficient');
+      assert.throws(function () { DR.multiKappa('../x', ms, {}); }, function (e) { return e.status === 400; });
+      // 空值撤回评级
+      DR.setRating(mid, ms, 0, '', '', '甲');
+      assert.strictEqual(DR.listReview(mid, ms, { annotator: '甲' }).items.find(function (i) { return i.index === 0; }).rating, '');
+      // 分派范围：未分派样本不能评级；已分派可以
+      DR.assignReview(mid, ms, { annotators: '甲', mode: 'all', indices: [1] });
+      assert.throws(function () { DR.setRating(mid, ms, 2, '好', '', '甲', { scopeAnnotator: '甲' }); }, function (e) { return e.status === 403; });
+      const ok = DR.setRating(mid, ms, 1, '好', '', '甲', { scopeAnnotator: '甲' });
+      assert.strictEqual(ok.value, '好');
+      // 改标签集会清理旧评级
+      DR.setLabels(mid, ['低', '高']);
+      assert.deepStrictEqual(DR.loadReview(mid).ratings, {});
+    } finally { DR.removeReviews(mid); }
+  });
+
   await check('错误处理：非法 id / 索引越界 / 非法状态', async function () {
     assert.throws(function () { DR.loadReview('../x'); }, function (e) { return e.status === 400; });
     assert.throws(function () { DR.decide(dsId, samples, 99, 'approved', ''); }, function (e) { return e.status === 400; });
@@ -658,6 +726,37 @@ function request(port, method, p, opts) {
       assert.strictEqual((await request(port, 'GET', '/api/model-training/datasets/review/conflicts?id=' + sid)).status, 401);
       await api('POST', '/api/model-training/datasets/delete', { id: pid1 });
       await api('POST', '/api/model-training/datasets/delete', { id: pid2 });
+    });
+
+    await check('真实服务：多分类评级标签 / 评级 / κ 接口', async function () {
+      const r = await api('POST', '/api/model-training/datasets', { name: '多分类评级_' + stamp, kind: 'sft', samples: [
+        { instruction: 'mm1', output: 'o' }, { instruction: 'mm2', output: 'o' },
+      ] });
+      assert.strictEqual(r.status, 200, r.body);
+      const mid = JSON.parse(r.body).dataset.id;
+      let g = await api('GET', '/api/model-training/datasets/review?id=' + mid);
+      assert.deepStrictEqual(JSON.parse(g.body).review.labels, ['1', '2', '3', '4', '5']);
+      let p = await api('POST', '/api/model-training/datasets/review/labels', { id: mid, labels: ['差', '中', '好'] });
+      assert.strictEqual(p.status, 200, p.body);
+      assert.deepStrictEqual(JSON.parse(p.body).labels, ['差', '中', '好']);
+      assert.strictEqual((await api('POST', '/api/model-training/datasets/review/labels', { id: mid, labels: [] })).status, 400);
+      assert.strictEqual((await api('POST', '/api/model-training/datasets/review/rating', { id: mid, index: 0, value: '优', annotator: '甲' })).status, 400);
+      p = await api('POST', '/api/model-training/datasets/review/rating', { id: mid, index: 0, value: '好', annotator: '甲' });
+      assert.strictEqual(p.status, 200, p.body);
+      await api('POST', '/api/model-training/datasets/review/rating', { id: mid, index: 0, value: '好', annotator: '乙' });
+      await api('POST', '/api/model-training/datasets/review/rating', { id: mid, index: 1, value: '中', annotator: '甲' });
+      await api('POST', '/api/model-training/datasets/review/rating', { id: mid, index: 1, value: '中', annotator: '乙' });
+      g = await api('GET', '/api/model-training/datasets/review?id=' + mid + '&annotator=' + encodeURIComponent('甲'));
+      assert.strictEqual(JSON.parse(g.body).review.items[0].rating, '好');
+      const k = await api('GET', '/api/model-training/datasets/review/kappa-multi?id=' + mid + '&a=' + encodeURIComponent('甲') + '&b=' + encodeURIComponent('乙'));
+      assert.strictEqual(k.status, 200, k.body);
+      const kj = JSON.parse(k.body).kappa;
+      assert.strictEqual(kj.n, 2);
+      assert.strictEqual(kj.kappa, 1);
+      const kw = await api('GET', '/api/model-training/datasets/review/kappa-multi?id=' + mid + '&a=' + encodeURIComponent('甲') + '&b=' + encodeURIComponent('乙') + '&weighted=linear');
+      assert.strictEqual(JSON.parse(kw.body).kappa.weighted, 'linear');
+      await api('POST', '/api/model-training/datasets/delete', { id: mid });
+      assert.strictEqual((await request(port, 'GET', '/api/model-training/datasets/review/kappa-multi?id=' + mid)).status, 401);
     });
 
     await check('无通过样本时 export → 400；删除数据集联动清理审核记录', async function () {

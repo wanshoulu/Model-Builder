@@ -2662,6 +2662,50 @@ async function handleModelTrainingRequest(req, res) {
       return sendJson(res, 200, { ok: true, kappa: k, annotators: DR.listAnnotators(DR.loadReview(id)) });
     } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
   }
+  // ── 多分类评级 / 多分类 κ ──
+  if (pathname === '/api/model-training/datasets/review/labels' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    if (!isSafeId(p.id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === p.id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    try {
+      const r = DR.setLabels(p.id, p.labels);
+      return sendJson(res, 200, { ok: true, labels: r.labels });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
+  }
+  if (pathname === '/api/model-training/datasets/review/rating' && req.method === 'POST') {
+    const body = await parseRequestBody(req);
+    if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+    const p = body.data || {};
+    if (!isSafeId(p.id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === p.id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(p.id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    try {
+      const r = DR.setRating(p.id, samples, p.index, p.value, p.note, p.annotator, { scopeAnnotator: req.annotatorScope || '' });
+      return sendJson(res, 200, { ok: true, rating: r });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
+  }
+  if (pathname === '/api/model-training/datasets/review/kappa-multi' && req.method === 'GET') {
+    const qu = new URL(req.url, 'http://localhost');
+    const id = qu.searchParams.get('id');
+    if (!isSafeId(id)) return badId(res);
+    const ds = listDatasets().find(d => d.id === id);
+    if (!ds) return sendJson(res, 404, { ok: false, error: 'dataset not found' });
+    let samples;
+    try { samples = readDatasetSamplesById(id); } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+    try {
+      const k = DR.multiKappa(id, samples, {
+        a: qu.searchParams.get('a') || '',
+        b: qu.searchParams.get('b') || '',
+        weighted: qu.searchParams.get('weighted') || 'none',
+      });
+      return sendJson(res, 200, { ok: true, kappa: k, annotators: Object.keys(DR.loadReview(id).ratings || {}).sort() });
+    } catch (e) { return sendJson(res, e.status || 500, { ok: false, error: e.message }); }
+  }
   if (pathname === '/api/model-training/datasets/review/decide' && req.method === 'POST') {
     const body = await parseRequestBody(req);
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });

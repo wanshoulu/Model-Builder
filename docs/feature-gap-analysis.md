@@ -282,7 +282,7 @@
 - **路由**（`routes/dataset-tools-router.js`）：`POST /api/dataset-tools/cross-dedup`，请求 `{datasetIds:[...], threshold, apply|mode:'apply'}`；校验至少两个数据集、ID 合法（`^[A-Za-z0-9_.-]+$` 且不含 `..`）、每个数据集不超过 20 万样本；`report` 模式只读返回报告与样本对预览（最多 300 对）；`apply` 模式只清理被标记样本：JSONL 重写 JSONL、其余写 JSON，更新 meta（`count / sizeBytes / sha256 / updatedAt`，`provenance.crossDedup = {at, removed, before, after, datasetIds, threshold, keptByOrder}`），数据集版本在下次同步时自动生成新快照。
 - **前端**（`tools/model-training.html`）：数据集视图工具栏新增「跨数据集去重」按钮；弹窗 `crossDedupModal` 列出数据集（勾选生成优先级，可 ↑/↓ 调序）、阈值输入、扫描/清理按钮；报告显示比较数据集数/样本数/重复条数/样本对表格（保留方与重复方名称、序号、预览、相似度、精确/近似），清理前 `confirm` 确认，完成后刷新数据集列表。
 - **测试**：新增 `tests/cross-dataset-dedup.test.js` 11 项（模块 6 项：跨数据集精确重复、近似阈值命中/拒绝、同数据集内部不标记、三数据集每样本只记一次、applyMarks 计数、阈值钳制与默认值；真实服务 5 项：report 只读、apply 清理 + 血缘 + 自动版本、至少两个数据集/非法 ID/不存在数据集三类 400）；本机全量 454 passed, 0 failed（30 套件）；Edge CDP 冒烟通过（弹窗打开、勾选优先级、扫描报告 1 对重复、清理后数据集 B 变为 1 条、375px 无横向溢出、0 异常）。
-- 剩余未做：按标注员权限隔离、κ 多分类版本。
+- 剩余未做：无（按标注员权限隔离见 v1.8，κ 多分类版本见 v1.9）。
 
 ### P1 数据治理（补充 v1.8：按标注员权限隔离）
 - **背景**：v1.3 的标注分派只是软分配，任何成员都能查看全部样本并对任意样本做判定；需要把分派变成硬约束。
@@ -292,4 +292,12 @@
 - **路由**（`routes/model-training.js`）：tokens 创建路由传 `annotator`；审核/偏好路由传 `scopeAnnotator`；新增 `GET /api/model-training/me` 返回 `{ ok, actor, role, annotator }`。
 - **前端**（`tools/model-training.html`）：新增 `body.annotator-scope .admin-only{display:none!important}`；审核/偏好弹窗的管理控件（导出、κ、仲裁、进度、分派、冲突队列、偏好冲突/合并）包裹 `.admin-only`；`state.annotatorScope` 由 `loadMe()` 在 `init()` 时加载，标注员范围下切到数据集视图、隐藏管理控件、锁定标注员输入框（`reviewAnnotator()/prefAnnotator()` 直接返回 scope）；令牌弹窗新增「绑定标注员」输入与列表列。
 - **测试**：新增 `tests/annotator-scope.test.js` 13 项（模块 5 + 令牌 1 + 真实服务 7：范围列表/计数/忽略参数、未分派 403、批量拒绝、偏好范围隔离、未绑定令牌不受影响等）；本机全量 467 passed, 0 failed（31 套件）；Edge CDP 冒烟（标注员令牌登录、管理控件隐藏、`review` 只列分派样本 2 条 idx [0,2]、`preference` 同、无 JS 错误）通过。
-- 剩余未做：κ 多分类版本、GPU/loss 时序可视化图表、本地 embedding 模型、多用户账号/2FA/SSO、按用户配额。
+- 剩余未做：GPU/loss 时序可视化图表、本地 embedding 模型、多用户账号/2FA/SSO、按用户配额。
+
+### P1 数据治理（补充 v1.9：κ 多分类版本 / 多分类评级）
+- **背景**：原审核一致性 κ 只支持通过/拒绝二分类，偏好 κ 只支持 A/B/tie 三分类；对于「差/中/好」或 1–5 级等有序多分类评级缺少标注与一致性度量能力。
+- **审核模块**（`routes/dataset-review.js`）：审核记录新增 `ratings[annotator][sampleKey] = { value, note, at }` 与 `labels` 标签集（默认 `['1','2','3','4','5']`，2–12 个不重复非空标签、每个 ≤ 20 字）；新增 `normalizeLabels`、`setLabels`（改标签集时清理不再属于标签集的旧评级）、`setRating`（值必须属于标签集，空值=撤回；scoped 标注员只能评已分派样本，未分派 403）、`multiKappa(id, samples, {a,b,weighted})`（K×K 混淆矩阵 + none/linear/quadratic 加权 Cohen κ，返回 `{a,b,n,categories,po,pe,kappa,weighted,counts,interpretation,note}`）；`listReview` 的每项回显 `rating/ratingNote` 并返回 `labels`。
+- **路由**（`routes/model-training.js`）：新增 `POST /api/model-training/datasets/review/labels`、`POST /api/model-training/datasets/review/rating`（传 `scopeAnnotator`）、`GET /api/model-training/datasets/review/kappa-multi?id=&a=&b=&weighted=`；`server.js` 标注员令牌白名单新增 `POST /api/model-training/datasets/review/rating`。
+- **前端**（`tools/model-training.html`）：审核弹窗新增 admin-only 行（评级标签输入 +「设置标签集」+ 加权方式下拉 +「多分类 κ」与结果）；每条样本新增评级下拉（选项来自 `review.labels`，变更即 `reviewRate` 调用 rating 接口）；`openReviewDs` 清空标签/κ 结果。
+- **测试**：`tests/dataset-review.test.js` 增至 25 项（新增模块测试：默认/自定义标签校验、评级值校验、撤回、list 回显、multiKappa 未加权 κ=0.2 与线性/二次加权更高、同人 400、不足两人 insufficient、scoped 未分派 403、改标签集清理旧评级；真实服务：labels/rating/kappa-multi 接口与未鉴权 401）；`tests/annotator-scope.test.js` 增至 14 项（标注员评级已分派成功/未分派 403，标签集与 κ 接口 403）。
+- 剩余未做：GPU/loss 时序可视化图表、本地 embedding 模型、多用户账号/2FA/SSO、按用户配额。

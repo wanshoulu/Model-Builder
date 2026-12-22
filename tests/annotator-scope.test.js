@@ -273,6 +273,19 @@ function cleanup() {
       assert.strictEqual(j.preference.counts.total, 2);
     });
 
+    await check('标注员令牌评级：已分派可评级、未分派 403，标签集与 κ 接口 403', async function () {
+      const B = { Authorization: 'Bearer ' + annToken };
+      const bad = await request(port, 'POST', '/api/model-training/datasets/review/rating', { headers: B, body: { id: createdDsId, index: 1, value: '1', annotator: 'bob' } });
+      assert.strictEqual(bad.status, 403, 'bad=' + bad.body);
+      const ok = await request(port, 'POST', '/api/model-training/datasets/review/rating', { headers: B, body: { id: createdDsId, index: 0, value: '4', note: '好', annotator: 'bob' } });
+      assert.strictEqual(ok.status, 200, ok.body);
+      assert.strictEqual(JSON.parse(ok.body).rating.by, 'alice');
+      const list = await request(port, 'GET', '/api/model-training/datasets/review?id=' + createdDsId, { headers: B });
+      assert.strictEqual(JSON.parse(list.body).review.items.find(function (i) { return i.index === 0; }).rating, '4');
+      assert.strictEqual((await request(port, 'POST', '/api/model-training/datasets/review/labels', { headers: B, body: { id: createdDsId, labels: ['a', 'b'] } })).status, 403);
+      assert.strictEqual((await request(port, 'GET', '/api/model-training/datasets/review/kappa-multi?id=' + createdDsId, { headers: B })).status, 403);
+    });
+
     await check('未绑定标注员的令牌不受隔离影响：可看全部、可正常访问其他 API', async function () {
       const B = { Authorization: 'Bearer ' + plainToken };
       const me = JSON.parse((await request(port, 'GET', '/api/model-training/me', { headers: B })).body);

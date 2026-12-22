@@ -442,6 +442,7 @@ const server = http.createServer((req, res) => {
         || req.pathname === '/api/model-training/datasets/review'
         || req.pathname === '/api/model-training/datasets/preference'))
       || (req.method === 'POST' && (/^\/api\/model-training\/datasets\/review\/decide(-many)?$/.test(req.pathname)
+        || req.pathname === '/api/model-training/datasets/review/rating'
         || req.pathname === '/api/model-training/datasets/preference/decide'));
     if (!allow) {
       sendJSON(res, 403, { ok: false, error: '标注员令牌仅可访问分派给自己的审核/偏好标注接口' });

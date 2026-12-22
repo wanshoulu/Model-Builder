@@ -42,6 +42,9 @@ const STORE = require('./json-store');
 const REVIEWS_DIR = path.join(__dirname, '..', 'data', 'model-training', 'reviews');
 const STATUSES = ['approved', 'rejected', 'pending'];
 const CHOICES = ['A', 'B', 'tie'];
+const DEFAULT_LABELS = ['1', '2', '3', '4', '5'];
+const MAX_LABELS = 12;
+const MAX_LABEL_LEN = 20;
 const MAX_NOTE = 200;
 const MAX_ANNOTATOR = 40;
 const MAX_ASSIGN_ANNOTATORS = 20;
@@ -61,6 +64,20 @@ function ensureDir() { try { fs.mkdirSync(REVIEWS_DIR, { recursive: true }); } c
 function cleanAnnotator(name) {
   const s = String(name == null ? '' : name).replace(/[\r\n\t]/g, ' ').trim().slice(0, MAX_ANNOTATOR);
   return s || DEFAULT_ANNOTATOR;
+}
+
+/** 多分类评级标签集清洗：2–12 个不重复非空标签，每个最长 20 字；不合法返回 null */
+function normalizeLabels(labels) {
+  if (!Array.isArray(labels)) return null;
+  const out = [];
+  for (let i = 0; i < labels.length; i++) {
+    const s = String(labels[i] == null ? '' : labels[i]).replace(/[\r\n\t]/g, ' ').trim().slice(0, MAX_LABEL_LEN);
+    if (!s) return null;
+    if (out.indexOf(s) >= 0) return null;
+    out.push(s);
+  }
+  if (out.length < 2 || out.length > MAX_LABELS) return null;
+  return out;
 }
 
 /** 样本内容指纹（键）：稳定、与样本在数据集中的位置无关 */
@@ -84,10 +101,12 @@ function loadReview(id) {
   if (!data.assign || typeof data.assign !== 'object' || Array.isArray(data.assign)) data.assign = {};
   if (!data.resolutions || typeof data.resolutions !== 'object' || Array.isArray(data.resolutions)) data.resolutions = {};
   if (!data.prefResolutions || typeof data.prefResolutions !== 'object' || Array.isArray(data.prefResolutions)) data.prefResolutions = {};
+  if (!data.ratings || typeof data.ratings !== 'object' || Array.isArray(data.ratings)) data.ratings = {};
+  const labels = normalizeLabels(data.labels) || DEFAULT_LABELS.slice();
   return {
     id: id, updatedAt: Number(data.updatedAt) || 0, items: data.items, marks: data.marks,
     prefs: data.prefs, prefMarks: data.prefMarks, assign: data.assign, resolutions: data.resolutions,
-    prefResolutions: data.prefResolutions,
+    prefResolutions: data.prefResolutions, ratings: data.ratings, labels: labels,
   };
 }
 
@@ -172,6 +191,7 @@ function listReview(id, samples, opts) {
   const scope = opts.scopeAnnotator ? cleanAnnotator(opts.scopeAnnotator) : '';
   const who = scope || (opts.annotator ? cleanAnnotator(opts.annotator) : '');
   const bucket = who && rec.marks[who] ? rec.marks[who] : null;
+  const ratingBucket = who && rec.ratings[who] ? rec.ratings[who] : null;
   const assignedKeys = who && Array.isArray(rec.assign[who]) ? rec.assign[who] : null;
   const assignedSet = assignedKeys ? new Set(assignedKeys) : null;
   const onlyAssigned = !!scope || !!opts.onlyAssigned || filter === 'assigned';
@@ -187,6 +207,8 @@ function listReview(id, samples, opts) {
       index: index, key: key, sample: sample,
       status: status, note: (it && it.note) || '', at: (it && it.at) || 0,
       by: (it && it.by) || (who || ''),
+      rating: (ratingBucket && ratingBucket[key] && ratingBucket[key].value) || '',
+      ratingNote: (ratingBucket && ratingBucket[key] && ratingBucket[key].note) || '',
     });
   });
   const c = scope ? scopedCounts(list, rec, scope) : counts(list, rec);
@@ -198,6 +220,7 @@ function listReview(id, samples, opts) {
     annotators: scope ? [scope] : listAnnotators(rec),
     annotator: who || null,
     assigned: assignedSet ? assignedSet.size : 0,
+    labels: rec.labels.slice(),
   };
 }
 
@@ -391,6 +414,113 @@ function prefKappa(id, samples, opts) {
   if (Math.abs(1 - pe) < 1e-12) {
     base.kappa = po === 1 ? 1 : null;
     base.note = po === 1 ? '两位标注员偏好完全一致（无变异，κ 记 1）' : '边际分布退化，无法计算 κ';
+  } else {
+    base.kappa = Number(((po - pe) / (1 - pe)).toFixed(4));
+  }
+  const k = base.kappa;
+  base.interpretation = k == null ? 'insufficient'
+    : k < 0 ? 'poor' : k < 0.2 ? 'slight' : k < 0.4 ? 'fair' : k < 0.6 ? 'moderate' : k < 0.8 ? 'substantial' : 'almost perfect';
+  return base;
+}
+
+/** 设置多分类评级的标签集（2–12 个不重复标签）；会清理不再属于标签集的旧评级 */
+function setLabels(id, labels) {
+  if (!isSafeId(id)) throw httpError(400, '非法数据集 id');
+  const clean = normalizeLabels(labels);
+  if (!clean) throw httpError(400, '评级标签需为 2–12 个不重复的非空标签（每个最多 ' + MAX_LABEL_LEN + ' 字）');
+  const rec = loadReview(id);
+  rec.labels = clean;
+  const set = new Set(clean);
+  Object.keys(rec.ratings || {}).forEach(function (who) {
+    const bucket = rec.ratings[who] || {};
+    Object.keys(bucket).forEach(function (key) {
+      if (!bucket[key] || !set.has(bucket[key].value)) delete bucket[key];
+    });
+    if (!Object.keys(bucket).length) delete rec.ratings[who];
+  });
+  saveReview(rec);
+  return { id: id, labels: rec.labels.slice() };
+}
+
+/** 对指定索引的样本打多分类评级：value 必须属于当前标签集，空字符串=撤回 */
+function setRating(id, samples, index, value, note, annotator, opts) {
+  if (!isSafeId(id)) throw httpError(400, '非法数据集 id');
+  const list = Array.isArray(samples) ? samples : [];
+  const i = Number(index);
+  if (!Number.isInteger(i) || i < 0 || i >= list.length) throw httpError(400, '样本索引越界');
+  const cleanNote = String(note == null ? '' : note).slice(0, MAX_NOTE);
+  const scope = opts && opts.scopeAnnotator ? cleanAnnotator(opts.scopeAnnotator) : '';
+  const who = scope || cleanAnnotator(annotator);
+  const key = sampleKey(list[i]);
+  const rec = loadReview(id);
+  if (scope && !isAssigned(rec, scope, key)) throw httpError(403, '该样本未分派给你，无法操作');
+  const v = String(value == null ? '' : value).trim();
+  if (v && rec.labels.indexOf(v) < 0) throw httpError(400, '评级值不在标签集中（可选：' + rec.labels.join(' / ') + '）');
+  if (!rec.ratings[who]) rec.ratings[who] = {};
+  if (!v) {
+    delete rec.ratings[who][key];
+    if (!Object.keys(rec.ratings[who]).length) delete rec.ratings[who];
+  } else {
+    rec.ratings[who][key] = { value: v, note: cleanNote, at: Date.now() };
+  }
+  saveReview(rec);
+  return { id: id, index: i, key: key, value: v, note: cleanNote, by: who, labels: rec.labels.slice() };
+}
+
+/**
+ * 多分类评级的多标注员一致性：K 类 Cohen's kappa，支持 none/linear/quadratic 加权。
+ * opts: { a, b, weighted: 'none'|'linear'|'quadratic' }
+ * 返回 { a, b, n, categories, po, pe, kappa, weighted, counts(matrix), interpretation, note }。
+ */
+function multiKappa(id, samples, opts) {
+  if (!isSafeId(id)) throw httpError(400, '非法数据集 id');
+  opts = opts || {};
+  const rec = loadReview(id);
+  const names = Object.keys(rec.ratings || {}).sort();
+  const hasA = opts.a != null && opts.a !== '';
+  const hasB = opts.b != null && opts.b !== '';
+  const a = hasA ? cleanAnnotator(opts.a) : names[0];
+  const b = hasB ? cleanAnnotator(opts.b) : names.find(function (n) { return n !== a; });
+  if (hasA && hasB && a === b) throw httpError(400, '两位标注员不能相同');
+  const weighted = opts.weighted === 'linear' || opts.weighted === 'quadratic' ? opts.weighted : 'none';
+  const cats = rec.labels.slice();
+  const K = cats.length;
+  const cidx = {};
+  cats.forEach(function (c, i) { cidx[c] = i; });
+  const matrix = [];
+  for (let i = 0; i < K; i++) { const row = []; for (let j = 0; j < K; j++) row.push(0); matrix.push(row); }
+  const base = { a: a || null, b: b || null, n: 0, categories: cats, po: null, pe: null, kappa: null,
+    weighted: weighted, counts: matrix, interpretation: 'insufficient', note: '' };
+  if (!a || !b) { base.note = '至少需要两位标注员对同一样本作出评级'; return base; }
+  const ma = rec.ratings[a] || {};
+  const mb = rec.ratings[b] || {};
+  const list = Array.isArray(samples) ? samples : [];
+  list.forEach(function (s) {
+    const key = sampleKey(s);
+    const x = ma[key], y = mb[key];
+    const cx = x && x.value && cidx[x.value] != null ? x.value : '';
+    const cy = y && y.value && cidx[y.value] != null ? y.value : '';
+    if (!cx || !cy) return;
+    base.n++;
+    matrix[cidx[cx]][cidx[cy]]++;
+  });
+  if (!base.n) { base.note = '两位标注员没有共同评级的样本'; return base; }
+  const row = new Array(K).fill(0), col = new Array(K).fill(0);
+  for (let i = 0; i < K; i++) for (let j = 0; j < K; j++) { row[i] += matrix[i][j]; col[j] += matrix[i][j]; }
+  let poSum = 0, peSum = 0;
+  for (let i = 0; i < K; i++) for (let j = 0; j < K; j++) {
+    const d = Math.abs(i - j) / (K - 1);
+    const w = weighted === 'quadratic' ? 1 - d * d : (weighted === 'linear' ? 1 - d : (i === j ? 1 : 0));
+    poSum += w * matrix[i][j];
+    peSum += w * row[i] * col[j];
+  }
+  const po = poSum / base.n;
+  const pe = peSum / (base.n * base.n);
+  base.po = Number(po.toFixed(4));
+  base.pe = Number(pe.toFixed(4));
+  if (Math.abs(1 - pe) < 1e-12) {
+    base.kappa = po === 1 ? 1 : null;
+    base.note = po === 1 ? '两位标注员评级完全一致（无变异，κ 记 1）' : '边际分布退化，无法计算 κ';
   } else {
     base.kappa = Number(((po - pe) / (1 - pe)).toFixed(4));
   }
@@ -935,6 +1065,7 @@ module.exports = {
   cleanAnnotator, parseAnnotators, loadReview, saveReview, counts, listReview, decide, decideMany,
   approvedSamples, rejectedSamples, removeReviews,
   listAnnotators, kappa, prefKappa,
+  DEFAULT_LABELS, MAX_LABELS, MAX_LABEL_LEN, normalizeLabels, setLabels, setRating, multiKappa,
   prefCounts, listPreference, decidePreference, preferenceSamples, prefSides, isPreferenceSample,
   prefVotes, prefArbitrationOf, prefConflicts, resolvePreferenceConflict,
   votes, arbitration, applyArbitration, progress,

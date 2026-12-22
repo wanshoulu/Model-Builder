@@ -2151,6 +2151,15 @@ a.btn{text-decoration:none}
       </span>
     </div>
     <div class="admin-only" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      <input id="reviewLabels" placeholder="评级标签（逗号分隔，默认 1,2,3,4,5）" style="width:260px" aria-label="评级标签集">
+      <button class="btn btn-ghost btn-sm" onclick="saveReviewLabels()">设置标签集</button>
+      <select id="reviewMultiWeighted" aria-label="加权方式" style="width:110px">
+        <option value="none">不加权</option><option value="linear">线性加权</option><option value="quadratic">二次加权</option>
+      </select>
+      <button class="btn btn-ghost btn-sm" onclick="showMultiKappa()">多分类 κ</button>
+      <span id="reviewMultiKappa" class="note" style="margin:0;border:0;padding:0;background:none"></span>
+    </div>
+    <div class="admin-only" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
       <label class="note" for="reviewMinVotes" style="margin:0;border:0;padding:0;background:none">最少票数</label>
       <input id="reviewMinVotes" type="number" min="1" max="9" value="2" style="width:64px" aria-label="仲裁最少票数">
       <button class="btn btn-ghost btn-sm" onclick="showArbitration()">多数票仲裁</button>
@@ -6667,6 +6676,7 @@ var _reviewOffset = 0;
 var _reviewLimit = 20;
 var _reviewMatched = 0;
 var _reviewItems = [];
+var _reviewLabels = [];
 var _reviewTimer = null;
 function reviewAnnotator() {
   if (state.annotatorScope) return state.annotatorScope;
@@ -6694,6 +6704,8 @@ async function openReviewDs(id) {
   $('reviewFilter').value = 'all';
   $('reviewSearch').value = '';
   $('reviewKappa').textContent = '';
+  $('reviewMultiKappa').textContent = '';
+  $('reviewLabels').value = '';
   $('reviewArbSummary').textContent = '';
   $('reviewArbBox').classList.add('hidden');
   $('reviewArbBox').innerHTML = '';
@@ -6715,6 +6727,43 @@ async function showReviewKappa() {
     if (k.kappa == null) { el.textContent = k.note || '需要两位标注员共同判定的样本'; return; }
     var names = { 'poor': '差', 'slight': '轻微', 'fair': '一般', 'moderate': '中等', 'substantial': '较强', 'almost perfect': '几乎完全一致' };
     el.textContent = 'κ=' + Number(k.kappa).toFixed(2) + '（' + (names[k.interpretation] || k.interpretation) + '）· n=' + k.n + ' · 一致率 ' + Math.round((k.po || 0) * 100) + '% · ' + k.a + ' vs ' + k.b;
+  } catch (e) { el.textContent = '计算失败：' + e.message; }
+}
+function _reviewLabelList() {
+  var el = $('reviewLabels');
+  if (!el || !el.value.trim()) return [];
+  return el.value.split(/[,，]/).map(function (s) { return s.trim(); }).filter(Boolean);
+}
+async function saveReviewLabels() {
+  if (!_reviewDsId) return;
+  var labels = _reviewLabelList();
+  try {
+    var data = await api('/datasets/review/labels', 'POST', { id: _reviewDsId, labels: labels });
+    toast('已设置 ' + (data.labels || []).length + ' 个评级标签');
+    await loadReview();
+  } catch (e) { toast('设置标签失败：' + e.message, 'err'); }
+}
+async function reviewRate(index, value) {
+  if (!_reviewDsId) return;
+  var noteEl = $('rvNote-' + index);
+  var note = noteEl ? noteEl.value.trim() : '';
+  try {
+    await api('/datasets/review/rating', 'POST', { id: _reviewDsId, index: index, value: value, note: note, annotator: reviewAnnotator() });
+  } catch (e) { toast('评级失败：' + e.message, 'err'); }
+}
+async function showMultiKappa() {
+  if (!_reviewDsId) return;
+  var el = $('reviewMultiKappa');
+  el.textContent = '计算中…';
+  try {
+    var who = reviewAnnotator();
+    var w = $('reviewMultiWeighted') ? $('reviewMultiWeighted').value : 'none';
+    var data = await api('/datasets/review/kappa-multi?id=' + encodeURIComponent(_reviewDsId) + '&weighted=' + encodeURIComponent(w) + (who ? '&a=' + encodeURIComponent(who) : ''), 'GET');
+    var k = data.kappa || {};
+    if (k.kappa == null) { el.textContent = k.note || '需要两位标注员共同评级的样本'; return; }
+    var names = { 'poor': '差', 'slight': '轻微', 'fair': '一般', 'moderate': '中等', 'substantial': '较强', 'almost perfect': '几乎完全一致' };
+    var wt = k.weighted === 'linear' ? '线性' : (k.weighted === 'quadratic' ? '二次' : '');
+    el.textContent = wt + 'κ=' + Number(k.kappa).toFixed(2) + '（' + (names[k.interpretation] || k.interpretation) + '）· n=' + k.n + ' · ' + k.categories.length + ' 类 · ' + k.a + ' vs ' + k.b;
   } catch (e) { el.textContent = '计算失败：' + e.message; }
 }
 function reviewMinVotes() {
@@ -6853,6 +6902,9 @@ function renderReview(data) {
   var c = rv.counts || {};
   $('reviewDsName').textContent = data.dataset ? (data.dataset.name || data.dataset.id) : '';
   $('reviewCounts').textContent = '共 ' + (c.total || 0) + ' 条 · 待审 ' + (c.pending || 0) + ' · 通过 ' + (c.approved || 0) + ' · 拒绝 ' + (c.rejected || 0);
+  _reviewLabels = rv.labels || [];
+  var labelsEl = $('reviewLabels');
+  if (labelsEl && !labelsEl.value.trim()) labelsEl.value = _reviewLabels.join(',');
   _reviewMatched = rv.matched || 0;
   _reviewItems = rv.items || [];
   var box = $('reviewList');
@@ -6871,6 +6923,10 @@ function renderReview(data) {
         '<div class="rv-sample">' + esc(JSON.stringify(it.sample)) + '</div>' +
         '<div class="rv-ops">' +
           '<input id="rvNote-' + it.index + '" placeholder="备注（可选）" value="' + esc(it.note || '') + '" aria-label="审核备注">' +
+          '<select id="rvRate-' + it.index + '" aria-label="评级" onchange="reviewRate(' + it.index + ', this.value)">' +
+            '<option value="">未评级</option>' +
+            _reviewLabels.map(function (lb) { return '<option value="' + esc(lb) + '"' + (it.rating === lb ? ' selected' : '') + '>' + esc(lb) + '</option>'; }).join('') +
+          '</select>' +
           '<button class="btn btn-primary btn-sm" onclick="reviewDecide(' + it.index + ',\'approved\')">通过</button>' +
           '<button class="btn btn-danger btn-sm" onclick="reviewDecide(' + it.index + ',\'rejected\')">拒绝</button>' +
           (st !== 'pending' ? '<button class="btn btn-ghost btn-sm" onclick="reviewDecide(' + it.index + ',\'pending\')">撤回</button>' : '') +
