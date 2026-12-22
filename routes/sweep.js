@@ -283,6 +283,7 @@ function createSweep(input, dir) {
     maxRuns: maxRuns,
     space: norm.space,
     base: base,
+    createdBy: String(p.createdBy || ''),
     status: 'queued',
     runs: paramsList.map(function (params, i) {
       return { index: i, params: params, status: 'pending', jobId: null };

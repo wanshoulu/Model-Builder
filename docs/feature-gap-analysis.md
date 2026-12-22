@@ -329,4 +329,15 @@
 - **路由**（`routes/model-training.js`）：`GET /api/model-training/users`、`POST /api/model-training/users`（创建）、`POST /api/model-training/users/update`、`POST /api/model-training/users/delete`；`GET /api/model-training/me` 返回 `{ok, role, actor, annotator, envAdmin}`。
 - **前端**（`tools/model-training.html`）：body 增加 `role-admin/role-member/role-viewer` 类与 `.admin-only` 规则（非管理员隐藏用户/令牌/设置等入口）；顶栏新增 admin-only「用户」按钮与「退出」按钮；新增 `#usersModal`（新建：用户名/密码/角色/绑定标注员；编辑：点击列表行自动回填角色与标注员、密码留空不变、留空标注员即清除；列表与删除）；退出调用 `POST /api/auth/logout` 后跳转登录页。
 - **测试**（`tests/users.test.js`，新增）：模块 4 项（创建校验/重名/密码强度/角色/标注员、authenticate、updateUser、签名会话篡改·过期·删除失效）+ 真实服务 10 项（创建与列表校验、`.env` 管理员 `mt_token`、普通用户 `mt_user`、member 角色边界、viewer 只读、改角色立即生效、绑定标注员账号进入隔离范围、删除用户后会话 401、logout 清 cookie 与跨站写 CSRF 拒绝、未鉴权 401）；本机全量 **487 passed, 0 failed（32 套件）**；Edge CDP 冒烟：弹窗打开/创建 uibob（member·alice）/回填编辑为 viewer 并清空标注员/删除、375px 无横向溢出、无 JS 错误。
-- 剩余未做：2FA/SSO、按用户配额。
+- 剩余未做：2FA/SSO。
+
+### P1 协作与安全（补充 v1.13：按用户配额）
+
+- **背景**：多用户账号（v1.12）已支持独立登录与角色，但单个用户可无限创建训练任务、数据集、并发任务，缺少按用户资源上限；本轮补齐配额。
+- **数据模型**（`routes/users.js`）：用户记录增加 `quota: { maxJobs, maxDatasets, maxRunning }`（`0 = 不限`，非法/负数归 0，上限 100000）；`cleanQuota` 归一化，`publicRecord`/`listUsers`/`getUser` 返回 `quota`（不泄漏哈希）；`createUser(name, password, role, annotator, quota)` 与 `updateUser(name, { quota })`（或直接 `maxJobs/maxDatasets/maxRunning`）写入；导出 `DEFAULT_QUOTA / getUser / cleanQuota`。
+- **判定**（`routes/model-training.js`）：`quotaError(actor, kind)`——`kind='job'` 统计 `createdBy === actor` 的任务，`maxJobs > 0 && 总数 >= maxJobs` 返回 429「任务配额已用尽（n/max）」；`maxRunning > 0` 且运行中数量达到上限返回 429「并发任务配额已用尽」；`kind='dataset'` 统计 `createdBy === actor` 的数据集，`maxDatasets > 0 && 总数 >= maxDatasets` 返回 429「数据集配额已用尽」；`.env` 管理员与个人令牌（`token:<name>`）不在用户表、不受配额限制；`quotaError` 同时导出供回归测试直接调用。
+- **创建点落 `createdBy` 并校验配额**：`submitTrainingJob`（4 个 job 对象：RLCD/kev/LF 成功/LF 失败留档；配额检查在 server/dataset 校验之后、GPU 并发锁之前）；`POST /jobs` 透传 `actorOf(req)`；`tickSweeps` 提交子任务与 `POST /sweeps` 透传 `sweep.createdBy`（`routes/sweep.js createSweep` 记录 `createdBy`）；`clone` 两个分支（kev/LF）校验配额并写 `createdBy`（`resume` 为原地续训，不新增）；`POST /datasets`、PII 脱敏副本、偏好导出、偏好合并、审核导出 5 个数据集创建点；`routes/dataset-tools-router.js` 导入/转换注册路径（`datasetQuotaError(actor)` 读 `datasets/*.meta.json` 统计 `createdBy`，并在 `registerDataset` 传入 `createdBy`）。
+- **路由**（`routes/model-training.js`）：`POST /users` 与 `POST /users/update` 透传 `quota`；用户列表返回 `quota`。
+- **前端**（`tools/model-training.html`）：用户弹窗新建与编辑各新增 3 个配额输入（任务上限/数据集上限/并发上限，`0=不限`），`readQuotaInputs('userNew'|'userEdit')` 收集；`renderUsers` 新增「配额（任务/数据集/并发）」列（全 0 显示「不限」）；`fillUserEdit` 回填配额。
+- **测试**（`tests/users.test.js` 扩至 17 项）：模块新增 2 项（`cleanQuota` 归一化与 create/update 写入读取；`quotaError` 的 maxJobs/maxRunning 拦截与 unregistered actor 放行）；真实服务新增 1 项（`quotauser` 配额 maxDatasets=1 → 第 2 个数据集 429 → 管理员调高配额后恢复 → 清理）；本机全量 **490 passed, 0 failed（32 套件）**。
+- 剩余未做：2FA/SSO、团队共享模板库。

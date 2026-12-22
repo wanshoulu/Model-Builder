@@ -15,6 +15,21 @@ const MAX_USERS = 200;
 const MAX_ANNOTATOR = 40;
 const NAME_RE = /^[A-Za-z0-9_.-]{2,32}$/;
 const SESSION_TTL_MS = 180 * 24 * 3600 * 1000;
+// 按用户配额：0 = 不限（maxJobs 总任务数、maxRunning 同时运行中任务数、maxDatasets 数据集数）
+const DEFAULT_QUOTA = { maxJobs: 0, maxDatasets: 0, maxRunning: 0 };
+const QUOTA_KEYS = ['maxJobs', 'maxDatasets', 'maxRunning'];
+const QUOTA_MAX = 100000;
+
+function cleanQuota(q) {
+  const out = Object.assign({}, DEFAULT_QUOTA);
+  if (!q || typeof q !== 'object') return out;
+  for (const k of QUOTA_KEYS) {
+    if (q[k] == null || q[k] === '') continue;
+    const n = Number(q[k]);
+    out[k] = Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), QUOTA_MAX) : 0;
+  }
+  return out;
+}
 
 // 与 dataset-review.js / tokens.js 的 cleanAnnotator 一致
 function cleanAnnotator(name) {
@@ -35,6 +50,7 @@ function save(list) {
 function publicRecord(u) {
   return {
     name: u.name, role: u.role, annotator: u.annotator || '',
+    quota: cleanQuota(u.quota),
     createdAt: u.createdAt || 0, updatedAt: u.updatedAt || 0,
   };
 }
@@ -48,6 +64,11 @@ function findUser(name) {
   if (!n) return null;
   const low = n.toLowerCase();
   return load().find(u => String(u.name).toLowerCase() === low) || null;
+}
+
+function getUser(name) {
+  const u = findUser(name);
+  return u ? publicRecord(u) : null;
 }
 
 function hashPassword(password, salt) {
@@ -64,7 +85,7 @@ function validateRole(role) {
   return ROLES.includes(role) ? '' : '角色只能是 admin / member / viewer';
 }
 
-function createUser(name, password, role, annotator) {
+function createUser(name, password, role, annotator, quota) {
   const n = String(name == null ? '' : name).trim();
   if (!NAME_RE.test(n)) return { error: '用户名需为 2–32 位字母、数字、下划线、点或连字符' };
   if (findUser(n)) return { error: '用户名已存在' };
@@ -80,6 +101,7 @@ function createUser(name, password, role, annotator) {
   const salt = crypto.randomBytes(16).toString('hex');
   const rec = {
     name: n, role: r, annotator: annot,
+    quota: cleanQuota(quota),
     salt: salt, hash: hashPassword(password, salt),
     createdAt: Date.now(), updatedAt: Date.now(),
   };
@@ -108,6 +130,11 @@ function updateUser(name, patch) {
   }
   if (patch.role !== undefined && patch.role !== '') hit.role = String(patch.role);
   if (patch.annotator !== undefined) hit.annotator = cleanAnnotator(patch.annotator);
+  if (patch.quota !== undefined || QUOTA_KEYS.some(k => patch[k] !== undefined)) {
+    const merged = Object.assign({}, cleanQuota(hit.quota), patch.quota || {});
+    for (const k of QUOTA_KEYS) if (patch[k] !== undefined) merged[k] = patch[k];
+    hit.quota = cleanQuota(merged);
+  }
   if (hit.annotator && hit.role === 'viewer') return { error: '绑定标注员的账号需要「成员」或「管理员」角色' };
   hit.updatedAt = Date.now();
   save(list);
@@ -160,6 +187,6 @@ function verifySession(secret, raw) {
 }
 
 module.exports = {
-  USERS_FILE, ROLES, listUsers, createUser, updateUser, deleteUser, authenticate,
-  signSession, verifySession, hashPassword, cleanAnnotator,
+  USERS_FILE, ROLES, DEFAULT_QUOTA, listUsers, getUser, createUser, updateUser, deleteUser, authenticate,
+  signSession, verifySession, hashPassword, cleanAnnotator, cleanQuota,
 };

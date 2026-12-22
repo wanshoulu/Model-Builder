@@ -1790,6 +1790,7 @@ async function tickSweeps() {
           name: sweep.name + ' #' + (next.index + 1),
           sweepId: sweep.id,
           sweepRunIndex: next.index,
+          createdBy: sweep.createdBy || '',
         });
         out = await submitTrainingJob(p);
       } catch (e) {
@@ -1820,11 +1821,45 @@ async function tickSweeps() {
 
 function jobOut(status, obj) { return Object.assign({ status: status }, obj); }
 
+function actorOf(req) { return String((req && req.authActor) || ''); }
+
+// 按用户配额检查（配额保存在 users.json 的用户记录上；0 = 不限；env 管理员与个人令牌不受限）
+function quotaError(actor, kind) {
+  if (!actor) return '';
+  const rec = USERS.getUser(actor);
+  if (!rec) return '';
+  const q = rec.quota || {};
+  if (kind === 'job') {
+    const mine = listJobs().filter(j => j.createdBy === actor);
+    if (Number(q.maxJobs) > 0 && mine.length >= Number(q.maxJobs)) {
+      return '任务配额已用尽（' + mine.length + '/' + q.maxJobs + '），请联系管理员调整配额';
+    }
+    if (Number(q.maxRunning) > 0) {
+      const running = mine.filter(j => j.status === 'running').length;
+      if (running >= Number(q.maxRunning)) {
+        return '并发任务配额已用尽（' + running + '/' + q.maxRunning + ' 运行中），请等待完成或先停止';
+      }
+    }
+  }
+  if (kind === 'dataset') {
+    if (Number(q.maxDatasets) > 0) {
+      const count = listDatasets().filter(d => d.createdBy === actor).length;
+      if (count >= Number(q.maxDatasets)) {
+        return '数据集配额已用尽（' + count + '/' + q.maxDatasets + '），请联系管理员调整配额';
+      }
+    }
+  }
+  return '';
+}
+
 async function submitTrainingJob(p) {
     const server = findServer(p.serverId);
     if (!server) return jobOut(400, { ok: false, error: '请先选择有效的训练服务器' });
     const ds = listDatasets().find(d => d.id === p.datasetId);
     if (!ds) return jobOut(400, { ok: false, error: '请先选择数据集' });
+    const createdBy = String(p.createdBy || '');
+    const qErr = quotaError(createdBy, 'job');
+    if (qErr) return jobOut(429, { ok: false, error: qErr });
 
     // GPU 并发锁：同一服务器已有 running 任务时拒绝新训练（训练+评估同卡并发会
     // 打爆显存/互踩 output_dir；历史缺陷：无任何并发约束）
@@ -1968,6 +2003,7 @@ async function submitTrainingJob(p) {
           trainMode: 'rlcd',
           evalConfig: p.evalConfig || null,
           status: 'running',
+          createdBy: createdBy,
           createdAt: Date.now(),
           logLines: 0,
           logTail: '',
@@ -2030,6 +2066,7 @@ async function submitTrainingJob(p) {
           trainMode: 'kev',
           evalConfig: p.evalConfig || null,   // 训练结束自动评估的配置（可选）
           status: 'running',
+          createdBy: createdBy,
           createdAt: Date.now(),
           logLines: 0,
           logTail: '',
@@ -2088,6 +2125,7 @@ async function submitTrainingJob(p) {
         yaml: yaml,
         evalConfig: p.evalConfig || null,   // 训练结束自动评估的配置（可选）
         status: 'running',
+        createdBy: createdBy,
         createdAt: Date.now(),
         logLines: 0,
         logTail: '',
@@ -2107,6 +2145,7 @@ async function submitTrainingJob(p) {
         yaml: yaml,
         status: 'failed',
         error: '提交失败: ' + e.message,
+        createdBy: createdBy,
         createdAt: Date.now(),
       };
       saveJob(job);
@@ -2176,7 +2215,7 @@ async function handleModelTrainingRequest(req, res) {
     const body = await parseRequestBody(req);
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
     const p = body.data || {};
-    const r = USERS.createUser(p.name, p.password, p.role, p.annotator);
+    const r = USERS.createUser(p.name, p.password, p.role, p.annotator, p.quota);
     if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
     return sendJson(res, 200, { ok: true, user: r.user });
   }
@@ -2184,7 +2223,7 @@ async function handleModelTrainingRequest(req, res) {
     const body = await parseRequestBody(req);
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
     const p = body.data || {};
-    const r = USERS.updateUser(p.name, { role: p.role, password: p.password, annotator: p.annotator });
+    const r = USERS.updateUser(p.name, { role: p.role, password: p.password, annotator: p.annotator, quota: p.quota });
     if (r.error) return sendJson(res, p.name && /不存在/.test(r.error) ? 404 : 400, { ok: false, error: r.error });
     return sendJson(res, 200, { ok: true, user: r.user });
   }
@@ -2529,6 +2568,9 @@ async function handleModelTrainingRequest(req, res) {
       const err = validateDecisionSamples(p.samples);
       if (err) return sendJson(res, 400, { ok: false, error: err });
     }
+    const dsActor = actorOf(req);
+    const qErrD = quotaError(dsActor, 'dataset');
+    if (qErrD) return sendJson(res, 429, { ok: false, error: qErrD });
     const ds = {
       id: newId('ds'),
       name: safeName,
@@ -2536,6 +2578,7 @@ async function handleModelTrainingRequest(req, res) {
       formatting: p.formatting || 'alpaca', // alpaca | sharegpt（decision 类型不用此字段）
       samples: p.samples,
       fileName: '',                        // 保存时生成
+      createdBy: dsActor,
       createdAt: Date.now(),
       description: p.description || '',
     };
@@ -2630,6 +2673,9 @@ async function handleModelTrainingRequest(req, res) {
     if (!p.redact) {
       return sendJson(res, 200, { ok: true, id: ds.id, name: ds.name, sha256: ds.sha256 || datasetContentHash(ds.fileName), scan: scan });
     }
+    const piiActor = actorOf(req);
+    const qErrP = quotaError(piiActor, 'dataset');
+    if (qErrP) return sendJson(res, 429, { ok: false, error: qErrP });
     const redacted = PII.redactSamples(samples);
     const nd = {
       id: newId('ds'),
@@ -2638,6 +2684,7 @@ async function handleModelTrainingRequest(req, res) {
       formatting: ds.formatting || 'alpaca',
       samples: redacted,
       fileName: '',
+      createdBy: piiActor,
       createdAt: Date.now(),
       description: '由「' + ds.name + '」PII 脱敏生成' + (ds.sha256 ? '（来源指纹 ' + ds.sha256.slice(0, 12) + '）' : ''),
       provenance: Object.assign({}, ds.provenance || {}, { source: 'manual', piiRedactedFrom: ds.id, piiRedactedFromSha256: ds.sha256 || datasetContentHash(ds.fileName) }),
@@ -2900,6 +2947,9 @@ async function handleModelTrainingRequest(req, res) {
     }
     const suffix = '_preference';
     const baseName = String(ds.name || ds.id).slice(0, 64 - suffix.length);
+    const prefActor = actorOf(req);
+    const qErrPref = quotaError(prefActor, 'dataset');
+    if (qErrPref) return sendJson(res, 429, { ok: false, error: qErrPref });
     const nd = {
       id: newId('ds'),
       name: (baseName + suffix).slice(0, 64),
@@ -2907,6 +2957,7 @@ async function handleModelTrainingRequest(req, res) {
       formatting: ds.formatting || 'alpaca',
       samples: picked.samples,
       fileName: '',
+      createdBy: prefActor,
       createdAt: Date.now(),
       description: '由「' + ds.name + '」偏好标注导出（' + picked.samples.length + ' 条）',
       provenance: Object.assign({}, ds.provenance || {}, {
@@ -2986,6 +3037,9 @@ async function handleModelTrainingRequest(req, res) {
     const merged = DR.mergePreferences(entries, { includeTie: !!p.includeTie });
     if (!merged.samples.length) return sendJson(res, 400, { ok: false, error: '所选数据集没有已标注偏好（A/B）的样本可合并' });
     const baseName = String(p.name || '合并偏好').trim().slice(0, 54) || '合并偏好';
+    const mergeActor = actorOf(req);
+    const qErrMerge = quotaError(mergeActor, 'dataset');
+    if (qErrMerge) return sendJson(res, 429, { ok: false, error: qErrMerge });
     const nd = {
       id: newId('ds'),
       name: (baseName + '_merged').slice(0, 64),
@@ -2993,6 +3047,7 @@ async function handleModelTrainingRequest(req, res) {
       formatting: 'alpaca',
       samples: merged.samples,
       fileName: '',
+      createdBy: mergeActor,
       createdAt: Date.now(),
       description: '合并 ' + merged.stats.datasets + ' 个数据集的偏好标注（' + merged.samples.length + ' 条）',
       provenance: {
@@ -3032,6 +3087,9 @@ async function handleModelTrainingRequest(req, res) {
     }
     const suffix = wantStatus === 'rejected' ? '_rejected' : '_approved';
     const baseName = String(ds.name || ds.id).slice(0, 64 - suffix.length);
+    const revActor = actorOf(req);
+    const qErrRev = quotaError(revActor, 'dataset');
+    if (qErrRev) return sendJson(res, 429, { ok: false, error: qErrRev });
     const nd = {
       id: newId('ds'),
       name: (baseName + suffix).slice(0, 64),
@@ -3039,6 +3097,7 @@ async function handleModelTrainingRequest(req, res) {
       formatting: ds.formatting || 'alpaca',
       samples: picked,
       fileName: '',
+      createdBy: revActor,
       createdAt: Date.now(),
       description: '由「' + ds.name + '」人工审核导出（' + (wantStatus === 'rejected' ? '拒绝' : '通过') + ' ' + picked.length + ' 条）',
       provenance: Object.assign({}, ds.provenance || {}, {
@@ -3225,7 +3284,7 @@ async function handleModelTrainingRequest(req, res) {
   if (pathname === '/api/model-training/jobs' && req.method === 'POST') {
     const body = await parseRequestBody(req);
     if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
-    const r = await submitTrainingJob(body.data || {});
+    const r = await submitTrainingJob(Object.assign({}, body.data || {}, { createdBy: actorOf(req) }));
     if (r.ok) return sendJson(res, 200, { ok: true, job: r.job });
     return sendJson(res, r.status || 400, { ok: false, error: r.error, job: r.job });
   }
@@ -3302,7 +3361,9 @@ async function handleModelTrainingRequest(req, res) {
     if (!server) return sendJson(res, 400, { ok: false, error: '请先选择有效的训练服务器' });
     const ds = listDatasets().find(d => d.id === p.datasetId);
     if (!ds) return sendJson(res, 400, { ok: false, error: '请先选择数据集' });
-    const r = SWEEP.createSweep(p, SWEEPS_DIR);
+    const qErrS = quotaError(actorOf(req), 'job');
+    if (qErrS) return sendJson(res, 429, { ok: false, error: qErrS });
+    const r = SWEEP.createSweep(Object.assign({}, p, { createdBy: actorOf(req) }), SWEEPS_DIR);
     if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
     await tickSweeps();
     const fresh = SWEEP.getSweep(r.sweep.id, SWEEPS_DIR) || r.sweep;
@@ -3712,6 +3773,9 @@ async function handleModelTrainingRequest(req, res) {
     if (action === 'clone' && req.method === 'POST') {
       const body = await parseRequestBody(req);
       const p = body.data || {};
+      const cloneActor = actorOf(req);
+      const qErrClone = quotaError(cloneActor, 'job');
+      if (qErrClone) return sendJson(res, 429, { ok: false, error: qErrClone });
       // kev 决策模型必须走 kev 训练命令；旧实现无条件套 LLaMA-Factory YAML 会跑错引擎。
       if (job.trainMode === 'kev') {
         const serverK = findServer(job.serverId);
@@ -3738,7 +3802,7 @@ async function handleModelTrainingRequest(req, res) {
             config: cfgK, evalConfig: job.evalConfig || null, trainMode: 'kev',
             yaml: '# kev 训练（类 Jev 决策模型）\n' + cmdK + '\n',
             clonedFrom: job.id, status: 'running', createdAt: Date.now(),
-            logLines: 0, logTail: '',
+            createdBy: cloneActor, logLines: 0, logTail: '',
           };
           saveJob(newJobK);
           return sendJson(res, 200, { ok: true, job: newJobK });
@@ -3812,6 +3876,7 @@ async function handleModelTrainingRequest(req, res) {
           yaml: yaml,
           clonedFrom: job.id,
           status: 'running',
+          createdBy: cloneActor,
           createdAt: Date.now(),
           logLines: 0,
           logTail: '',
@@ -4039,4 +4104,5 @@ module.exports = {
   handleModelTrainingRequest, isSafeId,
   // 供回归测试直接调用（不改变线上行为）
   parseDatasetFile, buildFieldStats, loadPreviewData, normalizeProvenance, inferProvenance,
+  quotaError,
 };

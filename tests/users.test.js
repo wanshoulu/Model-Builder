@@ -13,6 +13,8 @@ const http = require('node:http');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');
 const USERS = require('../routes/users');
+const MT = require('../routes/model-training');
+const STORE = require('../routes/json-store');
 
 const repoRoot = path.join(__dirname, '..');
 const usersFile = path.join(repoRoot, 'data', 'model-training', 'users.json');
@@ -120,6 +122,47 @@ function cookieOf(r) {
       assert.strictEqual(USERS.deleteUser('alice'), true);
       assert.strictEqual(USERS.deleteUser('alice'), false);
       assert.strictEqual(USERS.verifySession(SECRET, raw), null, '删除用户后旧会话应失效');
+    });
+
+    await check('按用户配额：cleanQuota 归一化、createUser/updateUser 写入与读取', async function () {
+      assert.deepStrictEqual(USERS.cleanQuota({ maxJobs: 'abc', maxDatasets: 1e12, maxRunning: -5 }), { maxJobs: 0, maxDatasets: 100000, maxRunning: 0 });
+      assert.deepStrictEqual(USERS.cleanQuota(null), { maxJobs: 0, maxDatasets: 0, maxRunning: 0 });
+      let r = USERS.createUser('quota1', 'password123', 'member', '', { maxJobs: 3, maxDatasets: '2', maxRunning: 9 });
+      assert.strictEqual(r.user.quota.maxJobs, 3);
+      assert.strictEqual(r.user.quota.maxDatasets, 2);
+      assert.strictEqual(r.user.quota.maxRunning, 9);
+      r = USERS.updateUser('quota1', { maxJobs: 5 });
+      assert.strictEqual(r.user.quota.maxJobs, 5);
+      assert.strictEqual(r.user.quota.maxDatasets, 2);
+      r = USERS.updateUser('quota1', { quota: { maxJobs: 0, maxDatasets: 0, maxRunning: 0 } });
+      assert.deepStrictEqual(r.user.quota, { maxJobs: 0, maxDatasets: 0, maxRunning: 0 });
+      assert.strictEqual(USERS.getUser('quota1').name, 'quota1');
+      assert.strictEqual(USERS.getUser('nobody-xyz'), null);
+      USERS.deleteUser('quota1');
+    });
+
+    await check('任务配额判定：maxJobs / maxRunning 用尽时拦截，0=不限', async function () {
+      const jobsDir = path.join(repoRoot, 'data', 'model-training', 'jobs');
+      fs.mkdirSync(jobsDir, { recursive: true });
+      const f1 = path.join(jobsDir, 'job-quota-u-test1.json');
+      const f2 = path.join(jobsDir, 'job-quota-u-test2.json');
+      try {
+        USERS.createUser('quota2', 'password123', 'member', '', { maxJobs: 1, maxRunning: 1 });
+        USERS.createUser('quota3', 'password123', 'member', '', { maxRunning: 1 });
+        STORE.writeJsonSync(f1, { id: 'job-quota-u-test1', createdBy: 'quota2', status: 'completed', serverId: 's1', name: 't1' });
+        assert.ok(MT.quotaError('quota2', 'job').includes('任务配额已用尽'), MT.quotaError('quota2', 'job'));
+        assert.ok(MT.quotaError('quota3', 'job') === '', '未达上限应放行');
+        STORE.writeJsonSync(f2, { id: 'job-quota-u-test2', createdBy: 'quota3', status: 'running', serverId: 's1', name: 't2' });
+        assert.ok(/并发任务配额已用尽/.test(MT.quotaError('quota3', 'job')), MT.quotaError('quota3', 'job'));
+        // 未注册的 actor（env 管理员 / token）不限
+        assert.strictEqual(MT.quotaError('admin', 'job'), '');
+        assert.strictEqual(MT.quotaError('token:ci', 'job'), '');
+      } finally {
+        try { fs.unlinkSync(f1); } catch (e) {}
+        try { fs.unlinkSync(f2); } catch (e) {}
+        USERS.deleteUser('quota2');
+        USERS.deleteUser('quota3');
+      }
     });
 
     console.log('\n=== 2. 真实服务：登录与角色边界 ===');
@@ -293,6 +336,30 @@ function cookieOf(r) {
       await check('未鉴权访问 /users 仍 401', async function () {
         const r = await request(port, 'GET', '/api/model-training/users');
         assert.strictEqual(r.status, 401, r.body);
+      });
+
+      await check('按用户配额（真实服务）：数据集配额用尽 429，管理员调高配额后恢复', async function () {
+        let r = await api('POST', '/api/model-training/users', { name: 'quotauser', password: 'quota-password-1', role: 'member', quota: { maxDatasets: 1 } });
+        assert.strictEqual(r.status, 200, r.body);
+        assert.deepStrictEqual(JSON.parse(r.body).user.quota, { maxJobs: 0, maxDatasets: 1, maxRunning: 0 });
+        const ck = cookieOf(await login('quotauser', 'quota-password-1'));
+        const C = { headers: { Cookie: ck } };
+        const mk = function (nm) { return request(port, 'POST', '/api/model-training/datasets', Object.assign({ body: { name: nm, kind: 'sft', samples: [{ instruction: 'q', output: 'a' }] } }, C)); };
+        let d = await mk('quota-ds-1');
+        assert.strictEqual(d.status, 200, d.body);
+        const id1 = JSON.parse(d.body).dataset.id;
+        d = await mk('quota-ds-2');
+        assert.strictEqual(d.status, 429, d.body);
+        assert.ok(/配额已用尽/.test(JSON.parse(d.body).error), d.body);
+        r = await api('POST', '/api/model-training/users/update', { name: 'quotauser', quota: { maxDatasets: 2 } });
+        assert.strictEqual(r.status, 200, r.body);
+        d = await mk('quota-ds-3');
+        assert.strictEqual(d.status, 200, d.body);
+        const id2 = JSON.parse(d.body).dataset.id;
+        // 清理
+        await api('POST', '/api/model-training/datasets/delete', { id: id1 });
+        await api('POST', '/api/model-training/datasets/delete', { id: id2 });
+        await api('POST', '/api/model-training/users/delete', { name: 'quotauser' });
       });
     } finally {
       try { child.kill(); } catch (e) {}

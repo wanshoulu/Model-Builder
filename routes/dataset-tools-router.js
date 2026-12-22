@@ -29,6 +29,7 @@ const synthTemplates = require('./synth-templates');
 const { guardImportPath } = require('./path-guard');
 const { normalizeProvenance, parseDatasetFile } = require('./model-training');  // 导入与合成注册共用同一套血缘规范
 const CD = require('./cross-dataset-dedup');
+const USERS = require('./users');
 const crypto = require('node:crypto');
 
 // 质检参数统一构造：导入与合成共用同一套 7 段漏斗，避免两处阈值漂移
@@ -286,9 +287,12 @@ async function handleDatasetToolsRequest(req, res) {
       // 转换：funnel.samples 已是归一化后的内部格式，只做一次映射，禁止二次 normalize
       const converted = convertTo(funnel.samples, targetKind);
       // 注册（复用工作台数据集存储：走内部注册接口逻辑）
+      const qErrReg = datasetQuotaError(req.authActor || '');
+      if (qErrReg) return sendJson(res, 429, { ok: false, error: qErrReg });
       const reg = await registerDataset({
         name: p.name || ('imported-' + Date.now()),
         kind: targetKind,
+        createdBy: req.authActor || '',
         description: p.description || ('导入转换自 ' + sniff.layout + '（漏斗通过率 ' + (funnel.passRate * 100).toFixed(1) + '%）'),
         samples: converted,
         provenance: {
@@ -509,6 +513,26 @@ const fs = require('node:fs');
 const path = require('node:path');
 const DATASETS_DIR = path.join(__dirname, '..', 'data', 'model-training', 'datasets');
 try { fs.mkdirSync(DATASETS_DIR, { recursive: true }); } catch (e) {}
+// 按用户数据集配额（与 model-training.js 的 quotaError 同源：users.json 的 quota.maxDatasets，0=不限）
+function datasetQuotaError(actor) {
+  if (!actor) return '';
+  const rec = USERS.getUser(actor);
+  if (!rec) return '';
+  const max = rec.quota ? Number(rec.quota.maxDatasets) : 0;
+  if (!(max > 0)) return '';
+  let n = 0;
+  try {
+    for (const f of fs.readdirSync(DATASETS_DIR)) {
+      if (!f.endsWith('.meta.json')) continue;
+      try {
+        const m = STORE.readJson(path.join(DATASETS_DIR, f), {});
+        if (m && m.createdBy === actor) n++;
+      } catch (e) {}
+    }
+  } catch (e) {}
+  if (n >= max) return '数据集配额已用尽（' + n + '/' + max + '），请联系管理员调整配额';
+  return '';
+}
 function newId(prefix) {
   return prefix + '-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
