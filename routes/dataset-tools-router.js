@@ -574,6 +574,7 @@ async function registerDataset(ds) {
   ds.id = newId('ds');
   ds.fileName = ds.id + '.json';
   ds.createdAt = Date.now();
+  if (!ds.formatting) ds.formatting = ds.kind === 'multimodal' ? 'sharegpt' : 'alpaca';
   ds.provenance = normalizeProvenance(ds.provenance, ds);
   // 原子写：避免注册过程中进程被杀留下半截数据集（旧 readJson 会把损坏文件当空库）
   STORE.writeJsonSync(path.join(DATASETS_DIR, ds.fileName), ds.samples);

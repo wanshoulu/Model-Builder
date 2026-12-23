@@ -61,7 +61,7 @@ check('前端：任务卡片对缺失服务器隐藏需服务器的操作并显�
   assert.ok(/\(\(j\.status === 'running' \|\| j\.status === 'queued'\) && !srvMissing \?/.test(html), '停止/取消排队按钮');
   assert.ok(/canResume && !srvMissing \?/.test(html), '续训按钮');
   assert.ok(/j\.status === 'completed' && !srvMissing \?/.test(html), '测试对话按钮');
-  assert.ok(/j\.status === 'completed' && !j\.trainMode && !srvMissing \?/.test(html), '导出模型按钮');
+  assert.ok(/j\.status === 'completed' && j\.trainMode !== 'kev' && j\.trainMode !== 'rlcd' && !srvMissing \? '[^']*exportModel/.test(html), '导出模型按钮');
   assert.ok(/!srvMissing \? '<button[^']*cloneJob/.test(html), '克隆按钮');
 });
 check('前端：toggleDetail 不再对外部快照任务自动发 refresh', function () {

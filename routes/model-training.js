@@ -651,6 +651,14 @@ function buildYaml(cfg) {
   lines.push('### model');
   push('model_name_or_path', cfg.modelName);
   pushIf('trust_remote_code', true);
+  // 多模态（VLM/音频/视频）透传：媒体目录与像素/采样参数
+  if (cfg.mediaDir) push('media_dir', cfg.mediaDir);
+  pushIf('image_max_pixels', cfg.imageMaxPixels, cfg.imageMaxPixels !== undefined && cfg.imageMaxPixels !== '' && Number(cfg.imageMaxPixels) > 0);
+  pushIf('video_max_pixels', cfg.videoMaxPixels, cfg.videoMaxPixels !== undefined && cfg.videoMaxPixels !== '' && Number(cfg.videoMaxPixels) > 0);
+  pushIf('audio_sampling_rate', cfg.audioSamplingRate, cfg.audioSamplingRate !== undefined && cfg.audioSamplingRate !== '' && Number(cfg.audioSamplingRate) > 0);
+  if (cfg.useAudioInVideo !== undefined && cfg.useAudioInVideo !== '') push('use_audio_in_video', cfg.useAudioInVideo === true || cfg.useAudioInVideo === 'true' || cfg.useAudioInVideo === 1 || cfg.useAudioInVideo === '1');
+  if (cfg.freezeVisionTower !== undefined && cfg.freezeVisionTower !== '') push('freeze_vision_tower', cfg.freezeVisionTower === true || cfg.freezeVisionTower === 'true' || cfg.freezeVisionTower === 1 || cfg.freezeVisionTower === '1');
+  if (cfg.freezeMultiModalProjector !== undefined && cfg.freezeMultiModalProjector !== '') push('freeze_multi_modal_projector', cfg.freezeMultiModalProjector === true || cfg.freezeMultiModalProjector === 'true' || cfg.freezeMultiModalProjector === 1 || cfg.freezeMultiModalProjector === '1');
 
   lines.push('');
   lines.push('### method');
@@ -665,7 +673,10 @@ function buildYaml(cfg) {
   }
   if (ftType === 'qlora') {
     push('quantization_bit', cfg.quantizationBit || 4);
-    push('quantization_method', cfg.quantizationMethod || 'bitsandbytes');
+    // LLaMA-Factory 0.9.5 的 quantization_method 枚举：bnb/gptq/awq/aqlm/quanto/eetq/hqq/mxfp4/fp8
+    // （旧代码默认 'bitsandbytes' 不在枚举内，会触发参数校验失败）
+    push('quantization_method', cfg.quantizationMethod || 'bnb');
+    pushIf('quantization_type', cfg.quantizationType, ['nf4', 'fp4'].includes(String(cfg.quantizationType || '')));
     push('lora_target', cfg.loraTarget || 'all');
     push('lora_rank', cfg.loraRank || 8);
     push('lora_alpha', cfg.loraAlpha || cfg.loraRank * 2 || 16);
@@ -1284,6 +1295,13 @@ function loadPreviewData(ds) {
 function datasetInfoEntry(ds) {
   // 生成 LLaMA-Factory dataset_info.json 片段（对齐官方 data/README.md 格式）
   const entry = { file_name: ds.fileName };
+  if (ds.kind === 'multimodal') {
+    // 多模态对话：sharegpt 格式 + messages/images/videos/audios 列 + role/content 标签
+    entry.formatting = 'sharegpt';
+    entry.columns = { messages: 'messages', images: 'images', videos: 'videos', audios: 'audios' };
+    entry.tags = { role_tag: 'role', content_tag: 'content', user_tag: 'user', assistant_tag: 'assistant', system_tag: 'system' };
+    return entry;
+  }
   if (ds.formatting === 'sharegpt') {
     entry.formatting = 'sharegpt';
     entry.columns = { messages: 'conversations' };
@@ -1416,6 +1434,36 @@ function buildKevTrainCommand(server, jobId, cfg, ds) {
     const i = args.indexOf('--epochs');
     if (i >= 0) args[i + 1] = String(epochs + 1);
   }
+  return { pyBin, args, workdir };
+}
+
+// ── QAT 量化感知训练命令（training/qat_train.py：fake-quant STE + LoRA）──
+// 平台约定：脚本先上传到 <workdir>/qat/<jobId>.py，数据在 data/<fileName>，
+// 产物（PEFT LoRA）写到 saves/<jobId>，日志格式与 LLaMA-Factory 一致。
+function buildQatTrainCommand(server, jobId, cfg, ds, qatRel) {
+  const workdir = server.remoteWorkdir || '~/ai-harbor-training';
+  const pyBin = resolvePyBin(server);
+  const args = [
+    qatRel || ('qat/' + jobId + '.py'),
+    '--model', cfg.modelName,
+    '--data', 'data/' + ds.fileName,
+    '--output', 'saves/' + jobId,
+    '--bits', String(Number(cfg.qatBits) === 4 ? 4 : 8),
+    '--group-size', String(Math.max(8, parseInt(cfg.qatGroupSize, 10) || 64)),
+    '--epochs', String(cfg.epochs || 2),
+    '--batch-size', String(cfg.batchSize || 1),
+    '--grad-accum', String(cfg.gradAccum || 1),
+    '--max-len', String(cfg.cutoffLen || 512),
+    '--lr', String(cfg.learningRate || 5e-5),
+    '--lora-rank', String(cfg.loraRank || 8),
+    '--lora-alpha', String(cfg.loraAlpha || 16),
+    '--lora-target', String(cfg.loraTarget || 'all'),
+    '--logging-steps', String(Math.max(1, parseInt(cfg.loggingSteps, 10) || 5)),
+    '--save-steps', String(Math.max(0, parseInt(cfg.saveSteps, 10) || 0)),
+    '--seed', String(cfg.seed == null ? 42 : cfg.seed),
+  ];
+  if (cfg.qatMaxSteps != null && Number(cfg.qatMaxSteps) > 0) args.push('--max-steps', String(parseInt(cfg.qatMaxSteps, 10)));
+  if (cfg.qatWarmupSteps != null && Number(cfg.qatWarmupSteps) >= 0) args.push('--warmup-steps', String(parseInt(cfg.qatWarmupSteps, 10)));
   return { pyBin, args, workdir };
 }
 
@@ -1977,9 +2025,10 @@ async function submitTrainingJob(p) {
 
     // ── 后端硬校验（codex 审核 P0：错误配置必须在远端副作用开始前失败）──
     const isRlcd = p.trainMethod === 'rlcd';
+    const isQat = p.trainMethod === 'qat';
     const isDecision = ds.kind === 'decision';
-    // 决策/RLCD 走专用引擎（无需 LLaMA-Factory 语义校验），其余走 LF 校验
-    if (!isRlcd && !isDecision) {
+    // 决策/RLCD/QAT 走专用引擎（无需 LLaMA-Factory 语义校验），其余走 LF 校验
+    if (!isRlcd && !isDecision && !isQat) {
       const lfErrs = [];
       if (!String(p.modelName || '').trim()) lfErrs.push('基座模型未选择');
       if (!String(p.template || '').trim()) lfErrs.push('对话模板未选择');
@@ -1988,7 +2037,7 @@ async function submitTrainingJob(p) {
       if (prefStages.includes(stage) && ds.kind !== 'preference') {
         lfErrs.push('阶段 ' + stage.toUpperCase() + ' 需要 preference（chosen/rejected）数据集，当前是 ' + ds.kind);
       }
-      if (stage === 'sft' && !['sft', 'pretrain'].includes(ds.kind) && ds.kind !== 'preference') {
+      if (stage === 'sft' && !['sft', 'pretrain', 'multimodal'].includes(ds.kind) && ds.kind !== 'preference') {
         lfErrs.push('SFT 阶段与数据集类型 ' + ds.kind + ' 不匹配');
       }
       if (stage === 'pt' && ds.kind !== 'pretrain') {
@@ -2009,6 +2058,33 @@ async function submitTrainingJob(p) {
       if (p.learningRate != null && p.learningRate !== '' && (!Number.isFinite(Number(p.learningRate)) || Number(p.learningRate) <= 0 || Number(p.learningRate) > 1)) {
         lfErrs.push('learningRate 必须在 (0, 1] 内');
       }
+      // 多模态（VLM/音频/视频）参数校验
+      if (ds.kind === 'multimodal') {
+        if (p.mediaDir != null && String(p.mediaDir).trim()) {
+          const md = String(p.mediaDir).trim();
+          if (!/^[A-Za-z0-9_./\\-]+$/.test(md) || md.split(/[\\/]+/).some(seg => seg === '..')) {
+            lfErrs.push('mediaDir 含非法路径（不允许 .. 或特殊字符）');
+          }
+        }
+        const mmNums = [
+          ['imageMaxPixels', p.imageMaxPixels, 1024, 100000000],
+          ['videoMaxPixels', p.videoMaxPixels, 256, 100000000],
+          ['audioSamplingRate', p.audioSamplingRate, 8000, 96000],
+        ];
+        for (const [name, v, min, max] of mmNums) {
+          if (v != null && v !== '' && (!Number.isFinite(Number(v)) || Number(v) < min || Number(v) > max)) {
+            lfErrs.push(name + ' 超出有效范围 [' + min + ', ' + max + ']');
+          }
+        }
+      }
+      // 量化参数校验（QLoRA 量化方式/类型）
+      if (p.quantizationMethod != null && p.quantizationMethod !== '' &&
+        !['bnb', 'gptq', 'awq', 'aqlm', 'quanto', 'eetq', 'hqq', 'mxfp4', 'fp8'].includes(String(p.quantizationMethod))) {
+        lfErrs.push('未知 quantizationMethod ' + p.quantizationMethod + '（支持 bnb/gptq/awq/aqlm/quanto/eetq/hqq/mxfp4/fp8）');
+      }
+      if (p.quantizationType != null && p.quantizationType !== '' && !['nf4', 'fp4'].includes(String(p.quantizationType))) {
+        lfErrs.push('quantizationType 仅支持 nf4 / fp4');
+      }
       if (lfErrs.length) {
         return jobOut(400, { ok: false, error: '任务配置校验失败：\n· ' + lfErrs.join('\n· ') });
       }
@@ -2027,6 +2103,35 @@ async function submitTrainingJob(p) {
       if (!isDecision) rlcdErrs.push('RLCD 需要 decision 类型数据集，当前是 ' + ds.kind);
       if (rlcdErrs.length) {
         return jobOut(400, { ok: false, error: 'RLCD 配置校验失败：\n· ' + rlcdErrs.join('\n· ') });
+      }
+    }
+    // QAT 参数校验：假量化位数 4/8，仅支持 sft/pretrain 文本数据集（脚本按文本 tokenizer 训练）
+    if (isQat) {
+      const qatErrs = [];
+      if (!String(p.modelName || '').trim()) qatErrs.push('基座模型未选择');
+      if (!['sft', 'pretrain'].includes(ds.kind)) {
+        qatErrs.push('QAT 需要 sft 或 pretrain 文本数据集，当前是 ' + ds.kind + '（多模态/偏好/决策请用对应训练方式）');
+      }
+      const qBits = Number(p.qatBits == null || p.qatBits === '' ? 8 : p.qatBits);
+      if (![4, 8].includes(qBits)) qatErrs.push('qatBits 仅支持 4 或 8');
+      if (p.qatGroupSize != null && p.qatGroupSize !== '' && (!Number.isFinite(Number(p.qatGroupSize)) || Number(p.qatGroupSize) < 8 || Number(p.qatGroupSize) > 1024)) {
+        qatErrs.push('qatGroupSize 必须在 [8, 1024] 内');
+      }
+      const qatNums = [
+        ['epochs', p.epochs, 0.1, 100], ['batchSize', p.batchSize, 1, 64], ['gradAccum', p.gradAccum, 1, 128],
+        ['cutoffLen', p.cutoffLen, 64, 65536], ['loraRank', p.loraRank, 1, 512],
+      ];
+      for (const [name, v, min, max] of qatNums) {
+        if (v != null && v !== '' && (!Number.isFinite(Number(v)) || Number(v) < min || Number(v) > max)) {
+          qatErrs.push(name + ' 超出有效范围 [' + min + ', ' + max + ']');
+        }
+      }
+      if (p.learningRate != null && p.learningRate !== '' &&
+        (!Number.isFinite(Number(p.learningRate)) || Number(p.learningRate) <= 0 || Number(p.learningRate) > 1)) {
+        qatErrs.push('learningRate 必须在 (0, 1] 内');
+      }
+      if (qatErrs.length) {
+        return jobOut(400, { ok: false, error: 'QAT 配置校验失败：\n· ' + qatErrs.join('\n· ') });
       }
     }
 
@@ -2123,7 +2228,7 @@ async function submitTrainingJob(p) {
     const gpuEnv = gpuEnvPrefix(cfg.gpuIds);
     try {
       // 1) 初始化远端目录结构
-      await sshExec(server, `mkdir -p ${wq(workdir)}/data ${wq(workdir)}/jobs ${wq(workdir)}/logs ${wq(workdir)}/run ${wq(workdir)}/saves`, 20000);
+      await sshExec(server, `mkdir -p ${wq(workdir)}/data ${wq(workdir)}/jobs ${wq(workdir)}/logs ${wq(workdir)}/run ${wq(workdir)}/saves ${wq(workdir)}/qat`, 20000);
       // 2) 上传数据集文件：按原始文本透传，不再 readJson 解析后重新序列化。
       // 历史缺陷：decision 数据集是 .jsonl，readJson 会解析失败触发损坏文件隔离，
       // 且续训重传分支会把 samples=[] 写成空数据集；JSONL 必须整份透传。
@@ -2242,6 +2347,51 @@ async function submitTrainingJob(p) {
           yaml: '# kev 训练（类 Jev 决策模型）\n' + kevCmdLine + '\n',
           trainMode: 'kev',
           evalConfig: p.evalConfig || null,   // 训练结束自动评估的配置（可选）
+          status: 'running',
+          createdBy: createdBy,
+          createdAt: Date.now(),
+          logLines: 0,
+          logTail: '',
+        };
+        attachQueueMeta(job, p, qOpts, existingQueued);
+        saveJob(job);
+        return jobOut(200, { ok: true, job });
+      }
+
+      // ═══ 常规 LLaMA-Factory 分支 ═══
+      // ═══ QAT 分支（trainMethod=qat → training/qat_train.py：fake-quant STE + LoRA）═══
+      if (isQat) {
+        const qatScriptPath = path.join(__dirname, '..', 'training', 'qat_train.py');
+        let qatScript;
+        try { qatScript = fs.readFileSync(qatScriptPath, 'utf8'); }
+        catch (e) { return jobOut(500, { ok: false, error: '缺少 QAT 训练脚本 training/qat_train.py' }); }
+        const qatRel = 'qat/' + jobId + '.py';
+        await sshWriteFile(server, workdir + '/data/' + ds.fileName, dsRawContent);
+        await sshWriteFile(server, workdir + '/' + qatRel, qatScript);
+        const qat = buildQatTrainCommand(server, jobId, cfg, ds, qatRel);
+        const qatCmdLine = shq(qat.pyBin) + ' ' + qat.args.map(shq).join(' ');
+        const qatEnv = lfEnvPrefix(server, cfg.gpuIds) + 'PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 ';
+        let startCmd;
+        if (server.windowsShell) {
+          const innerQat = 'bash -c ' + shq(qatEnv + qatCmdLine + '; echo $? > logs/' + jobId + '.exit');
+          startCmd = await windowsDetachedStart(server, workdir, jobId, innerQat);
+        } else {
+          startCmd =
+            `cd ${wq(workdir)} && { nohup bash -c '${qatEnv}${qatCmdLine} > logs/${jobId}.log 2>&1; echo $? > logs/${jobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobId}.pid`;
+        }
+        await sshExec(server, startCmd, 30000);
+        const job = {
+          id: jobId,
+          name: p.name || (cfg.modelName + ' QAT int' + (Number(cfg.qatBits) === 4 ? 4 : 8)),
+          serverId: server.id,
+          serverLabel: (server.username || '') + '@' + (server.host || ''),
+          datasetId: ds.id,
+          datasetName: ds.name,
+          datasetSha256: ds.sha256 || datasetContentHash(ds.fileName),
+          config: cfg,
+          yaml: '# QAT 量化感知训练（fake-quant int' + (Number(cfg.qatBits) === 4 ? 4 : 8) + ' + LoRA，training/qat_train.py）\n' + qatCmdLine + '\n',
+          trainMode: 'qat',
+          evalConfig: p.evalConfig || null,
           status: 'running',
           createdBy: createdBy,
           createdAt: Date.now(),
@@ -2990,6 +3140,13 @@ async function handleModelTrainingRequest(req, res) {
       const err = validateDecisionSamples(p.samples);
       if (err) return sendJson(res, 400, { ok: false, error: err });
     }
+    // 多模态类型校验（messages + 媒体列）
+    if (p.kind === 'multimodal') {
+      for (let i = 0; i < p.samples.length; i++) {
+        const err = DT.validateMultimodalSample(p.samples[i]);
+        if (err) return sendJson(res, 400, { ok: false, error: '第 ' + (i + 1) + ' 条多模态样本非法：' + err });
+      }
+    }
     const dsActor = actorOf(req);
     const qErrD = quotaError(dsActor, 'dataset');
     if (qErrD) return sendJson(res, 429, { ok: false, error: qErrD });
@@ -2997,7 +3154,7 @@ async function handleModelTrainingRequest(req, res) {
       id: newId('ds'),
       name: safeName,
       kind: p.kind || 'sft',              // sft | preference | pretrain | decision（类 Jev 决策模型）
-      formatting: p.formatting || 'alpaca', // alpaca | sharegpt（decision 类型不用此字段）
+      formatting: p.formatting || (p.kind === 'multimodal' ? 'sharegpt' : 'alpaca'), // alpaca | sharegpt（decision 类型不用此字段）
       samples: p.samples,
       fileName: '',                        // 保存时生成
       createdBy: dsActor,
@@ -4606,4 +4763,5 @@ module.exports = {
   validateQueueOpts, parseQueueOpts, queueRetryIfNeeded, drainJobQueue,
   validateGpuIds, normalizeGpuIds, gpuSetsConflict, pickNextQueued,
   buildBenchmarkCommand,
+  buildQatTrainCommand,
 };

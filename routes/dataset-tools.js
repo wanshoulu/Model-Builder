@@ -18,11 +18,52 @@ const LAYOUTS = {
   alpaca_preference: { desc: 'LLaMA-Factory 偏好（instruction/chosen/rejected）', kind: 'preference' },
   sharegpt: { desc: 'ShareGPT 多轮（conversations[from/value]）', kind: 'sft' },
   openai_messages: { desc: 'OpenAI messages（messages[role/content]）', kind: 'sft' },
+  multimodal_sharegpt: { desc: '多模态对话（messages/conversations + images/videos/audios）', kind: 'multimodal' },
   decision_kev: { desc: '类 Jev 决策（state/questions/label）', kind: 'decision' },
   pretrain_text: { desc: '预训练纯文本（text）', kind: 'pretrain' },
   qa_pairs: { desc: '问答对（question/answer 或 q/a）', kind: 'sft' },
   dpo_standard: { desc: 'DPO 标准对（prompt/chosen/rejected）', kind: 'preference' },
 };
+
+// ── 多模态样本辅助（VLM / 音频 / 视频）──────────────────────
+// LLaMA-Factory 多模态数据：messages[] + images/videos/audios 列；媒体字段是
+// 相对 media_dir 的文件名，文本内容里用 <image>/<video>/<audio> 占位符引用。
+const MEDIA_KEYS = ['images', 'videos', 'audios'];
+const ROLE_ALIAS = {
+  human: 'user', user: 'user', prompter: 'user', customer: 'user', patient: 'user', client: 'user', '提问': 'user',
+  gpt: 'assistant', assistant: 'assistant', chatgpt: 'assistant', bot: 'assistant', bing: 'assistant', chatbot: 'assistant', a: 'assistant', '回答': 'assistant',
+};
+function normRole(r) {
+  r = String(r == null ? '' : r).toLowerCase();
+  return ROLE_ALIAS[r] || r;
+}
+function contentText(c) {
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) return c.map(p => (p && typeof p === 'object') ? String(p.text || '') : String(p == null ? '' : p)).join('\n');
+  if (c && typeof c === 'object') return String(c.text || '');
+  return '';
+}
+function messageText(m) { return m && typeof m === 'object' ? contentText(m.content != null ? m.content : m.value) : ''; }
+function messagesText(s) { return (s && Array.isArray(s.messages)) ? s.messages.map(messageText).filter(Boolean).join('\n') : ''; }
+function messagesTexts(s) { return (s && Array.isArray(s.messages)) ? s.messages.map(messageText).filter(Boolean) : []; }
+function hasMedia(s) { return !!(s && typeof s === 'object' && MEDIA_KEYS.some(k => Array.isArray(s[k]) && s[k].length)); }
+/** 多模态样本结构校验：返回错误字符串或空串 */
+function validateMultimodalSample(s) {
+  if (!s || typeof s !== 'object') return '样本不是对象';
+  if (!Array.isArray(s.messages) || !s.messages.length) return '缺少 messages 数组';
+  const roles = s.messages.map(m => normRole(m && (m.role != null ? m.role : m.from)));
+  if (!roles.includes('user')) return 'messages 缺少 user 消息';
+  if (!roles.includes('assistant')) return 'messages 缺少 assistant 消息';
+  for (const m of s.messages) {
+    if (!m || typeof m !== 'object') return 'messages 元素不是对象';
+    if (!messageText(m).trim()) return '存在内容为空的 message';
+  }
+  for (const k of MEDIA_KEYS) {
+    if (s[k] == null) continue;
+    if (!Array.isArray(s[k]) || s[k].some(x => typeof x !== 'string' || !x.trim())) return k + ' 必须是非空字符串数组';
+  }
+  return '';
+}
 
 function sniffLayout(samples) {
   if (!Array.isArray(samples) || !samples.length) return { layout: 'unknown', confidence: 0, reason: '空数组' };
@@ -33,6 +74,11 @@ function sniffLayout(samples) {
 
   // decision（kev）
   if (allHave('state') && allHave('questions')) return { layout: 'decision_kev', confidence: 0.99, reason: 'state + questions 是决策数据特征' };
+  // 多模态（VLM/音频/视频）：messages/conversations + 媒体字段
+  const hasAnyMedia = MEDIA_KEYS.some(k => samples.some(s => s && typeof s === 'object' && Array.isArray(s[k])));
+  if (hasAnyMedia && (allHave('messages') || allHave('conversations'))) {
+    return { layout: 'multimodal_sharegpt', confidence: 0.96, reason: 'messages/conversations + images/videos/audios' };
+  }
   // sharegpt
   if (allHave('conversations')) return { layout: 'sharegpt', confidence: 0.95, reason: 'conversations 字段' };
   // openai messages
@@ -57,6 +103,18 @@ function sniffLayout(samples) {
 // ── 布局归一化（统一到内部格式）──────────────────────────
 function normalize(samples, layout) {
   switch (layout) {
+    case 'multimodal_sharegpt':
+      return samples.map(s => {
+        const raw = Array.isArray(s.messages) ? s.messages : (Array.isArray(s.conversations) ? s.conversations : []);
+        const out = {
+          messages: raw.map(m => ({
+            role: normRole(m && (m.role != null ? m.role : m.from)),
+            content: String(m && m.content != null ? m.content : (m && m.value != null ? m.value : '')),
+          })),
+        };
+        for (const k of MEDIA_KEYS) if (Array.isArray(s[k])) out[k] = s[k].slice();
+        return out;
+      });
     case 'alpaca':
       return samples.map(s => ({ instruction: s.instruction || '', input: s.input || '', output: s.output || '' }));
     case 'alpaca_preference':
@@ -127,16 +185,22 @@ function scoreSample(s, opts) {
   let score = 1;
   const penalty = (v, label) => { score -= v; flags.push(label); };
 
-  const q = String(s.instruction || s.prompt || s.question || s.q || '').trim();
-  const a = String(s.output || s.text || s.chosen || (s.answer || s.a) || '').trim();
+  const isMessages = Array.isArray(s.messages);
+  const q = isMessages
+    ? s.messages.filter(m => normRole(m && (m.role != null ? m.role : m.from)) === 'user').map(messageText).filter(Boolean).join('\n').trim()
+    : String(s.instruction || s.prompt || s.question || s.q || '').trim();
+  const a = isMessages
+    ? s.messages.filter(m => normRole(m && (m.role != null ? m.role : m.from)) === 'assistant').map(messageText).filter(Boolean).join('\n').trim()
+    : String(s.output || s.text || s.chosen || (s.answer || s.a) || '').trim();
   const isDecision = !!(s.questions && Object.keys(s.questions).length);
   const isPreference = !!(s.chosen && s.rejected);
+  const isMultimodal = isMessages && hasMedia(s);
 
   if (!isDecision && !a) {
     return { score: 0, flags: ['回答/正文为空'] };
   }
   if (!isDecision && q.length < 4) penalty(0.25, '指令过短（<4 字符）');
-  if (a && a.length < 8 && !isDecision) penalty(0.2, '回答过短（<8 字符）');
+  if (a && a.length < 8 && !isDecision && !isMultimodal) penalty(0.2, '回答过短（<8 字符）');
   if (a.length > 4000) penalty(0.1, '回答过长（>4000 字符）');
   if (q && a && q.length / Math.max(a.length, 1) > 20) penalty(0.15, '指令/回答长度比失衡');
 
@@ -216,6 +280,7 @@ function qualityFunnel(samples, opts) {
     const kept = cur.filter(s => {
       const texts = [s.instruction, s.input, s.output, s.chosen, s.rejected, s.text, JSON.stringify(s.questions || {})]
         .filter(t => typeof t === 'string' && t);
+      if (Array.isArray(s.messages)) texts.push(...messagesTexts(s));
       if (!texts.length) return false;  // 完全无内容
       return texts.every(t => t.length >= minLen && t.length <= maxLen);  // 任一字段越界即拦截（原 some 写法放过了超长字段）
     });
@@ -237,7 +302,7 @@ function qualityFunnel(samples, opts) {
     const target = LANG_RANGES[opts.targetLang];
     if (target) {
       const kept = cur.filter(s => {
-        const text = [s.instruction, s.output, s.text].filter(t => typeof t === 'string').join(' ');
+        const text = [s.instruction, s.output, s.text, messagesText(s)].filter(t => typeof t === 'string').join(' ');
         if (!text) return true;  // 结构化数据跳过
         const targetChars = (text.match(target) || []).length;
         const allWordChars = (text.match(ALL_WORD) || []).length;
@@ -264,6 +329,11 @@ function qualityFunnel(samples, opts) {
     // questions 模板全库结构相同（选项 criteria 逐条重复），混入指纹会把完全不同
     // 意图的样本判为高相似（实测建行数据 Jaccard 0.924 误杀 77%）
     const fpText = s => {
+      if (Array.isArray(s.messages)) {
+        const mt = messagesText(s);
+        const media = MEDIA_KEYS.map(k => Array.isArray(s[k]) ? s[k] : []).reduce((a, b) => a.concat(b), []).join(' ');
+        return mt + (media ? ' ' + media : '');
+      }
       const iot = [s.instruction, s.output, s.text].filter(t => typeof t === 'string' && t).join(' ');
       if (iot) return iot;
       if (s.state != null) return Array.isArray(s.state) ? s.state.map(m => m && m.content).join(' ') : String(s.state);
@@ -335,7 +405,9 @@ function qualityFunnel(samples, opts) {
   {
     const kind = opts.targetKind || sniffLayout(cur).layout;
     let kept;
-    if (kind === 'decision_kev' || kind === 'decision') {
+    if (kind === 'multimodal' || kind === 'multimodal_sharegpt') {
+      kept = cur.filter(s => !validateMultimodalSample(s));
+    } else if (kind === 'decision_kev' || kind === 'decision') {
       kept = cur.filter(s => s.questions && Object.values(s.questions).every(q => q && q.type && 'label' in q));
     } else if (kind === 'preference') {
       kept = cur.filter(s => (s.instruction || s.text) && s.chosen && s.rejected);
@@ -396,7 +468,7 @@ function qualityFunnel(samples, opts) {
     const norm = t => String(t || '').toLowerCase().replace(/\s+/g, '');
     const hold = new Set(opts.holdoutQueries.map(norm));
     const kept = cur.filter(s => {
-      const texts = [s.instruction, s.query, s.state,
+      const texts = [s.instruction, s.query, s.state, messagesText(s),
         Array.isArray(s.state) ? s.state.map(m => m && m.content).join('') : ''];
       return !texts.some(t => t && hold.has(norm(t)));
     });
@@ -515,6 +587,13 @@ function convertTo(samples, targetKind, sourceLayout) {
   const norm = sourceLayout ? normalize(samples, sourceLayout) : samples;
   let out;
   switch (targetKind) {
+    case 'multimodal':
+      out = norm.map(s => {
+        const o = { messages: Array.isArray(s.messages) ? s.messages : [] };
+        for (const k of MEDIA_KEYS) if (Array.isArray(s[k])) o[k] = s[k];
+        return o;
+      });
+      break;
     case 'sft':
       out = norm.map(s => ({ instruction: s.instruction, input: s.input || '', output: s.output }));
       break;
@@ -541,6 +620,13 @@ function convertTo(samples, targetKind, sourceLayout) {
     if (bad.length) {
       throw new Error('转换后有 ' + bad.length + '/' + out.length + ' 条样本缺少 ' +
         required.join(' / ') + '（疑似重复归一化或字段映射错误）；已中止注册，避免空数据进入训练集');
+    }
+  }
+  if (targetKind === 'multimodal') {
+    const bad = out.filter(s => validateMultimodalSample(s));
+    if (bad.length) {
+      throw new Error('转换后有 ' + bad.length + '/' + out.length + ' 条样本不是合法多模态结构（' +
+        validateMultimodalSample(bad[0]) + '）；已中止注册，避免空数据进入训练集');
     }
   }
   return out;
@@ -597,4 +683,5 @@ function parseFile(content, fileName) {
 module.exports = {
   sniffLayout, normalize, qualityFunnel, qualityFunnelAsync, scoreSample, scoreSamples,
   convertTo, parseFile, LAYOUTS, DATA_TOOLS_DIR,
+  MEDIA_KEYS, hasMedia, messagesText, validateMultimodalSample, normRole,
 };

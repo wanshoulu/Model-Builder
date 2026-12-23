@@ -53,7 +53,7 @@ function renderJobs() {
           ((j.status === 'running' || j.status === 'queued') && !srvMissing ? '<button class="btn btn-danger btn-sm" onclick="stopJob(\'' + j.id + '\')">' + (j.status === 'queued' ? '取消排队' : '停止') + '</button>' : '') +
           (canResume && !srvMissing ? '<button class="btn btn-primary btn-sm" title="从最新 checkpoint 恢复训练" onclick="resumeJob(\'' + j.id + '\')">' + ic('repeat') + '续训</button>' : '') +
           (j.status === 'completed' && !srvMissing ? '<button class="btn btn-primary btn-sm" onclick="openChat(\'' + j.id + '\')">' + ic('message') + '测试对话</button>' : '') +
-          (j.status === 'completed' && !j.trainMode && !srvMissing ? '<button class="btn btn-ghost btn-sm" title="在训练服务器上执行合并导出并登记为模型" onclick="exportModel(\'' + j.id + '\')">' + ic('package') + '导出模型</button>' : '') +
+      (j.status === 'completed' && j.trainMode !== 'kev' && j.trainMode !== 'rlcd' && !srvMissing ? '<button class="btn btn-ghost btn-sm" title="在训练服务器上执行合并导出并登记为模型" onclick="exportModel(\'' + j.id + '\')">' + ic('package') + '导出模型</button>' : '') +
           (!srvMissing ? '<button class="btn btn-ghost btn-sm" title="用相同配置提交新任务（可改参数）" onclick="cloneJob(\'' + j.id + '\')">克隆</button>' : '') +
           '<button class="btn btn-danger btn-sm" onclick="delJob(\'' + j.id + '\')">删除</button>' +
         '</div>' +
@@ -127,4 +127,3 @@ async function refreshOne(id) {
     renderJobs();
   } catch (e) { /* 静默 */ }
 }
-

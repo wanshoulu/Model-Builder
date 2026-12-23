@@ -51,7 +51,7 @@ async function dspLoad() {
 }
 function dspRender() {
   var d = dspState.data, ds = d.dataset || {};
-  var kindName = { sft: '指令微调', preference: '偏好对齐', pretrain: '预训练', decision: '决策(类Jev)' }[ds.kind] || ds.kind;
+  var kindName = { sft: '指令微调', preference: '偏好对齐', pretrain: '预训练', multimodal: '多模态对话', decision: '决策(类Jev)' }[ds.kind] || ds.kind;
   $('dspTitle').textContent = ds.name || '数据集预览';
   $('dspSub').textContent = kindName + ' · ' + (ds.formatting || 'alpaca') + ' · ' + esc(String(ds.fileName || '')) + ' · 创建于 ' + dspTime(ds.createdAt);
   if (d.warnings && d.warnings.length) {
@@ -89,7 +89,7 @@ function dspRenderSamples() {
     return;
   }
   // 表格列：常见字段优先，其余按覆盖率，最多 5 列
-  var preferred = ['instruction', 'input', 'output', 'chosen', 'rejected', 'text', 'state', 'questions'];
+  var preferred = ['instruction', 'input', 'output', 'messages', 'images', 'videos', 'audios', 'chosen', 'rejected', 'text', 'state', 'questions'];
   var names = (d.fields || []).map(function (f) { return f.name; });
   var cols = preferred.filter(function (k) { return names.indexOf(k) >= 0; });
   names.filter(function (k) { return cols.indexOf(k) < 0; }).forEach(function (k) { if (cols.length < 5) cols.push(k); });
@@ -220,4 +220,3 @@ document.addEventListener('keydown', function (e) {
   var pv = $('dsPreviewModal');
   if (!pv || !pv.classList.contains('open')) return;
 });
-

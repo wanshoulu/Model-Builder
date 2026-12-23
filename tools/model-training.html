@@ -566,6 +566,7 @@
             <option value="sft">指令微调 SFT</option>
             <option value="preference">偏好对齐</option>
             <option value="pretrain">预训练</option>
+            <option value="multimodal">多模态对话（VLM/音频/视频）</option>
           </select>
         </div>
         <div class="field"><label>目标语言检查</label>
@@ -877,6 +878,10 @@
             <div class="m-name">RLCD 校准决策 <span class="badge" style="background:var(--violet-soft);color:var(--violet)">决策专用</span></div>
             <div class="m-desc">GRPO 强化学习 + 校准奖励（RLCR）：训练决策准确率与置信度可信度，类 Jev 训练范式。仅对「决策」数据集开放。</div>
           </div>
+          <div class="method-card" data-ft="qat" id="methodQat">
+            <div class="m-name">QAT 量化感知 <span class="badge" style="background:var(--amber-soft);color:var(--amber)">量化鲁棒</span></div>
+            <div class="m-desc">假量化（int8/int4）+ STE + LoRA：训练时模拟量化误差，让适配器对量化基座更鲁棒。仅文本 sft/pretrain 数据集。</div>
+          </div>
         </div>
         <div class="form-grid hidden" id="rlcdParams" style="margin-top:14px">
           <div class="field">
@@ -905,6 +910,21 @@
             <div class="hint">RL 阶段用小学习率（1e-5 量级），过大会策略坍缩</div>
           </div>
         </div>
+        <div class="form-grid hidden" id="qatParams" style="margin-top:14px">
+          <div class="field">
+            <label>QAT 假量化位数</label>
+            <select id="cfgQatBits">
+              <option value="8" selected>8 bit（按输出通道对称量化，推荐）</option>
+              <option value="4">4 bit（按输入通道分组对称量化）</option>
+            </select>
+            <div class="hint">训练时对基座 Linear 权重做假量化 + 直通估计（STE），产物仍是 LoRA adapter，可照常导出合并/评估/对话</div>
+          </div>
+          <div class="field">
+            <label>4-bit 分组大小（group size）</label>
+            <input id="cfgQatGroupSize" type="number" value="64" min="8" max="1024">
+            <div class="hint">仅 4-bit 生效；输入维度需能被分组大小整除，否则回退按输出通道量化</div>
+          </div>
+        </div>
         <div class="form-grid" style="margin-top:14px">
           <div class="field" id="fieldLoraRank">
             <label>LoRA 秩（rank）</label>
@@ -918,6 +938,66 @@
               <option value="8">8 bit</option>
             </select>
           </div>
+          <div class="field" id="fieldQuantMethod" style="display:none">
+            <label>QLoRA 量化方式</label>
+            <select id="cfgQuantMethod">
+              <option value="bnb" selected>bnb · bitsandbytes（推荐）</option>
+              <option value="hqq">hqq</option>
+              <option value="eetq">eetq</option>
+              <option value="gptq">gptq</option>
+              <option value="awq">awq</option>
+              <option value="aqlm">aqlm</option>
+              <option value="quanto">quanto</option>
+              <option value="mxfp4">mxfp4</option>
+              <option value="fp8">fp8</option>
+            </select>
+          </div>
+          <div class="field" id="fieldQuantType" style="display:none">
+            <label>量化数据类型</label>
+            <select id="cfgQuantType">
+              <option value="nf4" selected>nf4（4bit 常用）</option>
+              <option value="fp4">fp4</option>
+            </select>
+            <div class="hint">仅 bnb 量化方式生效</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ── 分组 2b：多模态参数（仅 multimodal 数据集显示） ── -->
+    <div class="cfg-group hidden" id="groupMultimodal">
+      <div class="cfg-group-head" onclick="toggleCfgGroup(this)">
+        <span class="cfg-group-num">M</span>
+        <div>
+          <div class="cfg-group-title">多模态参数（VLM / 音频 / 视频）</div>
+          <div class="cfg-group-desc">媒体文件放在训练机的 media_dir 下，样本 images/videos/audios 列填相对 media_dir 的文件名</div>
+        </div>
+        <span class="cfg-group-arrow">▾</span>
+      </div>
+      <div class="cfg-group-body">
+        <div class="form-grid">
+          <div class="field">
+            <label>媒体目录 mediaDir</label>
+            <input id="cfgMediaDir" placeholder="默认 data/">
+            <div class="hint">训练机上存放 images/videos/audios 的目录；留空用 LLaMA-Factory 默认 data/</div>
+          </div>
+          <div class="field">
+            <label>图片最大像素</label>
+            <input id="cfgImageMaxPixels" type="number" placeholder="默认 589824（768×768）" min="1024">
+          </div>
+          <div class="field">
+            <label>视频最大像素</label>
+            <input id="cfgVideoMaxPixels" type="number" placeholder="默认 65536（256×256）" min="256">
+          </div>
+          <div class="field">
+            <label>音频采样率</label>
+            <input id="cfgAudioSamplingRate" type="number" placeholder="默认 16000" min="8000" max="96000">
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label class="inline-check"><input type="checkbox" id="cfgUseAudioInVideo"> 使用视频内音轨（use_audio_in_video）</label></div>
+          <div class="field"><label class="inline-check"><input type="checkbox" id="cfgFreezeVision"> 冻结视觉编码器（freeze_vision_tower）</label></div>
+          <div class="field"><label class="inline-check"><input type="checkbox" id="cfgFreezeProjector"> 冻结多模态投影层（freeze_multi_modal_projector）</label></div>
         </div>
       </div>
     </div>

@@ -13,7 +13,7 @@ function renderDatasets() {
     return;
   }
   wrap.innerHTML = state.datasets.map(function (d) {
-    var kindName = { sft: '指令微调', preference: '偏好对齐', pretrain: '预训练', decision: '决策(类Jev)' }[d.kind] || d.kind;
+    var kindName = { sft: '指令微调', preference: '偏好对齐', pretrain: '预训练', multimodal: '多模态', decision: '决策(类Jev)' }[d.kind] || d.kind;
     // 来源标识：优先读结构化 provenance，历史数据集由列表接口自动推断补齐
     var pv = d.provenance || {};
     var srcStyle = {
@@ -57,7 +57,7 @@ function selectDataset(id) {
 }
 function renderDatasetOptions() {
   var options = state.datasets.map(function (d) {
-    var kindName = { sft: '指令微调', preference: '偏好', pretrain: '预训练', decision: '决策' }[d.kind] || d.kind;
+    var kindName = { sft: '指令微调', preference: '偏好', pretrain: '预训练', multimodal: '多模态', decision: '决策' }[d.kind] || d.kind;
     return '<option value="' + d.id + '">' + esc(d.name) + '（' + kindName + ' · ' + (d.count || 0) + ' 条）</option>';
   }).join('');
   var sel = $('cfgDataset');
@@ -86,7 +86,7 @@ function renderCrossDedupList() {
   wrap.innerHTML = state.datasets.map(function (d) {
     var idx = crossDedupSel.indexOf(d.id);
     var sel = idx >= 0;
-    var kindName = { sft: '指令微调', preference: '偏好', pretrain: '预训练', decision: '决策' }[d.kind] || d.kind;
+    var kindName = { sft: '指令微调', preference: '偏好', pretrain: '预训练', multimodal: '多模态', decision: '决策' }[d.kind] || d.kind;
     return '<div class="ds-item" style="cursor:default">' +
       '<input type="checkbox" style="width:auto" aria-label="选择 ' + esc(d.name) + '" ' + (sel ? 'checked ' : '') +
         'onchange="toggleCrossDedup(\'' + d.id + '\', this.checked)">' +
@@ -338,4 +338,3 @@ async function convertImport() {
   } catch (e) { toast('转换失败：' + e.message, 'err'); }
   finally { $('impConvertBtn').disabled = false; $('impConvertBtn').textContent = '转换并注册'; }
 }
-
