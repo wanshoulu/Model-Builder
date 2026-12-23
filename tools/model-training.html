@@ -4565,6 +4565,11 @@ async function renderEvalTab(id, body, j) {
     return;
   }
   if (!document.body.contains(body)) return;
+  var bd = null;
+  try { bd = await api('/jobs/' + id + '/benchmarks'); } catch (e) {}
+  if (!document.body.contains(body)) return;
+  var benches = (bd && bd.benchmarks) || [];
+  var benchRunning = benches.some(function (b) { return b && b.status === 'running'; });
   var ev = d.evaluation || null;
   var task = d.task || null;
   var running = !!(task && (task.state === 'running' || task.state === 'queued' || task.state === 'cancelling'));
@@ -4761,7 +4766,7 @@ async function renderEvalTab(id, body, j) {
     (j.evalConfig && j.evalConfig.evalDatasetId) || j.datasetId || '';
   var defaultEngine = (ev && ev.engine) || (j.evalConfig && j.evalConfig.engine) || 'auto';
   if (jobServerMissing(j)) {
-    body.innerHTML = html + '<div class="note">该任务是从其他实例同步的历史快照：评估所需的训练服务器未在本实例配置，无法在本实例发起评估；仅可查看已同步的评估结果。</div>';
+    body.innerHTML = html + '<div class="note">该任务是从其他实例同步的历史快照：评估所需的训练服务器未在本实例配置，无法在本实例发起评估；仅可查看已同步的评估结果。</div>' + benchListHtml(id, benches);
     return;
   }
   html += '<div class="eval-toolbar" style="margin-top:12px">' +
@@ -4793,7 +4798,112 @@ async function renderEvalTab(id, body, j) {
       '<textarea id="evalScorers-' + id + '" rows="2" placeholder="名称:正则表达式"></textarea></div>' +
     '<div class="hint">评分器为确定性文本匹配，与 LLM 评审相互独立；LLM 评审失败不影响主指标。LLM 评审需要已配置云密钥（QWEN_KEY / DEEPSEEK_KEY 等）。</div>' +
     '</div></details>';
+  html += benchListHtml(id, benches) +
+    '<div class="eval-toolbar" style="margin-top:10px">' +
+    '<div class="field" style="min-width:220px;margin:0"><label for="benchTasks-' + id + '">标准基准任务（逗号分隔，如 mmlu,ceval,gsm8k）</label><input id="benchTasks-' + id + '" value="mmlu"></div>' +
+    '<div class="field" style="width:100px;margin:0"><label for="benchLimit-' + id + '">每任务样本</label><input id="benchLimit-' + id + '" type="number" min="0" max="50000" value="200" title="0 = 全量"></div>' +
+    '<div class="field" style="width:88px;margin:0"><label for="benchBatch-' + id + '">批大小</label><input id="benchBatch-' + id + '" type="number" min="1" max="128" value="8"></div>' +
+    '<div class="field" style="width:104px;margin:0"><label for="benchDevice-' + id + '">设备</label><select id="benchDevice-' + id + '"><option value="auto">自动</option><option value="cuda">cuda</option><option value="cpu">cpu</option></select></div>' +
+    '<div class="field" style="width:88px;margin:0"><label for="benchFew-' + id + '">few-shot</label><input id="benchFew-' + id + '" type="number" min="0" max="10" placeholder="默认"></div>' +
+    '<div class="field" style="width:100px;margin:0"><label for="benchTimeout-' + id + '">超时(分)</label><input id="benchTimeout-' + id + '" type="number" min="1" max="1440" placeholder="自动"></div>' +
+    '<button class="btn btn-primary btn-sm" ' + (benchRunning ? 'disabled' : '') + ' onclick="runBenchmark(\'' + id + '\')">运行基准</button>' +
+    '</div>';
   body.innerHTML = html;
+}
+function benchListHtml(id, benches) {
+  var stMap = { running: ['运行中', 'var(--amber)'], succeeded: ['完成', 'var(--green)'], failed: ['失败', 'var(--red)'] };
+  var h = '<div class="eval-sec" style="margin-top:12px">' +
+    '<div class="sec-head" style="cursor:default;list-style:none">标准基准（lm-eval：MMLU / C-Eval / GSM8K 等）</div>' +
+    '<div class="sec-body"><div class="hint">在独立标准基准集上评测通用能力（lm-evaluation-harness，<code>python -m lm_eval</code>），与训练评估指标相互独立。</div>';
+  if (!benches || !benches.length) {
+    h += '<div class="note">尚未运行标准基准。选择任务后点击下方「运行基准」；首次运行会加载基准数据，耗时取决于任务规模与 GPU。</div>';
+  } else {
+    h += benches.map(function (b) {
+      if (!b) return '';
+      var st = stMap[b.status] || [b.status || '—', 'var(--text3)'];
+      var rows = (b.results || []).map(function (r) {
+        var keys = r.metrics ? Object.keys(r.metrics) : [];
+        var pm = r.primary || (keys.length ? { metric: keys[0], value: r.metrics[keys[0]] } : null);
+        var val = pm && pm.value != null ? (Number(pm.value) * 100).toFixed(2) + '%' : '—';
+        var se = pm && r.stderr && r.stderr[pm.metric] != null ? ' ± ' + (Number(r.stderr[pm.metric]) * 100).toFixed(2) + '%' : '';
+        var extra = keys.filter(function (k) { return !pm || k !== pm.metric; }).map(function (k) {
+          return esc(k) + ' ' + evNum(r.metrics[k], 4);
+        }).join(' · ');
+        return '<tr><th>' + esc(r.task) + '</th><td><b>' + val + '</b>' + se +
+          ' <span style="color:var(--text3);font-size:11px">' + esc(pm ? pm.metric : '') + (r.nShot != null ? ' · ' + r.nShot + '-shot' : '') + '</span>' +
+          (extra ? '<div style="color:var(--text3);font-size:11px">' + extra + '</div>' : '') + '</td></tr>';
+      }).join('');
+      var body = '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+        '<b>' + esc((b.tasks || []).join(' / ')) + '</b>' +
+        '<span style="font-size:11px;font-weight:600;color:' + st[1] + ';border:1px solid ' + st[1] + ';border-radius:3px;padding:0 6px">' + st[0] + '</span>' +
+        '<span style="color:var(--text3);font-size:11px">limit=' + (b.limit || 0) + ' · batch=' + (b.batchSize || 0) +
+        ' · device=' + esc(b.device || 'auto') + (b.numFewshot != null ? ' · fewshot=' + b.numFewshot : '') +
+        ' · ' + new Date(b.startedAt || Date.now()).toLocaleString() + '</span>' +
+        '<span style="flex:1"></span>' +
+        (b.status === 'succeeded' ? '<button class="btn btn-ghost btn-sm" onclick="importBenchToReport(\'' + esc(id) + '\',\'' + esc(b.id) + '\')">导入实验报告</button>' : '') +
+        (b.status === 'running' ? '' : '<button class="btn btn-ghost btn-sm" onclick="deleteBenchmark(\'' + esc(id) + '\',\'' + esc(b.id) + '\')">删除</button>') +
+        '</div>';
+      if (b.status === 'succeeded' && rows) body += '<table class="eval-mini" style="margin-top:8px">' + rows + '</table>';
+      if (b.status === 'failed') body += '<div class="note note-danger" style="margin-top:6px">' + esc(b.error || '运行失败') + '</div>';
+      if (b.status === 'running') body += '<div class="note" style="margin-top:6px">正在运行标准基准（' + esc((b.tasks || []).join(', ')) + '）…' +
+        ' <button class="btn btn-ghost btn-sm" onclick="evalRefresh(\'' + esc(id) + '\')">刷新</button></div>';
+      return '<div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:8px 0">' + body + '</div>';
+    }).join('');
+  }
+  return h + '</div></div>';
+}
+async function runBenchmark(id) {
+  var tasksEl = $('benchTasks-' + id), limitEl = $('benchLimit-' + id), batchEl = $('benchBatch-' + id);
+  var devEl = $('benchDevice-' + id), fewEl = $('benchFew-' + id), toEl = $('benchTimeout-' + id);
+  var p = {
+    tasks: tasksEl ? tasksEl.value.trim() : 'mmlu',
+    limit: limitEl ? (parseInt(limitEl.value, 10) || 0) : 200,
+    batchSize: batchEl ? (parseInt(batchEl.value, 10) || 8) : 8,
+    device: devEl ? devEl.value : 'auto',
+  };
+  if (fewEl && fewEl.value !== '') p.numFewshot = parseInt(fewEl.value, 10);
+  if (toEl && toEl.value !== '') p.timeoutMin = parseInt(toEl.value, 10);
+  try {
+    var r = await api('/jobs/' + id + '/benchmarks', 'POST', p);
+    toast(r.note || '已提交标准基准', 'ok');
+    renderDetail(id);
+    pollBenchmark(id);
+  } catch (e) { toast('基准启动失败：' + e.message, 'err'); }
+}
+function pollBenchmark(id) {
+  clearTimeout(pollBenchmark._t);
+  pollBenchmark._t = setTimeout(async function () {
+    if (detailTab !== 'eval') return;
+    var box = $('detail-' + id);
+    if (!box || !document.body.contains(box)) return;
+    try {
+      var bd = await api('/jobs/' + id + '/benchmarks');
+      var list = (bd && bd.benchmarks) || [];
+      if (list.some(function (b) { return b && b.status === 'running'; })) {
+        renderDetail(id);
+        pollBenchmark(id);
+      }
+    } catch (e) {}
+  }, 3000);
+}
+async function deleteBenchmark(id, bid) {
+  try {
+    await api('/jobs/' + id + '/benchmarks/' + bid + '/delete', 'POST', {});
+    toast('已删除基准记录');
+    renderDetail(id);
+  } catch (e) { toast('删除失败：' + e.message, 'err'); }
+}
+async function importBenchToReport(id, bid) {
+  try {
+    var bd = await api('/jobs/' + id + '/benchmarks');
+    var b = ((bd && bd.benchmarks) || []).find(function (x) { return x && x.id === bid; });
+    if (!b || !b.rawResults) { toast('该基准没有可导入的结果', 'err'); return; }
+    var job = state.jobs.find(function (x) { return x.id === id; });
+    var text = JSON.stringify({ results: b.rawResults, configs: b.configs || undefined });
+    var r = await repApi('/metrics/import', 'POST', { text: text, run: (job && job.name) || id });
+    toast('已导入 ' + r.added + ' 条基准指标（解析 ' + r.parsed + ' 行）', 'ok');
+    if (typeof loadReportData === 'function') await loadReportData();
+  } catch (e) { toast('导入失败：' + e.message, 'err'); }
 }
 function evalRefresh(id) { renderDetail(id); }
 async function evalCancel(id) {

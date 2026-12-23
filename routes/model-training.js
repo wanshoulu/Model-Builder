@@ -56,6 +56,7 @@ const USERS = require('./users');
 const SWEEP = require('./sweep');
 const DV = require('./dataset-versions');
 const DR = require('./dataset-review');
+const BENCH = require('./benchmarks');
 
 const STORE_DIR = path.join(__dirname, '..', 'data', 'model-training');
 const SERVERS_FILE = path.join(STORE_DIR, 'servers.json');
@@ -1666,6 +1667,81 @@ function resolveEngine(job, requested) {
   if (requested && requested !== 'auto') return requested;
   // kev 与 rlcd 同用 kev.benchmark 评估（同一 System One 接口 + rows.json 格式）
   return job.trainMode === 'kev' || job.trainMode === 'rlcd' ? 'kev' : 'llamafactory';
+}
+
+// ── 标准基准执行（lm-evaluation-harness：mmlu / ceval / gsm8k）────────────
+// 与 job.evaluation 解耦：基准结果是独立字段 job.benchmarks（最多 20 条），
+// 每条含任务/参数/状态/逐任务指标（主指标 + stderr）与原始 results JSON（可导入实验报告）。
+const benchmarkActive = new Map(); // benchmarkId -> jobId
+
+function saveBenchmarkEntry(jobId, entry) {
+  const cur = getJob(jobId);
+  if (!cur) return null;
+  const list = Array.isArray(cur.benchmarks) ? cur.benchmarks.slice() : [];
+  const i = list.findIndex(function (b) { return b && b.id === entry.id; });
+  if (i >= 0) list[i] = entry; else list.unshift(entry);
+  cur.benchmarks = list.slice(0, 20);
+  saveJob(cur);
+  return entry;
+}
+
+/** 构造 lm-eval CLI 命令（与训练/评估同一套 workdir、pythonBin、extraEnv 约定） */
+function buildBenchmarkCommand(server, job, opts, outDir) {
+  const workdir = server.remoteWorkdir || '~/ai-harbor-training';
+  const bwd = toBashPath(workdir).replace(/\/$/, '');
+  const pyBin = resolvePyBin(server);
+  const env = lfEnvPrefix(server);
+  const cfg = job.config || {};
+  const isPeft = !/^(full|freeze)$/i.test(String(cfg.finetuningType || 'lora'));
+  const adapter = 'saves/' + job.id;
+  const modelArgs = isPeft
+    ? 'pretrained=' + String(cfg.modelName || '') + ',peft=' + adapter + ',trust_remote_code=True'
+    : 'pretrained=' + adapter + ',trust_remote_code=True';
+  const args = ['-m', 'lm_eval', '--model', 'hf', '--model_args', shq(modelArgs),
+    '--tasks', shq(opts.tasks.join(',')), '--batch_size', String(opts.batchSize),
+    '--output_path', shq(outDir + '/results.json')];
+  if (opts.limit > 0) args.push('--limit', String(opts.limit));
+  if (opts.numFewshot != null) args.push('--num_fewshot', String(opts.numFewshot));
+  if (opts.device && opts.device !== 'auto') args.push('--device', shq(opts.device));
+  const cmd = 'cd ' + wq(bwd) + ' && mkdir -p ' + shq(outDir) + ' && ' + env + shq(pyBin) + ' ' + args.join(' ');
+  return { cmd: cmd, workdir: bwd, outDir: outDir };
+}
+
+async function runBenchmarkTask(job, entry, opts, server) {
+  let cmd = '';
+  try {
+    const built = buildBenchmarkCommand(server, job, opts, entry.outDir);
+    cmd = built.cmd;
+    const bwd = built.workdir;
+    const timeout = opts.timeoutMin > 0
+      ? opts.timeoutMin * 60000
+      : Math.min(240 * 60000, Math.max(5 * 60000, (opts.limit > 0 ? opts.limit : 10000) * 4000));
+    await evalSh(server, cmd, timeout);
+    let resultsFile = entry.outDir + '/results.json';
+    let text = await evalSh(server, 'cat ' + wq(bwd + '/' + resultsFile) + ' 2>/dev/null || true', 60000);
+    if (!text.trim()) {
+      const list = await evalSh(server, 'ls -1t ' + wq(bwd + '/' + entry.outDir) + '/results*.json 2>/dev/null | head -1', 30000).catch(function () { return ''; });
+      const f = String(list || '').trim().split(/\r?\n/)[0];
+      if (f) { resultsFile = f; text = await evalSh(server, 'cat ' + wq(f), 60000); }
+    }
+    if (!text.trim()) throw new Error('未找到 lm-eval 结果文件（' + entry.outDir + '/results.json）');
+    const parsed = BENCH.parseResultsJson(text);
+    entry.status = 'succeeded';
+    entry.results = parsed.results;
+    entry.rawResults = parsed.raw;
+    entry.configs = parsed.configs;
+    entry.artifacts = { outDir: entry.outDir, resultsFile: resultsFile, command: cmd };
+    entry.finishedAt = Date.now();
+    entry.error = null;
+  } catch (e) {
+    entry.status = 'failed';
+    entry.error = String((e && e.message) || e);
+    entry.finishedAt = Date.now();
+    entry.artifacts = Object.assign({ outDir: entry.outDir, command: cmd }, entry.artifacts || {});
+  }
+  saveBenchmarkEntry(job.id, entry);
+  benchmarkActive.delete(entry.id);
+  return entry;
 }
 
 // ── 路由主入口 ──────────────────────────────────────────────────────────
@@ -3483,6 +3559,66 @@ async function handleModelTrainingRequest(req, res) {
     }
   }
 
+  // ── 标准基准执行（lm-eval：mmlu / ceval / gsm8k）──
+  const benchListMatch = pathname.match(/^\/api\/model-training\/jobs\/([^\/]+)\/benchmarks$/);
+  if (benchListMatch) {
+    const jid = benchListMatch[1];
+    if (!isSafeId(jid)) return badId(res);
+    const job = getJob(jid);
+    if (!job) return sendJson(res, 404, { ok: false, error: 'job not found' });
+    if (req.method === 'GET') {
+      let list = Array.isArray(job.benchmarks) ? job.benchmarks.slice() : [];
+      let dirty = false;
+      list = list.map(function (b) {
+        if (b && b.status === 'running' && !benchmarkActive.has(b.id)) {
+          dirty = true;
+          return Object.assign({}, b, { status: 'failed', error: '服务重启中断', finishedAt: Date.now() });
+        }
+        return b;
+      });
+      if (dirty) { job.benchmarks = list; saveJob(job); }
+      return sendJson(res, 200, { ok: true, benchmarks: list, builtin: BENCH.BUILTIN });
+    }
+    if (req.method === 'POST') {
+      const body = await parseRequestBody(req, 256 * 1024);
+      if (body.error) return sendJson(res, 400, { ok: false, error: body.error });
+      let opts;
+      try { opts = BENCH.normalizeOpts(body.data || {}); }
+      catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+      if (!canEvaluate(job)) return sendJson(res, 400, { ok: false, error: '任务尚未完成或没有训练产物，无法运行标准基准' });
+      if (job.trainMode === 'kev' || job.trainMode === 'rlcd') {
+        return sendJson(res, 400, { ok: false, error: '标准基准（lm-eval）仅支持 LLaMA-Factory 微调任务；kev/RLCD 决策模型请使用 kev.benchmark 评估' });
+      }
+      const active = (job.benchmarks || []).find(function (b) { return b && b.status === 'running' && benchmarkActive.has(b.id); });
+      if (active) return sendJson(res, 200, { ok: true, benchmark: active, note: '已有标准基准正在运行' });
+      const server = findServer(job.serverId);
+      if (!server) return sendJson(res, 400, { ok: false, error: 'server config missing' });
+      const entry = {
+        id: newId('bench'), tasks: opts.tasks, limit: opts.limit, batchSize: opts.batchSize,
+        device: opts.device, numFewshot: opts.numFewshot, timeoutMin: opts.timeoutMin,
+        status: 'running', startedAt: Date.now(), finishedAt: null, results: null, error: null,
+        createdBy: actorOf(req),
+      };
+      entry.outDir = 'evals/bench-' + jid + '-' + entry.id;
+      job.benchmarks = [entry].concat(Array.isArray(job.benchmarks) ? job.benchmarks : []).slice(0, 20);
+      saveJob(job);
+      benchmarkActive.set(entry.id, jid);
+      setImmediate(function () { runBenchmarkTask(job, entry, opts, server).catch(function () {}); });
+      return sendJson(res, 200, { ok: true, benchmark: entry });
+    }
+  }
+  const benchDelMatch = pathname.match(/^\/api\/model-training\/jobs\/([^\/]+)\/benchmarks\/([^\/]+)\/delete$/);
+  if (benchDelMatch && req.method === 'POST') {
+    const jid = benchDelMatch[1], bid = benchDelMatch[2];
+    if (!isSafeId(jid) || !isSafeId(bid)) return badId(res);
+    const job = getJob(jid);
+    if (!job) return sendJson(res, 404, { ok: false, error: 'job not found' });
+    if (benchmarkActive.has(bid)) return sendJson(res, 400, { ok: false, error: '标准基准正在运行，无法删除' });
+    job.benchmarks = (job.benchmarks || []).filter(function (b) { return b && b.id !== bid; });
+    saveJob(job);
+    return sendJson(res, 200, { ok: true });
+  }
+
   // ── 单任务评估：训练 → 评估 → 指标回写（报告自动读取） ──
   const evalMatch = pathname.match(/^\/api\/model-training\/jobs\/([^\/]+)\/evaluate(?:\/(cancel|judge))?$/);
   if (evalMatch) {
@@ -4395,4 +4531,5 @@ module.exports = {
   parseDatasetFile, buildFieldStats, loadPreviewData, normalizeProvenance, inferProvenance,
   quotaError,
   validateQueueOpts, parseQueueOpts, queueRetryIfNeeded, drainJobQueue,
+  buildBenchmarkCommand,
 };
