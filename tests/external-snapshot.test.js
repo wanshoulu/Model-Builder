@@ -13,8 +13,8 @@ const repoRoot = path.join(__dirname, '..');
 const { readFrontend } = require('./frontend-source');
 const front = readFrontend();
 // 页面已拆分为 HTML + /tools/js/*.js：前端断言在「HTML + 脚本」合并文本上做
-const html = front.html + '\n' + front.js;
-const src = fs.readFileSync(path.join(repoRoot, 'routes', 'model-training.js'), 'utf8');
+const html = (front.html + '\n' + front.js).replace(/\r\n/g, '\n');
+const src = fs.readFileSync(path.join(repoRoot, 'routes', 'model-training.js'), 'utf8').replace(/\r\n/g, '\n');
 
 let passed = 0, failed = 0;
 function check(name, fn) {
