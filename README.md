@@ -4,7 +4,7 @@
 
 # Model-Builder
 
-从数据集合成到训练任务、自动评估、实验对比报告的一站式本地工作台。单进程 Node 服务 + 单页前端，两个 npm 依赖即可跑起来。
+从数据集合成到训练任务、自动评估、实验对比报告的一站式本地工作台。单进程 Node 服务 + 零构建单页前端，两个 npm 依赖即可跑起来。
 
 > [!TIP]
 > 界面截图全部来自真实运行（`docs/images/`）。
@@ -54,7 +54,9 @@ npm install && npm start     # → http://127.0.0.1:3011
 - **API 文档**：登录后打开 `/tools/api-docs.html`（工作台顶栏「API」按钮），离线渲染 OpenAPI 规格；规格 JSON 在 `/api/openapi.json`（需登录会话、主令牌或个人令牌）。
 - **CI**：GitHub Actions（`.github/workflows/ci.yml`）在 Node 24 上执行 `npm ci --ignore-scripts` 与 `node tests/run-all.js`。
 - **Docker**：`docker build -t model-builder . && docker run -p 3011:3011 -v model-builder-data:/app/data model-builder`；数据目录 `/app/data` 需持久化。
-- **前端组件化拆分 / i18n / SSO** 仍为已知未做项，详见 `docs/feature-gap-analysis.md`。
+- **前端组件化拆分**：样式拆到 `tools/css/app.css`，脚本按视图拆到 `tools/js/`（20 个原生模块，全局函数约定不变，零构建）；`tests/frontend-source.js` 负责把 HTML 引用的外链脚本拼接后供 UI 契约测试使用。
+- **i18n**：`tools/i18n.js` 提供中/英切换（`MBI18n`，顶栏语言按钮，中文原文 ↔ 英文词典自动替换 + MutationObserver 兜底动态内容，偏好写入 `localStorage`）。
+- **SSO**：`routes/sso.js` 实现通用 OIDC 授权码流程（无第三方依赖）：`SSO_ENABLED=1` + `SSO_AUTHORIZE_URL` / `SSO_TOKEN_URL` / `SSO_USERINFO_URL` / `SSO_CLIENT_ID` / `SSO_CLIENT_SECRET`，可选 `SSO_REDIRECT_URI`、`SSO_SCOPES`、`SSO_BUTTON_LABEL`、`SSO_DEFAULT_ROLE`、`SSO_ALLOWED_DOMAINS`、`SSO_AUTO_CREATE=0`；回调成功后签发与账密登录相同的 `mt_user` 会话 cookie，登录页自动显示 SSO 按钮。
 
 ## 训练环境准备（提交真实训练才需要）
 
@@ -98,7 +100,7 @@ python -m venv venv && venv/bin/pip install -r requirements.txt
 
 ```mermaid
 flowchart LR
-    UI[单页前端 tools/model-training.html<br/>Plotly 本地化] -->|/api/auth/login| AUTH[server.js 鉴权网关<br/>账密登录 · 防爆破 · HttpOnly cookie]
+    UI[零构建前端 tools/model-training.html<br/>tools/css + tools/js 模块 · i18n · Plotly 本地化] -->|/api/auth/login| AUTH[server.js 鉴权网关<br/>账密/SSO 登录 · 防爆破 · HttpOnly cookie]
     AUTH -->|令牌校验| UI
     UI -->|/api/model-training| MT[routes/model-training.js<br/>任务编排 · 进程树 · SSH]
     UI -->|/api/dataset-tools| DT[routes/dataset-tools*.js<br/>嗅探 · 漏斗 · 转换 · 合成]
@@ -139,19 +141,20 @@ Windows 训练机要点：sshd 默认 shell 需为 Git Bash（`HKLM\SOFTWARE\Ope
 ## 测试
 
 ```bash
-npm test    # 12 套回归；干净 clone 基线 173 项，带本地 data/ 历史任务时 190 项（2026-11-12 实测）
-
-项数差异来自 `experiment-report-ui.test.js`：该套件依赖本地任务记录生成 loss 曲线，干净 clone 会跳过，见「已知限制」。
+npm test    # 全量 564 passed, 0 failed（39 套件，2026-12-23 实测；每个套件自带临时 data 根或跳过依赖本机历史数据的断言）
 ```
 
 ## 目录
 
 ```
-server.js                  独立入口（静态 tools/ 白名单 + 3 组 API）
-routes/                    11 个路由模块（训练/数据集/评估/报告/沙箱）
-tools/model-training.html  单页前端（内嵌样式与脚本，零构建）
+server.js                  独立入口（静态 tools/ 白名单 + 鉴权网关 + API 分发）
+routes/                    30 个路由模块（训练/数据集/评估/报告/沙箱/协作/治理/基准等）
+tools/model-training.html  零构建单页前端（scripts → tools/js/*.js，styles → tools/css/app.css）
+tools/js/                  20 个原生 JS 模块（core/views/servers/training/jobs/report/...）
+tools/i18n.js              中英切换词典与运行时（MBI18n）
+tools/api-docs.html        离线 OpenAPI 文档页
 tools/vendor/plotly.min.js Plotly 本地化（MIT，随仓库分发）
-tests/                     12 套测试 + run-all 启动器
+tests/                     39 套测试 + run-all 启动器
 training/                  训练环境：2 个 Python 运行时脚本 + 依赖/模板/样例（见 training/README.md）
 ```
 
@@ -159,9 +162,9 @@ training/                  训练环境：2 个 Python 运行时脚本 + 依赖/
 
 - 默认只听 127.0.0.1；公网部署请设置 `MT_USERNAME` / `MT_PASSWORD` 强口令（内置防爆破），传输层加密需自行加反向代理（HTTPS）
 - RLCD 引擎支持本机与 SSH 远端（服务器配置里填 `rlcdRoot` 指向目标机器上的脚本根）；Linux 远端走 nohup 链，Windows 远端走脱离会话启动器
-- 语义去重是 n-gram 近似，不等于语义级查重（同义不同词的重复检不出）
+- 语义去重默认是 3-gram Jaccard 近似（可切换为 embedding 相似度，支持远程 embed 接口或本机 Python 模型），不配置 embedding 时仍不等价于语义级查重
 - AI 叙述需要云 LLM 密钥（`QWEN_KEY` 等）；不配置时统计与图表完全可用
-- 干净 clone 缺少 `data/`（被 `.gitignore` 排除），`experiment-report-ui.test.js` 因无历史任务生成不了 loss 曲线，17 项断言会跳过；`npm test` 此时显示 173 项而非全量 190 项
+- 干净 clone 缺少 `data/`（被 `.gitignore` 排除）时，依赖本机历史任务记录的少数断言会自动跳过（套件自带临时 data 根）
 - `training/` 的 Python 脚本不在 `npm test` 覆盖范围内，补入后只做过无 GPU 冒烟验证，未在 GPU 上重跑完整训练
 
 ## License

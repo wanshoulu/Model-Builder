@@ -18,6 +18,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const R = require('../routes/experiment-report');
+const { readFrontend } = require('./frontend-source');
 
 const ROOT = path.join(__dirname, '..');
 const MF = path.join(ROOT, 'data', 'model-training', 'metrics.json');
@@ -76,9 +77,8 @@ try {
   });
   assert.ok(result.curves.length >= 1, '需要至少一条真实 loss 曲线');
 
-  const html = fs.readFileSync(path.join(ROOT, 'tools', 'model-training.html'), 'utf8');
-  const m = html.match(/<script>([\s\S]*?)<\/script>/);
-  assert.ok(m && m[1], '未找到内联脚本');
+  const front = readFrontend();
+  assert.ok(front.scripts.length >= 5, '未找到前端脚本');
 
   const doc = makeDocument();
   // Plotly mock：捕获传入的 data / layout / config，模拟库渲染后写入 SVG 占位
@@ -109,8 +109,10 @@ try {
   ctx.__REPORT_RESULT__ = result;
   vm.createContext(ctx);
 
-  check('页面内联脚本在 DOM stub 中可完整执行（含 init）', function () {
-    try { vm.runInContext(m[1], ctx, { filename: 'model-training.inline.js' }); }
+  check('前端脚本在 DOM stub 中可完整执行（含 init）', function () {
+    try {
+      for (const s of front.scripts) vm.runInContext(s.code, ctx, { filename: s.src || 'model-training.inline.js' });
+    }
     catch (e) { throw new Error('脚本执行异常：' + e.message); }
   });
   check('renderRepAll 全部图表执行不抛异常', function () {

@@ -190,6 +190,10 @@
     line-height: 1.7;
   }
   .form-note { margin-top: 14px; text-align: center; font-size: 11px; color: var(--text3); line-height: 1.6; }
+  .sso-box { margin-top: 14px; }
+  .sso-btn { display: block; width: 100%; padding: 11px 12px; text-align: center; text-decoration: none; font-size: 14px; font-weight: 600; color: var(--text); border: 1px solid var(--border); border-radius: 8px; background: transparent; }
+  .sso-btn:hover { background: var(--bg2, rgba(0,0,0,.04)); }
+  .sso-or { margin-top: 8px; text-align: center; font-size: 11px; color: var(--text3); }
 
   @media (max-width: 860px) {
     .auth { grid-template-columns: 1fr; }
@@ -254,6 +258,10 @@
             </div>
             <button id="btn" type="submit"><span class="spinner" aria-hidden="true"></span><span id="btnText">登录</span></button>
           </form>
+          <div id="ssoBox" class="sso-box" hidden>
+            <a id="ssoBtn" class="sso-btn" href="/api/auth/sso/login">使用 SSO 登录</a>
+            <div class="sso-or">或使用上面的账号密码登录</div>
+          </div>
           <div class="msg" id="msg" role="status" aria-live="polite"></div>
           <div class="hint">
             账号密码由服务器配置（MT_USERNAME / MT_PASSWORD）。<br>
@@ -264,8 +272,10 @@
       </div>
     </section>
   </main>
+<script src="/tools/i18n.js"></script>
 <script>
 (function () {
+  if (window.MBI18n) MBI18n.init();
   var params = new URLSearchParams(location.search);
   var next = params.get('next') || '/tools/model-training.html';
   if (!/^\/[A-Za-z0-9._\-\/]*$/.test(next)) next = '/tools/model-training.html';
@@ -368,6 +378,15 @@
   });
 
   userInput.focus();
+  // SSO（若启用则显示入口）
+  fetch('/api/auth/sso/status').then(function (r) { return r.json(); }).then(function (j) {
+    if (j && j.ok && j.enabled) {
+      var box = document.getElementById('ssoBox');
+      var btn = document.getElementById('ssoBtn');
+      if (btn) { btn.textContent = j.label || '使用 SSO 登录'; btn.href = '/api/auth/sso/login?next=' + encodeURIComponent(next); }
+      if (box) box.hidden = false;
+    }
+  }).catch(function () { /* SSO 不可用时不影响密码登录 */ });
 })();
 </script>
 </body>

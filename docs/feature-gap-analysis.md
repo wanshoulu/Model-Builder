@@ -49,7 +49,7 @@
 
 7. **多模态与量化训练**：VLM/音频数据布局与引擎透传（Axolotl/LLaMA-Factory）；QAT；继续扩展训练引擎适配器（Unsloth/Axolotl）。
 8. **调度与规模**：多 GPU 分配、任务队列/优先级、失败重试与超时策略。（任务队列/优先级/超时/失败自动重试已实现，见 v1.17；多 GPU 分配已实现，见 v1.19）
-9. **工程化**：前端组件化拆分、OpenAPI 文档、CI、i18n、插件/适配器接口。（OpenAPI 规格 + 离线 API 文档页 + GitHub Actions CI + Dockerfile 已实现，见 v1.20；前端组件化拆分与 i18n 未做）
+9. **工程化**：前端组件化拆分、OpenAPI 文档、CI、i18n、插件/适配器接口。（OpenAPI/CI/Dockerfile 见 v1.20；前端组件化拆分、i18n、SSO 见 v1.21）
 
 ## 4. 结论与建议
 
@@ -404,3 +404,11 @@
 - **容器化**（`Dockerfile`、`.dockerignore`）：FROM node:24-bookworm-slim，`npm ci --omit=dev --ignore-scripts`，复制 server.js/routes/tools/training/config；HOST=0.0.0.0 PORT=3011；数据卷 `/app/data`；HEALTHCHECK 探测 `/`；`.dockerignore` 排除 .git/node_modules/data/.env 等。
 - **测试**（`tests/openapi.test.js`，新增 12 项）：模块 6 项（规格结构/端点数量与 operationId 唯一/摘要标签响应齐全/路径参数与 $ref 可解析/核心端点收录/JSON 可序列化）+ 真实服务 6 项（未鉴权 401、主令牌 200 且与模块一致、POST 405、登录后文档页需登录、页面含 API 入口、文档页脚本可编译）。本机全量 **544 passed, 0 failed（37 套件）**。
 - 剩余未做：VLM/音频多模态与 QAT；前端组件化拆分与 i18n；SSO。
+
+### P2 工程化与协作（补充 v1.21：前端组件化拆分 + i18n + SSO）
+- **前端组件化拆分**（`tools/model-training.html` → `tools/css/app.css` + `tools/js/*.js`）：1690 行内联样式拆为 `tools/css/app.css`（约 619 行，保留全部语义 token 与设计系统）；约 5500 行内联脚本按视图拆为 20 个原生模块：`core`（`api()`、`esc()`、`toast`、`openModal` 等基础工具）、`views`、`servers`、`datasets`、`synthesis`、`dataset-preview`、`training`、`jobs`、`job-detail`、`charts`、`models`、`serving`、`report`、`notify`、`governance`、`review`、`tokens`、`twofactor`、`a11y`、`boot`（各自带 `'use strict'`，全局函数约定保持不变，零构建零依赖）；HTML 仅保留结构、inline SVG sprite 与 `<script src="/tools/js/...">` 顺序引用。
+- **测试基础设施**：新增 `tests/frontend-source.js`，`readFrontend(opts)` 读取 `tools/model-training.html` 并把外链脚本按顺序拼接为 `js` 字段（默认跳过 vendor/plotly 与 i18n 词典），供外部快照/UI 契约测试继续按“源码整体”断言；`tests/external-snapshot.test.js`、`tests/experiment-report-ui.test.js`、`tests/i18n.test.js` 改为通过它读取。
+- **i18n**（`tools/i18n.js`，浏览器全局 `window.MBI18n` + Node `module.exports`）：无依赖中英词典，中文原文 → 英文翻译；`init()` 扫描文本节点与 `placeholder`/`title`/`aria-label` 等属性、`MutationObserver` 监听动态内容、切回中文时用 `node.__i18nOrig` 恢复原文；`setLang('zh'|'en')` 持久化到 `localStorage`；`t(zh, ...args)` 供脚本内取词；语言切换按钮位于顶栏（`#langToggle`），`boot.js` 负责初始化；测试 `tests/i18n.test.js` 7 项。
+- **SSO / OIDC**（`routes/sso.js`，无第三方依赖）：`config(env)` 读取 `SSO_ENABLED`/`SSO_AUTHORIZE_URL`/`SSO_TOKEN_URL`/`SSO_USERINFO_URL`/`SSO_CLIENT_ID`/`SSO_CLIENT_SECRET`，可选 `SSO_REDIRECT_URI`/`SSO_SCOPES`/`SSO_BUTTON_LABEL`/`SSO_DEFAULT_ROLE`/`SSO_ALLOWED_DOMAINS`/`SSO_AUTO_CREATE`；`/api/auth/sso/login?next=` 生成 `state`（10 分钟 `STATE_TTL_MS`，最多 500 个）跳转 IdP；`/api/auth/sso/callback?code&state` 用 code 换 token、取 userinfo（`sub`/`email`/`name`），按 `SSO_DEFAULT_ROLE`、`SSO_ALLOWED_DOMAINS`、`SSO_AUTO_CREATE` 映射/创建用户，签发与账密登录相同的 `mt_user` HttpOnly 会话 cookie 并写审计；`/api/auth/sso/status` 返回是否启用与按钮文案，登录页据此显示「使用 SSO 登录」按钮；`server.js` 在鉴权网关前分发 `/api/auth/sso/*`、`GET /api/auth/sso/login` 写审计；`routes/users.js` 导出 `findUser` 等供 SSO 复用；测试 `tests/sso.test.js` 13 项。
+- **测试**：`node tests/run-all.js` 全量 **564 passed, 0 failed（39 套件）**；涉及套件（外部快照 10、实验报告 UI 17、i18n 7、SSO 13、用户 17）均通过；HTML 内联脚本语法检查通过。
+- 剩余未做：VLM/音频多模态与 QAT（P2 ⑦）；其余 P2 项见前文。

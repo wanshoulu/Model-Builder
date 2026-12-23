@@ -33,6 +33,7 @@ const AUDIT = require('./routes/audit');
 const TOKENS = require('./routes/tokens');
 const USERS = require('./routes/users');
 const OPENAPI = require('./routes/openapi');
+const SSO = require('./routes/sso');
 
 const MIME = {
   '.html': 'text/html;charset=utf-8',
@@ -480,6 +481,25 @@ const server = http.createServer((req, res) => {
       ],
     });
     res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+  // ---- 单点登录端点（OIDC，无需令牌）----
+  if (req.pathname.startsWith('/api/auth/sso/')) {
+    if (req.method !== 'GET') {
+      sendJSON(res, 405, { ok: false, error: 'Method Not Allowed' });
+      return;
+    }
+    Promise.resolve(SSO.handleSso(req, res, url, {
+      authToken: authToken,
+      cookieSecureSuffix: cookieSecureSuffix,
+      ip: clientIp(req),
+      audit: AUDIT,
+      envAdminName: process.env.MT_USERNAME || 'admin',
+    })).catch(e => {
+      console.error('[ai-harbor] SSO 处理异常:', e);
+      if (!res.headersSent) sendJSON(res, 500, { ok: false, error: 'SSO 服务异常' });
+      else try { res.end(); } catch (_) { /* ignore */ }
+    });
     return;
   }
 

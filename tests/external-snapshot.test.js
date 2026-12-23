@@ -10,7 +10,10 @@ const path = require('node:path');
 const assert = require('node:assert');
 
 const repoRoot = path.join(__dirname, '..');
-const html = fs.readFileSync(path.join(repoRoot, 'tools', 'model-training.html'), 'utf8');
+const { readFrontend } = require('./frontend-source');
+const front = readFrontend();
+// 页面已拆分为 HTML + /tools/js/*.js：前端断言在「HTML + 脚本」合并文本上做
+const html = front.html + '\n' + front.js;
 const src = fs.readFileSync(path.join(repoRoot, 'routes', 'model-training.js'), 'utf8');
 
 let passed = 0, failed = 0;
