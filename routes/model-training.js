@@ -57,6 +57,7 @@ const SWEEP = require('./sweep');
 const DV = require('./dataset-versions');
 const DR = require('./dataset-review');
 const BENCH = require('./benchmarks');
+const ENGINES = require('./engine-adapters');
 
 const STORE_DIR = path.join(__dirname, '..', 'data', 'model-training');
 const SERVERS_FILE = path.join(STORE_DIR, 'servers.json');
@@ -1925,6 +1926,7 @@ async function tickSweeps() {
       if (sweep.status === 'cancelled') continue;
       let jobs = listJobs();
       let changed = SWEEP.syncWithJobs(sweep, jobs);
+      if (SWEEP.applyEarlyStop(sweep, jobs)) changed = true;
       if (sweep.status === 'completed' || sweep.status === 'paused') {
         if (changed) SWEEP.saveSweep(sweep, SWEEPS_DIR);
         continue;
@@ -2027,8 +2029,22 @@ async function submitTrainingJob(p) {
     const isRlcd = p.trainMethod === 'rlcd';
     const isQat = p.trainMethod === 'qat';
     const isDecision = ds.kind === 'decision';
-    // 决策/RLCD/QAT 走专用引擎（无需 LLaMA-Factory 语义校验），其余走 LF 校验
-    if (!isRlcd && !isDecision && !isQat) {
+    const engineId = ENGINES.normalizeEngineId(p.engine);
+    if (!engineId) {
+      return jobOut(400, { ok: false, error: '未知训练引擎：' + p.engine + '（支持 llamafactory / unsloth / axolotl）' });
+    }
+    if (isRlcd && engineId !== 'llamafactory') {
+      return jobOut(400, { ok: false, error: 'RLCD 训练仅支持 LLaMA-Factory 引擎' });
+    }
+    if (isQat && engineId !== 'llamafactory') {
+      return jobOut(400, { ok: false, error: 'QAT 训练仅支持 LLaMA-Factory 引擎' });
+    }
+    if (isDecision && engineId !== 'llamafactory') {
+      return jobOut(400, { ok: false, error: '决策模型（kev）训练仅支持 LLaMA-Factory 引擎' });
+    }
+    const isExtEngine = engineId !== 'llamafactory' && !isRlcd && !isQat && !isDecision;
+    // 决策/RLCD/QAT/外部引擎 走专用链路（无需 LLaMA-Factory 语义校验），其余走 LF 校验
+    if (!isRlcd && !isDecision && !isQat && !isExtEngine) {
       const lfErrs = [];
       if (!String(p.modelName || '').trim()) lfErrs.push('基座模型未选择');
       if (!String(p.template || '').trim()) lfErrs.push('对话模板未选择');
@@ -2134,6 +2150,13 @@ async function submitTrainingJob(p) {
         return jobOut(400, { ok: false, error: 'QAT 配置校验失败：\n· ' + qatErrs.join('\n· ') });
       }
     }
+    // 外部训练引擎（Unsloth / Axolotl）参数校验
+    if (isExtEngine) {
+      const extErrs = ENGINES.validateEngineConfig(engineId, Object.assign({}, p, { stage: p.stage || 'sft' }), ds);
+      if (extErrs.length) {
+        return jobOut(400, { ok: false, error: '训练引擎 ' + ENGINES.getEngine(engineId).label + ' 配置校验失败：\n· ' + extErrs.join('\n· ') });
+      }
+    }
 
     // 队列/优先级/超时/重试参数校验
     const qOptErr = validateQueueOpts(p);
@@ -2233,6 +2256,56 @@ async function submitTrainingJob(p) {
       // 历史缺陷：decision 数据集是 .jsonl，readJson 会解析失败触发损坏文件隔离，
       // 且续训重传分支会把 samples=[] 写成空数据集；JSONL 必须整份透传。
       const dsRawContent = fs.readFileSync(path.join(DATASETS_DIR, ds.fileName), 'utf8');
+
+      // ═══ 外部训练引擎分支（Unsloth / Axolotl）═══
+      // 生成脚本/YAML → 上传数据集与配置 → 与 LLaMA-Factory 相同的独立进程启动方式。
+      // 产物写入 saves/<jobId>（两个引擎都保存 adapter_model.safetensors，刷新逻辑可直接识别）。
+      if (isExtEngine) {
+        const adapter = ENGINES.getEngine(engineId);
+        await sshWriteFile(server, workdir + '/data/' + ds.fileName, dsRawContent);
+        const extCtx = { jobId: jobId, cfg: cfg, ds: ds, server: server };
+        const extFiles = ENGINES.buildEngineFiles(engineId, extCtx);
+        for (const f of extFiles) {
+          await sshWriteFile(server, workdir + '/' + f.rel, f.content);
+        }
+        const cmdDef = ENGINES.buildEngineCommand(engineId, extCtx);
+        const pyBin = resolvePyBin(server);
+        const exe = cmdDef.executable === 'python' ? pyBin : cmdDef.executable;
+        const engineCmdLine = shq(exe) + ' ' + cmdDef.args.map(shq).join(' ');
+        const engineEnv = lfEnvPrefix(server, cfg.gpuIds) + 'PYTHONUNBUFFERED=1 ';
+        let startCmd;
+        if (server.windowsShell) {
+          const innerExt = 'bash -c ' + shq(engineEnv + engineCmdLine + '; echo $? > logs/' + jobId + '.exit');
+          startCmd = await windowsDetachedStart(server, workdir, jobId, innerExt);
+        } else {
+          startCmd =
+            `cd ${wq(workdir)} && { nohup bash -c '${engineEnv}${engineCmdLine} > logs/${jobId}.log 2>&1; echo $? > logs/${jobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobId}.pid`;
+        }
+        await sshExec(server, startCmd, 30000);
+        const job = {
+          id: jobId,
+          name: p.name || (cfg.modelName + ' ' + (cfg.stage || 'sft') + ' [' + adapter.label + ']'),
+          serverId: server.id,
+          serverLabel: (server.username || '') + '@' + (server.host || ''),
+          datasetId: ds.id,
+          datasetName: ds.name,
+          datasetSha256: ds.sha256 || datasetContentHash(ds.fileName),
+          config: Object.assign({}, cfg, { engine: engineId }),
+          yaml: '# 训练引擎：' + adapter.label + '\n' + engineCmdLine + '\n\n' +
+            extFiles.map(function (f) { return '# ── ' + f.rel + ' ──\n' + f.content; }).join('\n'),
+          trainMode: 'engine',
+          engine: engineId,
+          evalConfig: p.evalConfig || null,
+          status: 'running',
+          createdBy: createdBy,
+          createdAt: Date.now(),
+          logLines: 0,
+          logTail: '',
+        };
+        attachQueueMeta(job, p, qOpts, existingQueued);
+        saveJob(job);
+        return jobOut(200, { ok: true, job });
+      }
 
       // ═══ RLCD 分支（decision 数据 + trainMethod=rlcd → GRPO + RLCR 奖励，基线 rlcd-lite）═══
       // 与 kev（纯监督 CE）的区别：RL 阶段训练决策准确率 + 概率校准（stated confidence）。
@@ -4554,6 +4627,32 @@ async function handleModelTrainingRequest(req, res) {
     }
   }
 
+  // ── 训练引擎适配器 SPI：引擎列表与可用性探测 ──
+  if (pathname === '/api/model-training/engines' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, defaultEngine: ENGINES.DEFAULT_ENGINE, engines: ENGINES.listEngines() });
+  }
+  if (pathname === '/api/model-training/engines/detect' && req.method === 'GET') {
+    const u = new URL(req.url, 'http://localhost');
+    const id = ENGINES.normalizeEngineId(u.searchParams.get('engine'));
+    if (!id) return sendJson(res, 400, { ok: false, error: '未知训练引擎：' + u.searchParams.get('engine') });
+    const serverId = u.searchParams.get('serverId') || '';
+    if (!serverId) return sendJson(res, 400, { ok: false, error: '缺少 serverId 参数' });
+    const srv = findServer(serverId);
+    if (!srv) return sendJson(res, 400, { ok: false, error: missingServerError(serverId) });
+    try {
+      const cmd = ENGINES.buildDetectCommand(id, resolvePyBin(srv), shq);
+      const r = await sshExec(srv, cmd, 30000);
+      const out = String((r.stdout || '') + '\n' + (r.stderr || '')).trim();
+      return sendJson(res, 200, {
+        ok: true, engine: id, serverId: serverId,
+        available: /__ENGINE_OK__/.test(out),
+        output: out.slice(-1500),
+      });
+    } catch (e) {
+      return sendJson(res, 500, { ok: false, error: e.message });
+    }
+  }
+
   // ── 模型注册表：导出产物闭环（列表/详情/对话/文件/日志/删除/刷新）──
   if (pathname === '/api/model-training/models' && req.method === 'GET') {
     let models = MODEL_REGISTRY.listModels(MODELS_FILE);
@@ -4570,10 +4669,22 @@ async function handleModelTrainingRequest(req, res) {
         }
       } catch (e) { /* 单条对账失败不影响列表 */ }
     }
+    const ggufExporting = models.filter(function (m) { return m && m.gguf && m.gguf.status === 'exporting'; }).slice(0, 5);
+    for (const m of ggufExporting) {
+      const srv = findServer(m.serverId);
+      if (!srv) continue;
+      try {
+        const next = await MODEL_REGISTRY.refreshGguf({ model: m, io: buildModelIo(srv), modelsFile: MODELS_FILE });
+        if (next) {
+          const i = models.findIndex(function (x) { return x && x.id === m.id; });
+          if (i >= 0) models[i] = next;
+        }
+      } catch (e) { /* 单条对账失败不影响列表 */ }
+    }
     return sendJson(res, 200, { ok: true, models: models });
   }
 
-  const modelMatch = pathname.match(/^\/api\/model-training\/models\/([^\/]+)(?:\/(chat|files|log|refresh|download))?$/);
+  const modelMatch = pathname.match(/^\/api\/model-training\/models\/([^\/]+)(?:\/(chat|files|log|refresh|download|gguf|gguf-log))?$/);
   if (modelMatch) {
     const modelId = modelMatch[1];
     const mAction = modelMatch[2];
@@ -4587,12 +4698,35 @@ async function handleModelTrainingRequest(req, res) {
         if (cur.status === 'exporting' && mServer) {
           cur = await MODEL_REGISTRY.refreshModel({ model: cur, io: buildModelIo(mServer), modelsFile: MODELS_FILE });
         }
+        if (cur.gguf && cur.gguf.status === 'exporting' && mServer) {
+          cur = await MODEL_REGISTRY.refreshGguf({ model: cur, io: buildModelIo(mServer), modelsFile: MODELS_FILE });
+        }
         return sendJson(res, 200, { ok: true, model: cur });
       }
       if (mAction === 'refresh' && req.method === 'POST') {
         if (!mServer) return sendJson(res, 400, { ok: false, error: missingServerError(model.serverId) });
-        const cur = await MODEL_REGISTRY.refreshModel({ model: model, io: buildModelIo(mServer), modelsFile: MODELS_FILE });
+        let cur = await MODEL_REGISTRY.refreshModel({ model: model, io: buildModelIo(mServer), modelsFile: MODELS_FILE });
+        if (cur.gguf && cur.gguf.status === 'exporting') {
+          cur = await MODEL_REGISTRY.refreshGguf({ model: cur, io: buildModelIo(mServer), modelsFile: MODELS_FILE });
+        }
         return sendJson(res, 200, { ok: true, model: cur });
+      }
+      if (mAction === 'gguf' && req.method === 'POST') {
+        if (!mServer) return sendJson(res, 400, { ok: false, error: missingServerError(model.serverId) });
+        const body = await parseRequestBody(req);
+        const p = body.data || {};
+        const next = await MODEL_REGISTRY.startGgufExport({
+          model: model, io: buildModelIo(mServer), modelsFile: MODELS_FILE,
+          ggufType: p.ggufType, llamaDir: p.llamaDir,
+        });
+        return sendJson(res, 200, { ok: true, model: next });
+      }
+      if (mAction === 'gguf-log' && req.method === 'GET') {
+        if (!mServer) return sendJson(res, 400, { ok: false, error: missingServerError(model.serverId) });
+        const u = new URL(req.url, 'http://localhost');
+        const lines = parseInt(u.searchParams.get('lines'), 10) || 300;
+        const out = await MODEL_REGISTRY.readGgufLog({ model: model, io: buildModelIo(mServer), lines: lines });
+        return sendJson(res, 200, { ok: true, log: out.log, totalLines: out.totalLines });
       }
       if (mAction === 'chat' && req.method === 'POST') {
         if (!mServer) return sendJson(res, 400, { ok: false, error: missingServerError(model.serverId) });

@@ -269,6 +269,8 @@ function createSweep(input, dir) {
   const method = p.method === 'random' ? 'random' : 'grid';
   const maxRuns = Math.min(Math.max(Number(p.maxRuns) || 8, 1), MAX_RUNS);
   const seed = Number.isFinite(Number(p.seed)) ? Number(p.seed) : 42;
+  const es = normalizeEarlyStop(p.earlyStop);
+  if (es.error) return { error: es.error };
   const paramsList = expandRuns({ space: norm.space, method: method, maxRuns: maxRuns, seed: seed });
   if (!paramsList.length) return { error: '参数空间未展开出任何组合' };
 
@@ -284,6 +286,7 @@ function createSweep(input, dir) {
     space: norm.space,
     base: base,
     createdBy: String(p.createdBy || ''),
+    earlyStop: es.earlyStop || null,
     status: 'queued',
     runs: paramsList.map(function (params, i) {
       return { index: i, params: params, status: 'pending', jobId: null };
@@ -361,6 +364,96 @@ function bestRun(sweep, jobs) {
 
 const RUN_FROM_JOB = { running: 'running', completed: 'completed', failed: 'failed', stopped: 'stopped' };
 
+// ── 早停 / 剪枝（early stopping）─────────────────────────────────────────
+// 规则：每条完成的子任务取评估指标（job.evaluation.metrics），若优于历史最优
+// （超过 minDelta）则刷新最优；否则累计 noImprove。连续 patience 次无提升且还有
+// pending 组合时，把剩余组合标记为 cancelled，扫描置 completed 并记录 stoppedEarly。
+const EARLY_METRICS = {
+  accuracy: { direction: 'higher', get: function (m) { return m && m.accuracy; } },
+  exactMatch: { direction: 'higher', get: function (m) { return m && m.exactMatch; } },
+  macroF1: { direction: 'higher', get: function (m) { return m && m.macroF1; } },
+  weightedF1: { direction: 'higher', get: function (m) { return m && m.weightedF1; } },
+  tokenF1: { direction: 'higher', get: function (m) { return m && m.tokenF1; } },
+  rougeL: { direction: 'higher', get: function (m) { return m && m.rougeL; } },
+  judgePassRate: { direction: 'higher', get: function (m) { return m && m.judge && m.judge.passRate; } },
+  judgeMeanScore: { direction: 'higher', get: function (m) { return m && m.judge && m.judge.meanScore; } },
+};
+const EARLY_MAX_PATIENCE = 20;
+
+function normalizeEarlyStop(input) {
+  if (input == null || input === false) return { earlyStop: null };
+  const p = input === true ? {} : input;
+  if (typeof p !== 'object' || Array.isArray(p)) return { error: 'earlyStop 必须是对象或 true' };
+  const metric = String(p.metric || 'accuracy');
+  const def = EARLY_METRICS[metric];
+  if (!def) return { error: '不支持早停指标 ' + metric + '（可选：' + Object.keys(EARLY_METRICS).join(', ') + '）' };
+  const direction = p.direction === 'lower' ? 'lower' : (p.direction === 'higher' ? 'higher' : def.direction);
+  const patience = p.patience == null ? 2 : Number(p.patience);
+  if (!Number.isInteger(patience) || patience < 1 || patience > EARLY_MAX_PATIENCE) {
+    return { error: 'earlyStop.patience 必须是 1..' + EARLY_MAX_PATIENCE + ' 的整数' };
+  }
+  const minDelta = p.minDelta == null ? 0 : Number(p.minDelta);
+  if (!Number.isFinite(minDelta) || minDelta < 0 || minDelta > 1) return { error: 'earlyStop.minDelta 必须在 [0, 1] 之间' };
+  return { earlyStop: { metric: metric, direction: direction, patience: patience, minDelta: minDelta } };
+}
+
+function earlyMetricValue(job, metric) {
+  const def = EARLY_METRICS[metric];
+  if (!def) return null;
+  const m = job && job.evaluation && job.evaluation.metrics;
+  const v = def.get(m);
+  return Number.isFinite(v) ? v : null;
+}
+
+/**
+ * 把完成的子任务指标并入早停状态；满足条件时剪掉剩余 pending 组合。
+ * 幂等：每个 run 用 earlyEvaluated 标记，只会被计入一次。返回是否有改动。
+ */
+function applyEarlyStop(sweep, jobs) {
+  if (!sweep || !sweep.earlyStop) return false;
+  const rule = sweep.earlyStop;
+  if (!EARLY_METRICS[rule.metric]) return false;
+  const map = {};
+  (jobs || []).forEach(function (j) { if (j && j.id) map[j.id] = j; });
+  const runs = sweep.runs || [];
+  const state = sweep.earlyStopState || { best: null, bestIndex: null, bestJobId: null, noImprove: 0, evaluated: 0 };
+  let changed = false;
+  for (const r of runs) {
+    if (r.status !== 'completed' || !r.jobId || r.earlyEvaluated) continue;
+    const v = earlyMetricValue(map[r.jobId], rule.metric);
+    if (v == null) continue;
+    r.earlyEvaluated = true;
+    const better = state.best == null ||
+      (rule.direction === 'lower' ? v < state.best - rule.minDelta : v > state.best + rule.minDelta);
+    if (better) {
+      state.best = v; state.bestIndex = r.index; state.bestJobId = r.jobId; state.noImprove = 0;
+    } else {
+      state.noImprove = (state.noImprove || 0) + 1;
+    }
+    state.evaluated = (state.evaluated || 0) + 1;
+    changed = true;
+  }
+  const pending = runs.filter(function (r) { return r.status === 'pending'; });
+  if (!sweep.stoppedEarly && state.noImprove >= rule.patience && pending.length) {
+    pending.forEach(function (r) {
+      r.status = 'cancelled';
+      r.endedAt = Date.now();
+      r.error = '早停：' + rule.metric + ' 连续 ' + rule.patience + ' 次未提升（最优 ' + state.best + '），未执行即裁剪';
+    });
+    sweep.status = 'completed';
+    sweep.finishedAt = Date.now();
+    sweep.stoppedEarly = true;
+    sweep.earlyStoppedAt = Date.now();
+    sweep.earlyStopReason = 'no_improve';
+    changed = true;
+  }
+  if (changed || JSON.stringify(state) !== JSON.stringify(sweep.earlyStopState)) {
+    sweep.earlyStopState = state;
+    sweep.updatedAt = Date.now();
+  }
+  return changed;
+}
+
 function syncWithJobs(sweep, jobs) {
   if (!sweep) return false;
   const map = {};
@@ -425,8 +518,10 @@ function summarize(sweep, jobs) {
 
 module.exports = {
   DEFAULT_DIR, PARAMS, MAX_RUNS, MAX_RUNS_HARD, MAX_KEYS, MAX_VALUES,
+  EARLY_METRICS, EARLY_MAX_PATIENCE,
   parseSpaceText, normalizeSpace, expandRuns,
   createSweep, getSweep, listSweeps, saveSweep, deleteSweep, cancelSweep,
   pauseSweep, resumeSweep, bestRun,
+  normalizeEarlyStop, earlyMetricValue, applyEarlyStop,
   syncWithJobs, pickNextRun, summarize,
 };

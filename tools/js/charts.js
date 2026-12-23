@@ -1,16 +1,18 @@
 'use strict';
 // ── SSE 实时日志：任务日志页签与服务日志弹窗（支持时启用，失败自动降级为手动/轮询刷新）──
 var _jobStream = null;
+var _jobStreamFallback = null;
 var _svcLogStream = null;
 function stopJobStream() {
   if (_jobStream) { try { _jobStream.close(); } catch (e) {} _jobStream = null; }
+  if (_jobStreamFallback) { clearInterval(_jobStreamFallback); _jobStreamFallback = null; }
 }
 function stopSvcLogStream() {
   if (_svcLogStream) { try { _svcLogStream.close(); } catch (e) {} _svcLogStream = null; }
 }
 function startJobStream(id) {
   stopJobStream();
-  if (typeof EventSource === 'undefined') return;
+  if (typeof EventSource === 'undefined') { startJobStreamFallback(id); return; }
   var es = new EventSource('/api/model-training/jobs/' + encodeURIComponent(id) + '/stream');
   _jobStream = es;
   es.addEventListener('job', function (ev) {
@@ -44,8 +46,28 @@ function startJobStream(id) {
     }
   });
   es.onerror = function () {
-    if (es.readyState === 2) { stopJobStream(); }
+    // SSE 不可用（鉴权拒绝 / 代理不支持 / 服务端断开）时自动降级为轮询刷新
+    stopJobStream();
+    startJobStreamFallback(id);
   };
+}
+/** SSE 不可用时的自动降级：每 5 秒拉取日志 + 刷新任务状态，任务终态后自动停止 */
+function startJobStreamFallback(id) {
+  if (_jobStreamFallback) return;
+  var pager = $('logPager-' + id);
+  if (pager) pager.innerHTML = '<span>SSE 不可用，已自动切换为轮询刷新（每 5 秒）</span>';
+  _jobStreamFallback = setInterval(function () {
+    var box = $('fullLog-' + id);
+    if (!box || detailTab !== 'log') { stopJobStream(); return; }
+    loadFullLog(id);
+    api('/jobs/' + id).then(function (d) {
+      if (!d || !d.job) return;
+      var idx = state.jobs.findIndex(function (x) { return x.id === id; });
+      if (idx >= 0) state.jobs[idx] = Object.assign({}, state.jobs[idx], d.job);
+      var st = d.job.status;
+      if (st === 'completed' || st === 'failed' || st === 'stopped') stopJobStream();
+    }).catch(function () {});
+  }, 5000);
 }
 async function loadFullLog(id) {
   var box = $('fullLog-' + id);

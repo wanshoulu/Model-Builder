@@ -90,7 +90,7 @@ check('后端：missingServerError 返回可操作的中文说明', function () 
 });
 check('后端：任务 refresh 与模型 refresh 使用新的错误说明', function () {
   assert.ok(/if \(!server\) return sendJson\(res, 400, \{ ok: false, error: missingServerError\(job\.serverId\) \}\);[\s\S]{0,200}refreshJobStatus/.test(src));
-  assert.ok(/if \(!mServer\) return sendJson\(res, 400, \{ ok: false, error: missingServerError\(model\.serverId\) \}\);\n\s+const cur = await MODEL_REGISTRY\.refreshModel/.test(src));
+  assert.ok(/if \(!mServer\) return sendJson\(res, 400, \{ ok: false, error: missingServerError\(model\.serverId\) \}\);\n\s+(?:const|let) cur = await MODEL_REGISTRY\.refreshModel/.test(src));
 });
 check('后端：任务 refresh/stop/chat/export/log/resume/clone 已无 server config missing 硬编码', function () {
   const jobBlock = src.slice(src.indexOf("if (action === 'refresh'"), src.indexOf("if (action === 'clone'"));

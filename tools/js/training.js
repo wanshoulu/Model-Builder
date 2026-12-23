@@ -201,6 +201,7 @@ function collectConfig() {
   var stage = $('cfgStage').value;
   var ds = state.datasets.find(function (d) { return d.id === $('cfgDataset').value; });
   var cfg = {
+    engine: ($('cfgEngine') && $('cfgEngine').value) || 'llamafactory',
     stage: stage === 'rm' ? 'rm' : stage,
     finetuningType: state.selectedFt === 'qat' ? 'lora' : state.selectedFt,
     trainMethod: state.selectedFt === 'rlcd' ? 'rlcd' : (state.selectedFt === 'qat' ? 'qat' : undefined),
@@ -266,12 +267,19 @@ async function submitJob() {
   if (!state.selectedServerId) { toast('请先在"训练服务器"里选择服务器', 'err'); closeWizard(); switchView('server'); return; }
   if (!$('cfgDataset').value) { toast('请先创建并选择数据集', 'err'); closeWizard(); switchView('dataset'); return; }
   if (!$('cfgModel').value.trim()) { toast('请填写基座模型', 'err'); return; }
-  if (!$('cfgTemplate').value.trim()) { toast('请填写对话模板', 'err'); return; }
+  var engineSel = ($('cfgEngine') && $('cfgEngine').value) || 'llamafactory';
+  if (engineSel === 'llamafactory' && !$('cfgTemplate').value.trim()) { toast('请填写对话模板', 'err'); return; }
   var cfg = collectConfig();
   var ds = state.datasets.find(function (d) { return d.id === cfg.datasetId; });
   // 与预检共用同一判定：即使按钮禁用被绕过（控制台直接调用、旧缓存页面），也不允许提交不兼容组合
   var conflict = datasetTypeConflict(ds, cfg.stage, cfg.finetuningType);
   if (conflict) { toast(' ' + conflict + '（当前数据集：' + (ds ? ds.kind : '?') + '），提交已阻止', 'err'); return; }
+  if (engineSel === 'unsloth' && (cfg.stage !== 'sft' || !ds || ds.kind !== 'sft')) {
+    toast('Unsloth 引擎仅支持 sft 阶段 + sft 文本数据集', 'err'); return;
+  }
+  if (engineSel === 'axolotl' && ['sft', 'dpo', 'kto', 'orpo'].indexOf(cfg.stage) < 0) {
+    toast('Axolotl 引擎仅支持 SFT / DPO / KTO / ORPO 阶段', 'err'); return;
+  }
   var srvName = (function () { var s = state.servers.find(function (x) { return x.id === state.selectedServerId; }); return s ? (s.name || s.host) : '?'; })();
   var evalDsName = cfg.evalConfig
     ? ((state.datasets.find(function (d) { return d.id === cfg.evalConfig.evalDatasetId; }) || {}).name || cfg.evalConfig.evalDatasetId)
@@ -295,4 +303,14 @@ async function submitJob() {
     $('btnSubmit').disabled = false;
     $('btnSubmit').textContent = ' 提交训练任务';
   }
+}
+function onEngineChange() {
+  var hint = $('cfgEngineHint');
+  if (!hint) return;
+  var v = ($('cfgEngine') && $('cfgEngine').value) || 'llamafactory';
+  hint.textContent = v === 'unsloth'
+    ? 'Unsloth：仅 SFT + sft 文本数据集，生成自包含训练脚本（需服务器 python 环境已安装 unsloth/trl）'
+    : v === 'axolotl'
+      ? 'Axolotl：支持 SFT / DPO / KTO / ORPO，生成 axolotl YAML（需服务器 python 环境已安装 axolotl）'
+      : '默认引擎支持全部阶段与导出/评估；外部引擎生成对应框架的脚本/配置，产物同样保存到 saves/<任务>';
 }

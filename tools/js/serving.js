@@ -213,7 +213,11 @@ function openSvcLog(id) {
       }
       if (d.status === 'stopped' || d.status === 'failed') stopSvcLogStream();
     });
-    es.onerror = function () { if (es.readyState === 2) { stopSvcLogStream(); _svcLogTimer = setInterval(load, 5000); } };
+    es.onerror = function () {
+      // SSE 不可用（鉴权拒绝 / 代理不支持 / 服务端断开）时自动降级为轮询刷新
+      stopSvcLogStream();
+      if (!_svcLogTimer) _svcLogTimer = setInterval(load, 5000);
+    };
   } else {
     _svcLogTimer = setInterval(load, 5000);
   }

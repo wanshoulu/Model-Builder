@@ -588,7 +588,11 @@ const server = http.createServer((req, res) => {
 
   // 三个路由处理器都是 async：必须兜住 rejection（Node ≥15 默认
   // unhandledRejection 直接退出进程），统一转 500
-  const guard = h => Promise.resolve(h(req, res)).catch(e => {
+  const guard = h => Promise.resolve(h(req, res)).then(r => {
+    // 路由处理器用 `return false` 表示「不归本处理器管」；此前返回 false
+    // 后没有任何兜底响应，导致未匹配的 API 路径请求一直挂起。
+    if (r === false && !res.headersSent) sendJSON(res, 404, { ok: false, error: 'not found' });
+  }).catch(e => {
     console.error('[ai-harbor] 路由处理异常:', e);
     if (!res.headersSent) sendJSON(res, 500, { ok: false, error: '服务器内部错误: ' + (e && e.message || String(e)) });
     else try { res.end(); } catch (_) { /* 已发送响应则仅结束 */ }

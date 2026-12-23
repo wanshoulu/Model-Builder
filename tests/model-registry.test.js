@@ -393,6 +393,199 @@ function makeIo(opts) {
     assert.strictEqual(MR.getModel(modelsFile, m.id), null);
   });
 
+  console.log('\n=== 9. GGUF 转换 ===');
+  await check('normalizeGgufOptions：类型校验、量化标记与目录校验', async function () {
+    const def = MR.normalizeGgufOptions({});
+    assert.strictEqual(def.type, 'f16');
+    assert.strictEqual(def.quant, null);
+    const k = MR.normalizeGgufOptions({ ggufType: 'Q4_K_M', llamaDir: '/opt/llama.cpp' });
+    assert.strictEqual(k.type, 'q4_k_m');
+    assert.strictEqual(k.quant, 'Q4_K_M');
+    assert.strictEqual(k.outtype, 'f16');
+    assert.strictEqual(k.llamaDir, '/opt/llama.cpp');
+    const win = MR.normalizeGgufOptions({ type: 'q8_0', llamaDir: 'D:/llama.cpp' });
+    assert.strictEqual(win.quant, null);
+    assert.strictEqual(win.llamaDir, 'D:/llama.cpp');
+    assert.ok(MR.normalizeGgufOptions({ llamaDir: '~/llama.cpp' }).llamaDir === '~/llama.cpp');
+    assert.throws(function () { MR.normalizeGgufOptions({ ggufType: 'int4' }); }, function (e) { return e.statusCode === 400; });
+    assert.throws(function () { MR.normalizeGgufOptions({ llamaDir: 'relative/dir' }); }, function (e) { return e.statusCode === 400; });
+    assert.throws(function () { MR.normalizeGgufOptions({ llamaDir: '/opt/../etc' }); }, function (e) { return e.statusCode === 400; });
+    assert.throws(function () { MR.normalizeGgufOptions({ llamaDir: '/opt/llama\nrm -rf' }); }, function (e) { return e.statusCode === 400; });
+  });
+  await check('parseGgufProbe：无 llama.cpp / 有目录无量化器 / 两者齐全', async function () {
+    assert.strictEqual(MR.parseGgufProbe('__NO_LLAMA__'), null);
+    assert.strictEqual(MR.parseGgufProbe(''), null);
+    const a = MR.parseGgufProbe('__LLAMA_DIR__=/opt/llama.cpp\n__QUANTIZE__=');
+    assert.deepStrictEqual(a, { dir: '/opt/llama.cpp', quantize: '' });
+    const b = MR.parseGgufProbe('__LLAMA_DIR__=/opt/llama.cpp\r\n__QUANTIZE__=/opt/llama.cpp/build/bin/llama-quantize\r\n');
+    assert.deepStrictEqual(b, { dir: '/opt/llama.cpp', quantize: '/opt/llama.cpp/build/bin/llama-quantize' });
+  });
+  await check('ggufProbeCommand：显式目录优先，含 convert 与 quantize 探测', async function () {
+    const fake = makeIo();
+    const cmd = MR.ggufProbeCommand(fake.io, '/opt/llama.cpp');
+    assert.ok(cmd.indexOf("'/opt/llama.cpp'") >= 0);
+    assert.ok(cmd.indexOf('convert_hf_to_gguf.py') >= 0);
+    assert.ok(cmd.indexOf('llama-quantize') >= 0);
+    assert.ok(cmd.indexOf('build/bin/llama-quantize') >= 0);
+    const auto = MR.ggufProbeCommand(fake.io, '');
+    assert.ok(auto.indexOf('$LLAMA_CPP_DIR') >= 0);
+    assert.ok(auto.indexOf('$HOME/llama.cpp') >= 0);
+  });
+  await check('startGgufExport：未完成模型拒绝、缺 llama.cpp 拒绝、需量化但无量化器拒绝', async function () {
+    fs.rmSync(modelsFile, { force: true });
+    const m = MR.newModelRecord(fakeJob(), null);
+    m.status = 'exporting';
+    await assert.rejects(MR.startGgufExport({ model: m, io: makeIo().io, modelsFile: modelsFile }),
+      function (e) { return e.statusCode === 400 && /仅已完成的导出模型/.test(e.message); });
+    const done = MR.newModelRecord(fakeJob(), null);
+    done.status = 'completed';
+    MR.saveModel(modelsFile, done);
+    const noLlama = makeIo({ execFn: function () { return { code: 0, stdout: '__NO_LLAMA__\n', stderr: '' }; } });
+    await assert.rejects(MR.startGgufExport({ model: done, io: noLlama.io, modelsFile: modelsFile }),
+      function (e) { return e.statusCode === 400 && /未找到 llama\.cpp/.test(e.message); });
+    const noQuant = makeIo({ execFn: function () { return { code: 0, stdout: '__LLAMA_DIR__=/opt/llama.cpp\n__QUANTIZE__=\n', stderr: '' }; } });
+    await assert.rejects(MR.startGgufExport({ model: done, io: noQuant.io, modelsFile: modelsFile, ggufType: 'q4_k_m' }),
+      function (e) { return e.statusCode === 400 && /未找到 llama-quantize/.test(e.message); });
+  });
+  await check('startGgufExport（f16）：探测 → 登记 gguf → 启动 convert 进程，命令含 outtype 与输出文件', async function () {
+    fs.rmSync(modelsFile, { force: true });
+    const m = MR.newModelRecord(fakeJob(), null);
+    m.status = 'completed';
+    MR.saveModel(modelsFile, m);
+    const fake = makeIo({ execFn: function (cmd) {
+      if (cmd.indexOf('convert_hf_to_gguf.py') >= 0) {
+        return { code: 0, stdout: '__LLAMA_DIR__=/opt/llama.cpp\n__QUANTIZE__=\n', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    } });
+    const next = await MR.startGgufExport({ model: MR.getModel(modelsFile, m.id), io: fake.io, modelsFile: modelsFile, ggufType: 'f16', llamaDir: '/opt/llama.cpp' });
+    assert.strictEqual(next.gguf.status, 'exporting');
+    assert.strictEqual(next.gguf.type, 'f16');
+    assert.strictEqual(next.gguf.label, 'F16');
+    assert.strictEqual(next.gguf.file, 'gguf/job-abc123-f16.gguf');
+    assert.strictEqual(next.gguf.runId, m.id + '-gguf');
+    assert.strictEqual(MR.getModel(modelsFile, m.id).gguf.status, 'exporting');
+    assert.strictEqual(fake.calls.start.length, 1);
+    assert.strictEqual(fake.calls.start[0].runId, m.id + '-gguf');
+    const cmdLine = fake.calls.start[0].cmdLine;
+    assert.ok(cmdLine.indexOf('/opt/llama.cpp/convert_hf_to_gguf.py') >= 0);
+    assert.ok(cmdLine.indexOf('--outtype f16') >= 0);
+    assert.ok(cmdLine.indexOf('job-abc123-f16.gguf') >= 0);
+    assert.ok(cmdLine.indexOf('mkdir -p') >= 0);
+    // 转换中重复请求 → 409
+    await assert.rejects(MR.startGgufExport({ model: MR.getModel(modelsFile, m.id), io: fake.io, modelsFile: modelsFile, ggufType: 'f16', llamaDir: '/opt/llama.cpp' }),
+      function (e) { return e.statusCode === 409; });
+  });
+  await check('startGgufExport（q4_k_m）：先转 f16 临时文件再 llama-quantize Q4_K_M 并删除临时文件', async function () {
+    fs.rmSync(modelsFile, { force: true });
+    const m = MR.newModelRecord(fakeJob(), null);
+    m.status = 'completed';
+    MR.saveModel(modelsFile, m);
+    const fake = makeIo({ execFn: function (cmd) {
+      if (cmd.indexOf('convert_hf_to_gguf.py') >= 0) {
+        return { code: 0, stdout: '__LLAMA_DIR__=/opt/llama.cpp\n__QUANTIZE__=/opt/llama.cpp/llama-quantize\n', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    } });
+    const next = await MR.startGgufExport({ model: MR.getModel(modelsFile, m.id), io: fake.io, modelsFile: modelsFile, ggufType: 'q4_k_m' });
+    assert.strictEqual(next.gguf.quantized, true);
+    assert.strictEqual(next.gguf.label, 'Q4_K_M');
+    const cmdLine = fake.calls.start[0].cmdLine;
+    assert.ok(cmdLine.indexOf('--outtype f16') >= 0);
+    assert.ok(cmdLine.indexOf('job-abc123-q4_k_m.tmp-f16.gguf') >= 0);
+    assert.ok(cmdLine.indexOf("/opt/llama.cpp/llama-quantize") >= 0);
+    assert.ok(cmdLine.indexOf('job-abc123-q4_k_m.gguf') >= 0);
+    assert.ok(cmdLine.indexOf('Q4_K_M') >= 0);
+    assert.ok(cmdLine.indexOf('rm -f') >= 0);
+  });
+  await check('startGgufExport：启动失败标记 failed 并抛 500', async function () {
+    fs.rmSync(modelsFile, { force: true });
+    const m = MR.newModelRecord(fakeJob(), null);
+    m.status = 'completed';
+    MR.saveModel(modelsFile, m);
+    const fake = makeIo({ startFail: true, execFn: function (cmd) {
+      if (cmd.indexOf('convert_hf_to_gguf.py') >= 0) {
+        return { code: 0, stdout: '__LLAMA_DIR__=/opt/llama.cpp\n__QUANTIZE__=\n', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    } });
+    await assert.rejects(MR.startGgufExport({ model: MR.getModel(modelsFile, m.id), io: fake.io, modelsFile: modelsFile, ggufType: 'f16' }),
+      function (e) { return e.statusCode === 500 && /启动 GGUF 转换失败/.test(e.message); });
+    const cur = MR.getModel(modelsFile, m.id);
+    assert.strictEqual(cur.gguf.status, 'failed');
+    assert.ok(cur.gguf.error.indexOf('启动 GGUF 转换失败') >= 0);
+  });
+  await check('refreshGguf：RUNNING / 退出 0+文件 / 退出非 0 / DEAD / NORECORD / 无执行环境', async function () {
+    fs.rmSync(modelsFile, { force: true });
+    const base = MR.newModelRecord(fakeJob(), null);
+    base.status = 'completed';
+    base.gguf = { type: 'f16', label: 'F16', status: 'exporting', runId: base.id + '-gguf', file: 'gguf/job-abc123-f16.gguf', startedAt: Date.now(), sizeBytes: 0, exitCode: null, error: '' };
+    MR.saveModel(modelsFile, base);
+    function ioWith(stdout) { return makeIo({ execFn: function () { return { code: 0, stdout: stdout, stderr: '' }; } }); }
+    let cur = await MR.refreshGguf({ model: base, io: ioWith('RUNNING 123\nEXITCODE=NONE\nGGUF_MISSING\n').io, modelsFile: modelsFile });
+    assert.strictEqual(cur.gguf.status, 'exporting');
+    cur = await MR.refreshGguf({ model: base, io: ioWith('DEAD 123\nEXITCODE=0\nGGUF_EXISTS\n__SIZE__=2048\n').io, modelsFile: modelsFile });
+    assert.strictEqual(cur.gguf.status, 'completed');
+    assert.strictEqual(cur.gguf.sizeBytes, 2048);
+    assert.strictEqual(cur.gguf.exitCode, 0);
+    assert.ok(cur.gguf.finishedAt > 0);
+    const bad = Object.assign({}, base, { gguf: Object.assign({}, base.gguf, { status: 'exporting', sizeBytes: 0, exitCode: null, finishedAt: null, error: '' }) });
+    cur = await MR.refreshGguf({ model: bad, io: ioWith('DEAD 1\nEXITCODE=137\nGGUF_MISSING\n__TAIL_BEGIN__\nKilled\n__TAIL_END__').io, modelsFile: modelsFile });
+    assert.strictEqual(cur.gguf.status, 'failed');
+    assert.ok(cur.gguf.error.indexOf('137') >= 0);
+    assert.ok(cur.gguf.error.indexOf('Killed') >= 0);
+    cur = await MR.refreshGguf({ model: bad, io: ioWith('DEAD 1\nEXITCODE=NONE\nGGUF_MISSING\n').io, modelsFile: modelsFile });
+    assert.strictEqual(cur.gguf.status, 'failed');
+    const fresh = Object.assign({}, base, { gguf: Object.assign({}, base.gguf, { status: 'exporting', startedAt: Date.now() }) });
+    cur = await MR.refreshGguf({ model: fresh, io: ioWith('NORECORD\nEXITCODE=NONE\nGGUF_MISSING\n').io, modelsFile: modelsFile });
+    assert.strictEqual(cur.gguf.status, 'exporting');
+    const noGguf = MR.newModelRecord(fakeJob(), null);
+    assert.strictEqual(await MR.refreshGguf({ model: noGguf, io: null, modelsFile: modelsFile }), noGguf);
+    const throwing = makeIo({ execFn: function () { throw new Error('down'); } });
+    assert.strictEqual(await MR.refreshGguf({ model: fresh, io: throwing.io, modelsFile: modelsFile }), fresh);
+  });
+  await check('readGgufLog：无 gguf 返回 404，有日志时解析行数与内容', async function () {
+    const noGguf = MR.newModelRecord(fakeJob(), null);
+    await assert.rejects(MR.readGgufLog({ model: noGguf, io: makeIo().io }), function (e) { return e.statusCode === 404; });
+    const m = MR.newModelRecord(fakeJob(), null);
+    m.gguf = { type: 'q4_k_m', label: 'Q4_K_M', status: 'failed', runId: m.id + '-gguf' };
+    const fake = makeIo({ execFn: function () { return { code: 0, stdout: '7\nerr-line', stderr: '' }; } });
+    const out = await MR.readGgufLog({ model: m, io: fake.io, lines: 50 });
+    assert.strictEqual(out.totalLines, 7);
+    assert.strictEqual(out.log, 'err-line');
+    assert.ok(fake.calls.exec[0].cmd.indexOf(m.id + '-gguf') >= 0);
+  });
+  await check('删除带 GGUF 的模型：会停止 GGUF 进程并清理其日志/pid', async function () {
+    fs.rmSync(modelsFile, { force: true });
+    const m = MR.newModelRecord(fakeJob(), null);
+    m.status = 'completed';
+    m.gguf = { type: 'f16', label: 'F16', status: 'exporting', runId: m.id + '-gguf' };
+    MR.saveModel(modelsFile, m);
+    const fake = makeIo();
+    const out = await MR.deleteModel({ model: MR.getModel(modelsFile, m.id), io: fake.io, modelsFile: modelsFile });
+    assert.strictEqual(out.ok, true);
+    assert.deepStrictEqual(fake.calls.stop, [m.id + '-gguf']);
+    assert.ok(fake.calls.exec[0].cmd.indexOf(m.id + '-gguf.log') >= 0);
+    assert.ok(fake.calls.exec[0].cmd.indexOf(m.id + '-gguf.pid') >= 0);
+  });
+  await check('路由与前端接线：gguf/gguf-log 路由、ggufModal、openGgufModal、轮询含 gguf', async function () {
+    const repoRoot = path.join(__dirname, '..');
+    const routes = fs.readFileSync(path.join(repoRoot, 'routes', 'model-training.js'), 'utf8');
+    assert.ok(routes.indexOf("mAction === 'gguf'") >= 0);
+    assert.ok(routes.indexOf("mAction === 'gguf-log'") >= 0);
+    assert.ok(routes.indexOf('startGgufExport') >= 0);
+    assert.ok(routes.indexOf('refreshGguf') >= 0);
+    const html = fs.readFileSync(path.join(repoRoot, 'tools', 'model-training.html'), 'utf8');
+    assert.ok(html.indexOf('id="ggufModal"') >= 0);
+    assert.ok(html.indexOf('id="ggufType"') >= 0);
+    assert.ok(html.indexOf('id="ggufLlamaDir"') >= 0);
+    const js = fs.readFileSync(path.join(repoRoot, 'tools', 'js', 'models.js'), 'utf8');
+    assert.ok(js.indexOf('function openGgufModal') >= 0);
+    assert.ok(js.indexOf('function ggufConvertConfirm') >= 0);
+    assert.ok(js.indexOf("'/gguf'") >= 0);
+    assert.ok(js.indexOf('m.gguf.status === \'exporting\'') >= 0);
+  });
+
   cleanup();
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   if (failed) process.exit(1);

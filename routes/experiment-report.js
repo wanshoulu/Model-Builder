@@ -30,6 +30,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const S = require('./experiment-stats');
+const EVAL_M = require('./eval-metrics');
 const AI = require('./experiment-report-ai');
 const STORE = require('./json-store');
 
@@ -350,6 +351,53 @@ function fmtGroupLabel(groupBy, key) {
 
 const PALETTE = ['#2060cc', '#c0392b', '#0e9f6e', '#8040cc', '#d97706', '#0e7490', '#be185d', '#4d7c0f'];
 
+/** 跨 run 汇总 LLM 评审（LLM-as-judge）结果：按裁判模型/评分标准分组 + 合并 Wilson 区间 */
+function buildJudgeSummary(runs) {
+  const perRun = [];
+  (runs || []).forEach(function (r) {
+    const j = r && r.evaluation && r.evaluation.judge;
+    if (!j || j.status !== 'succeeded' || !j.judged) return;
+    const judged = Number(j.judged) || 0;
+    const passed = Math.round(Math.max(0, Math.min(1, Number(j.passRate) || 0)) * judged);
+    perRun.push({
+      runId: r.id, name: r.name,
+      model: j.model || '', backend: j.backend || '', rubric: j.rubric || '',
+      judged: judged, passed: passed, passRate: j.passRate == null ? null : j.passRate,
+      meanScore: j.meanScore == null ? null : j.meanScore,
+      ci95: EVAL_M.wilsonInterval(passed, judged),
+    });
+  });
+  function aggregate(list) {
+    let judged = 0, passed = 0, scoreSum = 0, scoreN = 0;
+    list.forEach(function (x) {
+      judged += x.judged; passed += x.passed;
+      if (x.meanScore != null) { scoreSum += x.meanScore * x.judged; scoreN += x.judged; }
+    });
+    return {
+      runs: list.length,
+      judged: judged, passed: passed,
+      passRate: judged ? passed / judged : null,
+      ci95: judged ? EVAL_M.wilsonInterval(passed, judged) : { low: null, high: null },
+      meanScore: scoreN ? scoreSum / scoreN : null,
+    };
+  }
+  const map = {};
+  perRun.forEach(function (x) {
+    const k = (x.model || x.backend || '—') + '\u0000' + (x.rubric || '');
+    if (!map[k]) map[k] = { model: x.model, backend: x.backend, rubric: x.rubric, rows: [] };
+    map[k].rows.push(x);
+  });
+  const groups = Object.keys(map).map(function (k) {
+    const g = map[k];
+    return Object.assign({ model: g.model, backend: g.backend, rubric: g.rubric, runNames: g.rows.map(function (x) { return x.name; }) }, aggregate(g.rows));
+  });
+  return {
+    pooled: perRun.length ? aggregate(perRun) : null,
+    groups: groups,
+    runs: perRun,
+  };
+}
+
 function analyze(body) {
   const allRuns = listRuns();
   const wanted = Array.isArray(body.runIds) ? body.runIds : [];
@@ -491,6 +539,8 @@ function analyze(body) {
       ab.push({
         metric: name, runA: ra.id, runB: rb.id, labelA: ra.name, labelB: rb.name,
         mode: mode, nA: r1.length, nB: r2.length, meanA: mA, meanB: mB,
+        descA: S.describe(r1.map(function (m) { return m.value; })),
+        descB: S.describe(r2.map(function (m) { return m.value; })),
         diff: mA != null && mB != null ? mA - mB : null,
         pct: mA != null && mB ? (mA - mB) / mB * 100 : null,
         result: res, alphaCorrected: corr.alphaCorrected, significant: corr.significant,
@@ -672,6 +722,7 @@ function analyze(body) {
     }),
     catalog: catalog, groups: groups.map(function (g) { return { key: g.key, label: g.label, color: g.color, runIds: g.runIds }; }),
     stats: stats, tests: tests, ab: ab, histogram: histogram,
+    judgeSummary: buildJudgeSummary(runs),
     curves: curves, aggregates: aggregates,
     radar: radar, parallel: parallel, tableRows: tableRows,
     warnings: warnings,
@@ -1133,4 +1184,4 @@ async function handleExperimentReportRequest(req, res) {
   }
 }
 
-module.exports = { handleExperimentReportRequest, analyze, parseImport, exportData, AI, reportFile };
+module.exports = { handleExperimentReportRequest, analyze, parseImport, exportData, AI, reportFile, buildJudgeSummary };

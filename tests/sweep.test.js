@@ -246,6 +246,120 @@ function request(port, method, p, opts) {
     assert.ok(gb && gb.metric === 'exactMatch' && gb.value === 0.72);
   });
 
+  await check('normalizeEarlyStop：默认值、校验与方向覆盖', async function () {
+    assert.strictEqual(SWEEP.normalizeEarlyStop(null).earlyStop, null);
+    assert.strictEqual(SWEEP.normalizeEarlyStop(false).earlyStop, null);
+    const def = SWEEP.normalizeEarlyStop(true).earlyStop;
+    assert.deepStrictEqual(def, { metric: 'accuracy', direction: 'higher', patience: 2, minDelta: 0 });
+    const lower = SWEEP.normalizeEarlyStop({ metric: 'accuracy', direction: 'lower', patience: 3, minDelta: 0.05 }).earlyStop;
+    assert.strictEqual(lower.direction, 'lower');
+    assert.strictEqual(lower.patience, 3);
+    assert.strictEqual(lower.minDelta, 0.05);
+    assert.ok(SWEEP.normalizeEarlyStop({ metric: 'nope' }).error);
+    assert.ok(SWEEP.normalizeEarlyStop({ patience: 0 }).error);
+    assert.ok(SWEEP.normalizeEarlyStop({ patience: 21 }).error);
+    assert.ok(SWEEP.normalizeEarlyStop({ patience: 1.5 }).error);
+    assert.ok(SWEEP.normalizeEarlyStop({ minDelta: -0.1 }).error);
+    assert.ok(SWEEP.normalizeEarlyStop({ minDelta: 2 }).error);
+    assert.ok(SWEEP.normalizeEarlyStop('yes').error);
+  });
+  await check('createSweep 保存 earlyStop 配置并拒绝非法 earlyStop', async function () {
+    const bad = SWEEP.createSweep({ name: 'bad-es', serverId: 's', datasetId: 'd', modelName: 'm', template: 'qwen', space: 'loraRank=8', earlyStop: { metric: 'nope' } }, moduleDir);
+    assert.ok(bad.error);
+    const ok = SWEEP.createSweep({ name: 'es', serverId: 's', datasetId: 'd', modelName: 'm', template: 'qwen', space: 'loraRank=8,16,32,64', earlyStop: { metric: 'accuracy', patience: 2, minDelta: 0.01 } }, moduleDir);
+    assert.ok(!ok.error, ok.error);
+    assert.strictEqual(ok.sweep.earlyStop.metric, 'accuracy');
+    assert.strictEqual(ok.sweep.earlyStop.patience, 2);
+    assert.strictEqual(SWEEP.getSweep(ok.sweep.id, moduleDir).earlyStop.minDelta, 0.01, 'earlyStop 应随 sweep 落盘');
+    const none = SWEEP.createSweep({ name: 'es2', serverId: 's', datasetId: 'd', modelName: 'm', template: 'qwen', space: 'loraRank=8' }, moduleDir);
+    assert.strictEqual(none.sweep.earlyStop, null);
+  });
+  await check('applyEarlyStop：连续 patience 次无提升即取消剩余 pending 并标记 stoppedEarly', async function () {
+    const r = SWEEP.createSweep({ name: 'es-run', serverId: 's', datasetId: 'd', modelName: 'm', template: 'qwen', space: 'loraRank=8,16,32,64', earlyStop: { metric: 'accuracy', patience: 2, minDelta: 0.01 } }, moduleDir);
+    const s = r.sweep;
+    s.runs.forEach(function (run, i) { run.jobId = 'job-es' + i; });
+    function jobsFor(vals) {
+      return vals.map(function (v, i) { return { id: 'job-es' + i, evaluation: { metrics: { accuracy: v } } }; });
+    }
+    // run0 完成：0.80 → 新最优，不触发
+    s.runs[0].status = 'completed';
+    assert.strictEqual(SWEEP.applyEarlyStop(s, jobsFor([0.80])), true);
+    assert.strictEqual(s.status, 'queued');
+    assert.strictEqual(s.earlyStopState.best, 0.80);
+    assert.strictEqual(s.earlyStopState.bestIndex, 0);
+    assert.strictEqual(s.earlyStopState.noImprove, 0);
+    assert.strictEqual(s.earlyStopState.evaluated, 1);
+    // 幂等：同样输入再次 apply 不重复计入
+    assert.strictEqual(SWEEP.applyEarlyStop(s, jobsFor([0.80])), false);
+    assert.strictEqual(s.earlyStopState.evaluated, 1);
+    // run1 完成：0.805 未超过 0.80+0.01 → noImprove=1，未触发
+    s.runs[1].status = 'completed';
+    SWEEP.applyEarlyStop(s, jobsFor([0.80, 0.805]));
+    assert.strictEqual(s.earlyStopState.noImprove, 1);
+    assert.strictEqual(s.stoppedEarly, undefined);
+    assert.ok(s.runs.filter(function (x) { return x.status === 'pending'; }).length >= 1, '仍有 pending，尚未早停');
+    // run2 完成：0.79 → noImprove=2 达到 patience → 早停
+    s.runs[2].status = 'completed';
+    assert.strictEqual(SWEEP.applyEarlyStop(s, jobsFor([0.80, 0.805, 0.79])), true);
+    assert.strictEqual(s.stoppedEarly, true);
+    assert.strictEqual(s.status, 'completed');
+    assert.strictEqual(s.earlyStopReason, 'no_improve');
+    assert.strictEqual(s.earlyStopState.noImprove, 2);
+    assert.strictEqual(s.earlyStopState.best, 0.80);
+    assert.strictEqual(s.runs[3].status, 'cancelled', '剩余 pending 应被裁剪');
+    assert.ok(s.runs[3].error.indexOf('早停') >= 0);
+    assert.strictEqual(SWEEP.pickNextRun(s), null, '早停后不再启动新组合');
+    // 已早停再 apply 不改变状态
+    assert.strictEqual(SWEEP.applyEarlyStop(s, jobsFor([0.80, 0.805, 0.79, 0.9])), false);
+  });
+  await check('applyEarlyStop：指标提升会重置 noImprove，未达 patience 不早停', async function () {
+    const r = SWEEP.createSweep({ name: 'es-improve', serverId: 's', datasetId: 'd', modelName: 'm', template: 'qwen', space: 'loraRank=8,16,32,64', earlyStop: { metric: 'accuracy', patience: 2, minDelta: 0.01 } }, moduleDir);
+    const s = r.sweep;
+    s.runs.forEach(function (run, i) { run.jobId = 'job-esi' + i; });
+    function jobsFor(vals) {
+      return vals.map(function (v, i) { return { id: 'job-esi' + i, evaluation: { metrics: { accuracy: v } } }; });
+    }
+    s.runs[0].status = 'completed'; SWEEP.applyEarlyStop(s, jobsFor([0.70]));
+    s.runs[1].status = 'completed'; SWEEP.applyEarlyStop(s, jobsFor([0.70, 0.75]));
+    assert.strictEqual(s.earlyStopState.best, 0.75);
+    assert.strictEqual(s.earlyStopState.bestIndex, 1);
+    assert.strictEqual(s.earlyStopState.noImprove, 0, '提升应重置 noImprove');
+    s.runs[2].status = 'completed'; SWEEP.applyEarlyStop(s, jobsFor([0.70, 0.75, 0.751]));
+    assert.strictEqual(s.earlyStopState.noImprove, 1, '0.751 未超过 0.75+0.01');
+    assert.strictEqual(s.stoppedEarly, undefined, '未达 patience 不应早停');
+    assert.ok(SWEEP.pickNextRun(s) && SWEEP.pickNextRun(s).index === 3);
+  });
+  await check('applyEarlyStop：lower 方向、缺失指标跳过、无 earlyStop 规则返回 false', async function () {
+    const r = SWEEP.createSweep({ name: 'es-low', serverId: 's', datasetId: 'd', modelName: 'm', template: 'qwen', space: 'loraRank=8,16,32,64', earlyStop: { metric: 'accuracy', direction: 'lower', patience: 2, minDelta: 0.05 } }, moduleDir);
+    const s = r.sweep;
+    s.runs.forEach(function (run, i) { run.jobId = 'job-esl' + i; });
+    function jobsFor(vals) { return vals.map(function (v, i) { return { id: 'job-esl' + i, evaluation: { metrics: { accuracy: v } } }; }); }
+    // 指标缺失的 completed run 不计入
+    s.runs[0].status = 'completed';
+    SWEEP.applyEarlyStop(s, [{ id: 'job-esl0', status: 'completed', evaluation: { metrics: {} } }]);
+    assert.strictEqual(s.earlyStopState.evaluated, 0, '缺失指标不应计入');
+    // 0.50 → best；0.48 未低于 0.45 → noImprove=1；0.46 仍未低于 0.45 → noImprove=2 → 早停
+    s.runs[0].status = 'completed'; SWEEP.applyEarlyStop(s, jobsFor([0.50]));
+    assert.strictEqual(s.earlyStopState.best, 0.50);
+    s.runs[1].status = 'completed'; SWEEP.applyEarlyStop(s, jobsFor([0.50, 0.48]));
+    assert.strictEqual(s.earlyStopState.noImprove, 1);
+    s.runs[2].status = 'completed'; SWEEP.applyEarlyStop(s, jobsFor([0.50, 0.48, 0.46]));
+    assert.strictEqual(s.stoppedEarly, true);
+    // 没有 earlyStop 规则
+    const plain = SWEEP.createSweep({ name: 'es-none', serverId: 's', datasetId: 'd', modelName: 'm', template: 'qwen', space: 'loraRank=8' }, moduleDir);
+    assert.strictEqual(SWEEP.applyEarlyStop(plain.sweep, []), false);
+    assert.strictEqual(SWEEP.applyEarlyStop(null, []), false);
+  });
+  await check('前端扫参弹窗含早停字段，models.js 提交 earlyStop 并显示早停徽标', async function () {
+    const html = fs.readFileSync(path.join(repoRoot, 'tools', 'model-training.html'), 'utf8');
+    const js = fs.readFileSync(path.join(repoRoot, 'tools', 'js', 'models.js'), 'utf8');
+    ['sweepEarly', 'sweepEarlyMetric', 'sweepEarlyDir', 'sweepEarlyPatience', 'sweepEarlyDelta'].forEach(function (id) {
+      assert.ok(html.indexOf('id="' + id + '"') >= 0, 'HTML 应含 #' + id);
+    });
+    assert.ok(js.indexOf('p.earlyStop =') >= 0, 'submitSweep 应带 earlyStop');
+    assert.ok(js.indexOf('s.stoppedEarly') >= 0, '列表应显示早停徽标');
+  });
+
   console.log('=== 3. 真实服务：鉴权、校验与本地扫参调度 ===');
   const port = 4100 + Math.floor(Math.random() * 300);
   const TOKEN = 'sweep-test-token-1234567890';

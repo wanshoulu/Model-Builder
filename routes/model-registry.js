@@ -122,6 +122,215 @@ function normalizeQuantization(opts) {
   return { bit: bit, dataset: dataset, nsamples: nsamples, maxlen: maxlen };
 }
 
+// ── GGUF 转换：llama.cpp 的 convert_hf_to_gguf.py（直接转换）+ llama-quantize（K 量化）──
+// f32/f16/bf16/q8_0 由转换脚本直接写出；其余类型先转 f16 临时文件，再用 llama-quantize 量化。
+const GGUF_TYPES = {
+  f32: { outtype: 'f32', quant: null, label: 'F32' },
+  f16: { outtype: 'f16', quant: null, label: 'F16' },
+  bf16: { outtype: 'bf16', quant: null, label: 'BF16' },
+  q8_0: { outtype: 'q8_0', quant: null, label: 'Q8_0' },
+  q4_0: { outtype: 'f16', quant: 'Q4_0', label: 'Q4_0' },
+  q4_k_m: { outtype: 'f16', quant: 'Q4_K_M', label: 'Q4_K_M' },
+  q5_k_m: { outtype: 'f16', quant: 'Q5_K_M', label: 'Q5_K_M' },
+  q6_k: { outtype: 'f16', quant: 'Q6_K', label: 'Q6_K' },
+};
+
+function normalizeGgufOptions(opts) {
+  const o = opts || {};
+  const raw = String(o.ggufType || o.type || 'f16').trim().toLowerCase();
+  const def = GGUF_TYPES[raw];
+  if (!def) throw httpError(400, 'GGUF 类型仅支持：' + Object.keys(GGUF_TYPES).join(' / '));
+  const llamaDir = String(o.llamaDir == null ? '' : o.llamaDir).trim().slice(0, 400);
+  if (llamaDir) {
+    if (llamaDir.indexOf('..') >= 0 || /[\r\n\0]/.test(llamaDir)) throw httpError(400, 'llama.cpp 目录非法');
+    if (!/^([A-Za-z]:[\\/]|\/|~\/)/.test(llamaDir)) throw httpError(400, 'llama.cpp 目录必须是绝对路径（或 ~/ 开头）');
+  }
+  return { type: raw, outtype: def.outtype, quant: def.quant, label: def.label, llamaDir: llamaDir };
+}
+
+function ggufRunIdOf(model) { return model.id + '-gguf'; }
+function ggufDirOf(jobId) { return exportDirOf(jobId) + '/gguf'; }
+function ggufFileRel(jobId, type) { return 'gguf/' + jobId + '-' + type + '.gguf'; }
+
+/** 探测 llama.cpp 目录与 llama-quantize 可执行文件（显式目录 > $LLAMA_CPP_DIR > 常见目录） */
+function ggufProbeCommand(io, llamaDir) {
+  const ld = llamaDir ? String(llamaDir).replace(/\\/g, '/') : '';
+  const cands = ld
+    ? [io.wq(ld)]
+    : ['"$LLAMA_CPP_DIR"', '"$HOME/llama.cpp"', '"/opt/llama.cpp"', '"/usr/local/llama.cpp"'];
+  return 'DIR=""; for c in ' + cands.join(' ') + '; do ' +
+    'if [ -n "$c" ] && [ -f "$c/convert_hf_to_gguf.py" ]; then DIR="$c"; break; fi; done; ' +
+    'if [ -z "$DIR" ]; then echo __NO_LLAMA__; else echo "__LLAMA_DIR__=$DIR"; ' +
+    'Q=""; for b in "$DIR/llama-quantize" "$DIR/build/bin/llama-quantize" "$DIR/llama-quantize.exe" "$DIR/build/bin/llama-quantize.exe"; do ' +
+    'if [ -f "$b" ]; then Q="$b"; break; fi; done; echo "__QUANTIZE__=$Q"; fi';
+}
+
+function parseGgufProbe(out) {
+  const s = String(out || '');
+  if (!s || s.indexOf('__NO_LLAMA__') >= 0) return null;
+  const d = s.match(/__LLAMA_DIR__=([^\r\n]*)/);
+  if (!d || !d[1].trim()) return null;
+  const q = s.match(/__QUANTIZE__=([^\r\n]*)/);
+  return { dir: d[1].trim(), quantize: q && q[1] ? q[1].trim() : '' };
+}
+
+function markGgufFailed(modelsFile, id, message, exitCode) {
+  const cur = getModel(modelsFile, id);
+  if (!cur) return null;
+  const patch = { status: 'failed', error: String(message || 'GGUF 转换失败').slice(0, 600), finishedAt: Date.now() };
+  if (exitCode !== undefined) patch.exitCode = exitCode;
+  const next = Object.assign({}, cur, { gguf: Object.assign({}, cur.gguf || {}, patch) });
+  saveModel(modelsFile, next);
+  return next;
+}
+
+/** 启动 GGUF 转换：探测 llama.cpp → 登记 gguf 状态 → 分离式启动转换进程 */
+async function startGgufExport(opts) {
+  const model = opts.model, io = opts.io, modelsFile = opts.modelsFile;
+  if (!model) throw httpError(404, '模型不存在');
+  if (!isSafeModelId(model.id) || !isSafeModelId(model.jobId)) throw httpError(400, '模型记录损坏');
+  if (model.status !== 'completed') throw httpError(400, '仅已完成的导出模型可以转换 GGUF（当前状态：' + (model.status || '未知') + '）');
+  if (!io) throw httpError(500, '导出执行环境未配置');
+  if (model.gguf && model.gguf.status === 'exporting') throw httpError(409, 'GGUF 转换正在进行中，请稍候');
+  const g = normalizeGgufOptions(opts);
+  let probe;
+  try {
+    probe = await io.exec('cd ' + io.wq(io.workdir) + ' && ' + ggufProbeCommand(io, g.llamaDir), 30000);
+  } catch (e) {
+    throw httpError(500, '探测 llama.cpp 目录失败：' + (e && e.message ? e.message : String(e)));
+  }
+  const found = parseGgufProbe((probe && probe.stdout) || '');
+  if (!found) {
+    throw httpError(400, '目标服务器未找到 llama.cpp（需要 convert_hf_to_gguf.py）。请在请求中填写 llama.cpp 目录，或在服务器设置环境变量 LLAMA_CPP_DIR');
+  }
+  if (g.quant && !found.quantize) {
+    throw httpError(400, '未找到 llama-quantize 可执行文件，无法生成 ' + g.label + '；可选 f32 / f16 / bf16 / q8_0 直接转换');
+  }
+  const runId = ggufRunIdOf(model);
+  const dirRel = ggufDirOf(model.jobId);
+  const outRel = ggufFileRel(model.jobId, g.type);
+  const tmpRel = 'gguf/' + model.jobId + '-' + g.type + '.tmp-f16.gguf';
+  const now = Date.now();
+  const next = Object.assign({}, model, {
+    gguf: {
+      type: g.type, label: g.label, quantized: !!g.quant,
+      status: 'exporting', error: '', exitCode: null,
+      runId: runId, file: outRel, dir: dirRel,
+      startedAt: now, finishedAt: null, sizeBytes: 0,
+    },
+  });
+  saveModel(modelsFile, next);
+  const dirAbs = io.wq(io.workdir + '/' + dirRel);
+  const outAbs = io.wq(io.workdir + '/' + exportDirOf(model.jobId) + '/' + outRel);
+  const tmpAbs = io.wq(io.workdir + '/' + exportDirOf(model.jobId) + '/' + tmpRel);
+  const src = io.wq(io.workdir + '/' + exportDirOf(model.jobId));
+  const convert = io.shq(found.dir + '/convert_hf_to_gguf.py');
+  let chain;
+  if (g.quant) {
+    chain = io.shq(io.pyBin) + ' ' + convert + ' ' + src + ' --outfile ' + tmpAbs + ' --outtype f16 && ' +
+      io.shq(found.quantize) + ' ' + tmpAbs + ' ' + outAbs + ' ' + g.quant + ' && rm -f ' + tmpAbs;
+  } else {
+    chain = io.shq(io.pyBin) + ' ' + convert + ' ' + src + ' --outfile ' + outAbs + ' --outtype ' + g.outtype;
+  }
+  const cmdLine = 'mkdir -p ' + dirAbs + ' && ' + (io.envPrefix || '') + chain;
+  try {
+    await io.exec('cd ' + io.wq(io.workdir) + ' && mkdir -p ' + dirAbs + ' logs run', 15000);
+    await io.startDetached(runId, cmdLine);
+    return next;
+  } catch (e) {
+    await markGgufFailed(modelsFile, model.id, '启动 GGUF 转换失败：' + (e && e.message ? e.message : String(e)));
+    throw httpError(500, '启动 GGUF 转换失败：' + (e && e.message ? e.message : String(e)));
+  }
+}
+
+/** 对账 GGUF 转换状态：pid / 退出码 / 产物文件与体积 / 日志尾行 */
+async function refreshGguf(opts) {
+  const model = opts.model, io = opts.io, modelsFile = opts.modelsFile;
+  if (!model) throw httpError(404, '模型不存在');
+  if (!model.gguf || model.gguf.status !== 'exporting') return model;
+  if (!isSafeModelId(model.id) || !isSafeModelId(model.jobId)) throw httpError(400, '模型记录损坏');
+  if (!io) return model;
+  const g = model.gguf;
+  const runId = g.runId || ggufRunIdOf(model);
+  const fileRel = g.file || ggufFileRel(model.jobId, g.type);
+  const fileAbsRel = exportDirOf(model.jobId) + '/' + fileRel;
+  const absPath = io.wq(io.workdir + '/' + fileAbsRel);
+  const probe =
+    'cd ' + io.wq(io.workdir) + ' && ' +
+    'if [ -f run/' + runId + '.pid ]; then PID=$(cat run/' + runId + '.pid); ' +
+    'if kill -0 $PID 2>/dev/null; then echo RUNNING $PID; else echo DEAD $PID; fi; else echo NORECORD; fi; ' +
+    'echo "EXITCODE=$(cat logs/' + runId + '.exit 2>/dev/null || echo NONE)"; ' +
+    'if [ -f ' + absPath + ' ]; then echo GGUF_EXISTS; ls -l ' + absPath + ' | awk \'{print "__SIZE__=" $5}\'; else echo GGUF_MISSING; fi; ' +
+    'echo __TAIL_BEGIN__; tail -c 2000 logs/' + runId + '.log 2>/dev/null; echo __TAIL_END__';
+  let out = '';
+  try {
+    const r = await io.exec(probe, 30000);
+    out = (r && r.stdout) || '';
+  } catch (e) {
+    return model;
+  }
+  const lines = out.split('\n');
+  const first = (lines[0] || '').trim();
+  const exitLine = lines.find(function (l) { return l.trim().indexOf('EXITCODE=') === 0; }) || '';
+  const exitRaw = exitLine.trim().replace('EXITCODE=', '').trim();
+  const exists = out.indexOf('GGUF_EXISTS') >= 0;
+  const szm = out.match(/__SIZE__=(\d+)/);
+  const tail = between(out, '__TAIL_BEGIN__', '__TAIL_END__').trim();
+  let status = g.status;
+  let error = g.error || '';
+  let exitCode = g.exitCode;
+  let sizeBytes = g.sizeBytes || 0;
+  if (first.indexOf('RUNNING') === 0) {
+    status = 'exporting';
+  } else if (exitRaw && exitRaw !== 'NONE') {
+    exitCode = parseInt(exitRaw, 10);
+    if (exitRaw === '0') {
+      if (exists) { status = 'completed'; error = ''; }
+      else { status = 'failed'; error = 'GGUF 转换进程已结束（退出码 0），但未生成文件 ' + fileAbsRel; }
+    } else {
+      status = 'failed';
+      const hint = lastMeaningfulLine(tail);
+      error = 'GGUF 转换失败（退出码 ' + exitRaw + '）' + (hint ? '：' + hint : '');
+    }
+  } else if (first.indexOf('DEAD') === 0) {
+    status = 'failed';
+    error = 'GGUF 转换进程已退出但未写出退出码（可能被强制终止）';
+  } else if (first === 'NORECORD') {
+    const recent = Date.now() - (g.startedAt || 0) < 60000;
+    if (!exists && !tail && !recent) {
+      status = 'failed';
+      error = 'GGUF 转换进程未启动或已丢失（无日志与退出码）';
+    }
+  }
+  if (szm) sizeBytes = parseInt(szm[1], 10) || sizeBytes;
+  const nextG = Object.assign({}, g, { status: status, error: error, exitCode: exitCode, sizeBytes: sizeBytes });
+  if (status === 'completed' && !g.finishedAt) nextG.finishedAt = Date.now();
+  if (status === 'failed' && !g.finishedAt) nextG.finishedAt = Date.now();
+  if (nextG.status === g.status && nextG.error === (g.error || '') && nextG.exitCode === g.exitCode &&
+      nextG.sizeBytes === (g.sizeBytes || 0) && nextG.finishedAt === g.finishedAt) {
+    return model;
+  }
+  const next = Object.assign({}, model, { gguf: nextG });
+  saveModel(modelsFile, next);
+  return next;
+}
+
+async function readGgufLog(opts) {
+  const model = opts.model, io = opts.io;
+  if (!model) throw httpError(404, '模型不存在');
+  if (!model.gguf) throw httpError(404, '该模型尚未执行 GGUF 转换');
+  if (!io) throw httpError(500, '导出执行环境未配置');
+  const runId = model.gguf.runId || ggufRunIdOf(model);
+  const lines = Math.max(1, Math.min(parseInt(opts.lines, 10) || 300, 2000));
+  const cmd = 'cd ' + io.wq(io.workdir) + ' && L=logs/' + runId + '.log; ' +
+    'if [ -f $L ]; then wc -l < $L; tail -n ' + lines + ' $L; else echo 0; echo "(GGUF 日志不存在)"; fi';
+  const r = await io.exec(cmd, 30000);
+  const out = (r && r.stdout) || '';
+  const nl = out.indexOf('\n');
+  const totalLines = parseInt((nl >= 0 ? out.slice(0, nl) : out).trim(), 10) || 0;
+  return { log: nl >= 0 ? out.slice(nl + 1) : '', totalLines: totalLines };
+}
+
 function provenanceOf(job) {
   const cfg = (job && job.config) || {};
   const ev = job && job.evaluation && job.evaluation.status === 'succeeded'
@@ -412,10 +621,17 @@ async function deleteModel(opts) {
   if (io) {
     try {
       if (model.status === 'exporting' && typeof io.stopDetached === 'function') await io.stopDetached(exportIdOf(model.jobId));
+      if (model.gguf && model.gguf.status === 'exporting' && typeof io.stopDetached === 'function') {
+        await io.stopDetached(model.gguf.runId || ggufRunIdOf(model));
+      }
     } catch (e) { warning = '停止导出进程失败：' + (e && e.message ? e.message : String(e)); }
     try {
       const wq = io.wq;
-      await io.exec('cd ' + wq(io.workdir) + ' && rm -rf ' + wq(exportDirOf(model.jobId)) + ' logs/' + exportIdOf(model.jobId) + '.log logs/' + exportIdOf(model.jobId) + '.exit', 30000);
+      const ggufRun = model.gguf ? (model.gguf.runId || ggufRunIdOf(model)) : '';
+      let cleanup = 'cd ' + wq(io.workdir) + ' && rm -rf ' + wq(exportDirOf(model.jobId)) +
+        ' logs/' + exportIdOf(model.jobId) + '.log logs/' + exportIdOf(model.jobId) + '.exit';
+      if (ggufRun) cleanup += ' logs/' + ggufRun + '.log logs/' + ggufRun + '.exit run/' + ggufRun + '.pid';
+      await io.exec(cleanup, 30000);
     } catch (e) { warning = (warning ? warning + '；' : '') + '远端导出文件清理失败：' + (e && e.message ? e.message : String(e)); }
   }
   STORE.updateJsonSync(modelsFile, [], function (cur) {
@@ -429,6 +645,9 @@ module.exports = {
   isSafeModelId,
   listModels, getModel, saveModel,
   exportIdOf, exportDirOf,
+  GGUF_TYPES, normalizeGgufOptions, ggufRunIdOf, ggufDirOf, ggufFileRel,
+  ggufProbeCommand, parseGgufProbe,
+  startGgufExport, refreshGguf, readGgufLog,
   validateExportableJob, buildExportYaml, normalizeQuantization, provenanceOf, newModelRecord,
   startExport, refreshModel, buildChatScript, chatWithModel,
   listModelFiles, readModelLog, deleteModel,

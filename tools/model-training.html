@@ -416,6 +416,25 @@
         </div>
       </section>
 
+      <!-- 02b LLM 评审判读 + A/B 分面图 -->
+      <section class="rep-section">
+        <div class="rep-section__head"><h3>LLM 评审判读与 A/B 分面</h3><div class="line"></div><span class="idx">02B / JUDGE</span></div>
+        <div class="rep-grid-2">
+          <div class="rep-figure">
+            <div class="rep-figure__head"><span class="rep-fig-no">FIG 6</span><h4>A/B 均值分面图</h4></div>
+            <p class="rep-figure__lead">按指标分面：A（蓝）与 B（红）均值，误差棒为均值 95% CI。</p>
+            <div class="chart-box" id="repAbChart"></div>
+            <div class="rep-cap" id="repAbCap"></div>
+          </div>
+          <div class="rep-card">
+            <div class="rep-card__body">
+              <p class="rep-figure__lead">跨运行合并 LLM-as-judge 评审结果：按裁判模型与评分标准分组，通过率附 Wilson 置信区间。</p>
+              <div id="repJudge"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- 03 训练动态：主图双栏宽 -->
       <section class="rep-section">
         <div class="rep-section__head"><h3>训练动态</h3><div class="line"></div><span class="idx">03 / TRAINING</span></div>
@@ -841,6 +860,15 @@
               <option value="chatml"></option><option value="default"></option>
             </datalist>
             <div class="hint" id="cfgTemplateHint">训练与推理必须使用同一模板</div>
+          </div>
+          <div class="field">
+            <label>训练引擎</label>
+            <select id="cfgEngine" onchange="onEngineChange()">
+              <option value="llamafactory">LLaMA-Factory（默认，全功能）</option>
+              <option value="unsloth">Unsloth（SFT LoRA/QLoRA，需 unsloth 环境）</option>
+              <option value="axolotl">Axolotl（SFT/DPO/KTO/ORPO，需 axolotl 环境）</option>
+            </select>
+            <div class="hint" id="cfgEngineHint">默认引擎支持全部阶段与导出/评估；外部引擎生成对应框架的脚本/配置，产物同样保存到 saves/&lt;任务&gt;</div>
           </div>
         </div>
       </div>
@@ -1383,6 +1411,34 @@
   </div>
 </div>
 
+<div class="modal-mask" id="ggufModal" role="dialog" aria-modal="true" aria-label="转换 GGUF 模型">
+  <div class="modal">
+    <h3>转换 GGUF <span style="font-size:12px;color:var(--text3);font-weight:400" id="ggufModelName"></span></h3>
+    <div class="field">
+      <label for="ggufType">GGUF 量化类型</label>
+      <select id="ggufType">
+        <option value="f16">f16（半精度，直接转换）</option>
+        <option value="f32">f32（单精度，直接转换）</option>
+        <option value="bf16">bf16（直接转换）</option>
+        <option value="q8_0">q8_0（8 位量化，直接转换）</option>
+        <option value="q4_k_m">q4_k_m（4 位 K 量化，需 llama-quantize）</option>
+        <option value="q5_k_m">q5_k_m（5 位 K 量化，需 llama-quantize）</option>
+        <option value="q6_k">q6_k（6 位 K 量化，需 llama-quantize）</option>
+        <option value="q4_0">q4_0（4 位量化，需 llama-quantize）</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="ggufLlamaDir">llama.cpp 目录（训练服务器上的绝对路径，留空则探测 LLAMA_CPP_DIR 或 ~/llama.cpp）</label>
+      <input id="ggufLlamaDir" type="text" placeholder="例如：/home/ubuntu/llama.cpp 或 D:/llama.cpp">
+    </div>
+    <div class="note">GGUF 转换在模型所在的训练服务器上执行：用 llama.cpp 的 convert_hf_to_gguf.py 把已合并的导出目录转换为 GGUF，K 量化类型会先转 f16 再调用 llama-quantize。产物位于模型导出目录的 gguf/ 子目录，并在模型卡片显示。</div>
+    <div class="actions" style="margin-top:12px">
+      <button class="btn btn-primary" id="btnGgufConfirm" onclick="ggufConvertConfirm()">开始转换</button>
+      <button class="btn btn-ghost" onclick="closeModal('ggufModal')">取消</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal-mask" id="svcModal" role="dialog" aria-modal="true" aria-label="新建推理服务">
   <div class="modal">
     <h3>新建推理服务</h3>
@@ -1579,6 +1635,28 @@
         <input id="sweepSeed" type="number" value="42" title="随机种子（仅 random 生效）" style="width:110px">
       </div>
       <div class="hint">右侧两个数字依次为：最多运行次数（1~24）与随机种子。</div>
+    </div>
+    <div class="field">
+      <label class="inline-check" style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="sweepEarly"> 早停 / 剪枝（连续若干次无提升即取消剩余参数组合）</label>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+        <select id="sweepEarlyMetric" style="flex:1;min-width:120px" title="早停指标（取子任务评估结果）">
+          <option value="accuracy">accuracy</option>
+          <option value="exactMatch">exactMatch</option>
+          <option value="macroF1">macroF1</option>
+          <option value="weightedF1">weightedF1</option>
+          <option value="tokenF1">tokenF1</option>
+          <option value="rougeL">rougeL</option>
+          <option value="judgePassRate">judgePassRate</option>
+          <option value="judgeMeanScore">judgeMeanScore</option>
+        </select>
+        <select id="sweepEarlyDir" style="width:110px" title="优化方向">
+          <option value="higher">越大越好</option>
+          <option value="lower">越小越好</option>
+        </select>
+        <input id="sweepEarlyPatience" type="number" min="1" max="20" value="2" title="连续多少次无提升后早停（1~20）" style="width:100px">
+        <input id="sweepEarlyDelta" type="number" min="0" max="1" step="0.001" value="0" title="最小提升幅度 minDelta" style="width:100px">
+      </div>
+      <div class="hint">需子任务带评估指标（自动评估或手动评估后）。右侧数字依次为：耐心次数（1~20）与最小提升幅度（0~1）。</div>
     </div>
     <div class="actions" style="margin-top:12px">
       <button class="btn btn-primary" id="btnSweepSubmit" onclick="submitSweep()"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg>创建并开始</button>

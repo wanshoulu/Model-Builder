@@ -42,7 +42,9 @@ function fmtBytes(n) {
   return n + ' B';
 }
 function syncModelsPolling() {
-  var need = state.currentView === 'models' && (state.models || []).some(function (m) { return m.status === 'exporting'; });
+  var need = state.currentView === 'models' && (state.models || []).some(function (m) {
+    return m.status === 'exporting' || (m.gguf && m.gguf.status === 'exporting');
+  });
   if (need && !state.modelsTimer) state.modelsTimer = setInterval(function () { loadModels(); }, 5000);
   if (!need && state.modelsTimer) { clearInterval(state.modelsTimer); state.modelsTimer = null; }
 }
@@ -113,7 +115,9 @@ function renderSweeps() {
       '<div class="s-icon">' + ic('settings') + '</div>' +
       '<div class="s-main">' +
         '<div class="s-title">' + esc(s.name || s.id) + ' <span class="s-status ' + st[0] + '">' + st[1] + '</span>' +
-          '<span class="kind-tag">' + (s.method === 'random' ? 'random · seed ' + esc(s.seed) : 'grid') + '</span></div>' +
+          '<span class="kind-tag">' + (s.method === 'random' ? 'random · seed ' + esc(s.seed) : 'grid') + '</span>' +
+          (s.stoppedEarly ? '<span class="kind-tag">早停</span>' : '') +
+          (s.earlyStop ? '<span class="kind-tag">' + esc(s.earlyStop.metric) + ' · 耐心 ' + esc(s.earlyStop.patience) + '</span>' : '') + '</div>' +
         '<div class="s-meta">' +
           '<span>' + ic('server') + esc((server && server.name) || s.serverId) + '</span>' +
           '<span>' + ic('package') + esc((ds && ds.name) || s.datasetId) + '</span>' +
@@ -151,6 +155,11 @@ function openSweepModal() {
   $('sweepSpace').value = '';
   $('sweepMaxRuns').value = 8;
   $('sweepSeed').value = 42;
+  if ($('sweepEarly')) $('sweepEarly').checked = false;
+  if ($('sweepEarlyMetric')) $('sweepEarlyMetric').value = 'accuracy';
+  if ($('sweepEarlyDir')) $('sweepEarlyDir').value = 'higher';
+  if ($('sweepEarlyPatience')) $('sweepEarlyPatience').value = 2;
+  if ($('sweepEarlyDelta')) $('sweepEarlyDelta').value = 0;
   openModal('sweepModal');
 }
 async function submitSweep() {
@@ -169,6 +178,14 @@ async function submitSweep() {
     seed: Number($('sweepSeed').value) || 42,
     space: spaceText,
   };
+  if ($('sweepEarly') && $('sweepEarly').checked) {
+    p.earlyStop = {
+      metric: $('sweepEarlyMetric').value,
+      direction: $('sweepEarlyDir').value,
+      patience: Number($('sweepEarlyPatience').value) || 2,
+      minDelta: Number($('sweepEarlyDelta').value) || 0,
+    };
+  }
   var btn = $('btnSweepSubmit');
   if (btn) btn.disabled = true;
   try {
@@ -238,6 +255,7 @@ function renderModels() {
     var prov = m.provenance || {};
     var ev = prov.evaluation;
     var msrvMissing = modelServerMissing(m);
+    var gguf = m.gguf || null;
     var meta = [
       '<span>' + ic('cpu') + esc(m.baseModel || '—') + '</span>',
       '<span>' + ic('server') + esc(m.serverLabel || '—') + '</span>',
@@ -245,7 +263,9 @@ function renderModels() {
       '<span>' + ic('package') + esc(m.datasetName || '—') + '</span>',
       '<span title="' + esc(m.quantization && m.quantization.dataset ? ('校准数据集：' + m.quantization.dataset + ' · 样本数 ' + m.quantization.nsamples) : '') + '">' + ic('settings') + esc(m.exportFormat === 'quantized-4' || m.exportFormat === 'quantized-8' ? ('量化导出 · ' + m.exportFormat.replace('quantized-', '') + '-bit') : '合并导出') + '</span>',
       '<span>' + ic('clock') + esc(m.createdAt ? new Date(m.createdAt).toLocaleString() : '—') + '</span>',
-      m.fileCount ? '<span>' + ic('folder') + esc(m.fileCount + ' 个文件 · ' + fmtBytes(m.sizeBytes)) + '</span>' : ''
+      m.fileCount ? '<span>' + ic('folder') + esc(m.fileCount + ' 个文件 · ' + fmtBytes(m.sizeBytes)) + '</span>' : '',
+      gguf ? '<span title="' + esc(gguf.status === 'failed' ? (gguf.error || 'GGUF 转换失败') : ('GGUF 文件：' + (gguf.file || ''))) + '">' + ic('settings') + esc('GGUF ' + (gguf.label || gguf.type || '') + ' · ' +
+        (gguf.status === 'completed' ? ('已完成 ' + fmtBytes(gguf.sizeBytes || 0)) : gguf.status === 'failed' ? '转换失败' : '转换中…')) + '</span>' : ''
     ].join('');
     var ops = '';
     if (msrvMissing) {
@@ -254,6 +274,8 @@ function renderModels() {
       ops += '<button class="btn btn-primary btn-sm" onclick="openModelChat(\'' + m.id + '\')">' + ic('message') + '测试对话</button>';
       ops += '<button class="btn btn-ghost btn-sm" onclick="openSvcModal(\'' + m.id + '\')">' + ic('play') + '部署服务</button>';
       ops += '<button class="btn btn-ghost btn-sm" onclick="openModelFiles(\'' + m.id + '\')">' + ic('file') + '文件清单</button>';
+      ops += '<button class="btn btn-ghost btn-sm" onclick="openGgufModal(\'' + m.id + '\')">' + ic('settings') + (gguf ? '重新转换 GGUF' : '转换 GGUF') + '</button>';
+      if (gguf) ops += '<button class="btn btn-ghost btn-sm" onclick="openGgufLog(\'' + m.id + '\')">' + ic('terminal') + 'GGUF 日志</button>';
       ops += '<a class="btn btn-ghost btn-sm" href="/api/model-training/models/' + encodeURIComponent(m.id) + '/download" download>' + ic('download') + '下载</a>';
     } else if (m.status === 'exporting') {
       ops += '<button class="btn btn-ghost btn-sm" onclick="refreshModelOne(\'' + m.id + '\')">' + ic('refresh') + '刷新状态</button>';
@@ -276,12 +298,41 @@ function renderModels() {
           (ev ? '<span>评估 <b>' + esc(ev.engine || '—') + '</b>' + (ev.metrics && ev.metrics.accuracy != null ? ' · accuracy ' + esc(Number(ev.metrics.accuracy).toFixed(3)) : '') + '</span>' : '<span>评估 <b>未评估</b></span>') +
         '</div>' +
         (m.status === 'failed' && m.error ? '<div class="note note-err model-error">' + esc(m.error) + '</div>' : '') +
+        (gguf && gguf.status === 'failed' && gguf.error ? '<div class="note note-err model-error">GGUF：' + esc(gguf.error) + '</div>' : '') +
       '</div>' +
       '<div class="s-ops">' + ops + '</div>' +
     '</div>';
   }).join('');
 }
 var _exportJobId = '';
+var _ggufModelId = '';
+function openGgufModal(id) {
+  var m = (state.models || []).find(function (x) { return x.id === id; });
+  _ggufModelId = id;
+  $('ggufModelName').textContent = m ? (m.name || m.id) : '';
+  $('ggufType').value = 'f16';
+  $('ggufLlamaDir').value = '';
+  openModal('ggufModal');
+}
+async function ggufConvertConfirm() {
+  var body = { ggufType: $('ggufType').value, llamaDir: $('ggufLlamaDir').value.trim() };
+  try {
+    var data = await api('/models/' + _ggufModelId + '/gguf', 'POST', body);
+    closeModal('ggufModal');
+    toast('已开始 GGUF 转换：' + ((data.model && data.model.gguf && data.model.gguf.label) || body.ggufType));
+    await loadModels();
+  } catch (e) { toast(e.message, 'err'); }
+}
+function openGgufLog(id) {
+  var m = (state.models || []).find(function (x) { return x.id === id; });
+  $('modelLogName').textContent = m ? ((m.name || '') + ' · GGUF') : '';
+  var box = $('modelLogBox');
+  box.textContent = '加载中…';
+  openModal('modelLogModal');
+  api('/models/' + id + '/gguf-log?lines=300').then(function (data) {
+    box.textContent = data.log || '(空)';
+  }).catch(function (e) { box.textContent = '加载失败：' + e.message; });
+}
 function exportModel(jobId) {
   _exportJobId = jobId;
   $('expQuant').value = '0';
@@ -360,4 +411,3 @@ function openModelChat(id) {
   $('chatOutput').classList.add('hidden');
   openModal('chatModal');
 }
-

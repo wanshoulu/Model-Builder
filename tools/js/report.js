@@ -198,11 +198,13 @@ function renderRepAll() {
   renderRepSummary(rep.result);
   renderRepTests(rep.result);
   renderRepAb(rep.result);
+  renderRepJudge(rep.result);
   renderCurveChart(rep.result);
   renderBarChart(rep.result);
   renderHistChart(rep.result);
   renderRadarChart(rep.result);
   renderParallelChart(rep.result);
+  renderRepAbChart(rep.result);
   renderRepTable();
   renderRepMethods(rep.result);
   renderAiReport();
@@ -578,6 +580,63 @@ function renderRepAb(r) {
   html += '<div class="rep-mini" style="margin-top:6px">' + ab.map(function (a) { return repEsc(a.note); }).filter(function (v, i, arr) { return arr.indexOf(v) === i; }).join(' ') + '</div>';
   box.innerHTML = html;
 }
+/** 跨 run 汇总 LLM-as-judge 评审结果（后端 buildJudgeSummary 已按 model+rubric 聚合 Wilson 区间） */
+function renderRepJudge(r) {
+  var box = $('repJudge');
+  if (!box) return;
+  var js = r && r.judgeSummary;
+  if (!js || !js.pooled) { box.innerHTML = ''; return; }
+  var p = js.pooled;
+  function ci(g) { return g && g.ci95 && g.ci95.low != null ? '[' + repNum(g.ci95.low) + ', ' + repNum(g.ci95.high) + ']' : '—'; }
+  var html = '<h4 style="margin:0 0 8px;font-size:13px">LLM 评审跨运行汇总（LLM-as-judge）</h4>';
+  html += '<div class="rep-mini">合并 ' + p.runs + ' 条含评审的运行：通过 ' + p.passed + ' / ' + p.judged + '，通过率 ' + repNum(p.passRate) + '（Wilson 95% CI ' + ci(p) + '），加权均分 ' + repNum(p.meanScore) + '。</div>';
+  html += '<div class="rep-scroll"><table class="rep-table"><thead><tr><th>裁判模型 / 评分标准</th><th>运行数</th><th>通过</th><th>判定</th><th>通过率</th><th>95% CI (Wilson)</th><th>均分</th></tr></thead><tbody>';
+  (js.groups || []).forEach(function (g) {
+    html += '<tr><td>' + repEsc((g.model || g.backend || '—') + (g.rubric ? ' · ' + repShort(g.rubric, 36) : '')) + '</td>' +
+      '<td class="num">' + g.runs + '</td><td class="num">' + g.passed + '</td><td class="num">' + g.judged + '</td>' +
+      '<td class="num">' + repNum(g.passRate) + '</td><td class="num">' + ci(g) + '</td><td class="num">' + repNum(g.meanScore) + '</td></tr>';
+  }).join('') + '</tbody></table></div>';
+  html += '<div class="rep-mini" style="margin-top:6px">按每条运行上报的 passRate × judged 还原通过条数后合并；不同裁判模型/评分标准的判读口径可能不同，优先看分组行。</div>';
+  box.innerHTML = html;
+}
+/** A/B 分面图：取第一对运行的全部指标，每个指标一个子图（A/B 均值 + 95% CI 误差棒） */
+function renderRepAbChart(r) {
+  var id = 'repAbChart', cap = $('repAbCap'), box = $(id);
+  if (!box) return;
+  var ab = (r && r.ab) || [];
+  if (!ab.length) { repNoData(id, '至少需要 2 条运行且都含同一指标，才能绘制 A/B 分面图。'); if (cap) cap.innerHTML = ''; return; }
+  var first = ab[0];
+  var list = ab.filter(function (a) { return a.runA === first.runA && a.runB === first.runB; }).slice(0, 4);
+  var n = list.length, cols = n > 1 ? 2 : 1, rows = Math.ceil(n / cols);
+  var data = [];
+  list.forEach(function (a, i) {
+    var col = i % cols, row = Math.floor(i / cols);
+    var xa = i === 0 ? 'x' : 'x' + (i + 1);
+    var ya = i === 0 ? 'y' : 'y' + (i + 1);
+    var ciA = a.descA && a.descA.ci95 ? Math.max(0, (a.descA.ci95[1] - a.descA.ci95[0]) / 2) : 0;
+    var ciB = a.descB && a.descB.ci95 ? Math.max(0, (a.descB.ci95[1] - a.descB.ci95[0]) / 2) : 0;
+    data.push({
+      type: 'bar', xaxis: xa, yaxis: ya, x: ['A', 'B'], y: [a.meanA, a.meanB],
+      marker: { color: [repColorAlpha('#2060cc', 0.85), repColorAlpha('#c0392b', 0.85)] },
+      error_y: { type: 'data', array: [ciA, ciB], visible: true, color: RC.INK, thickness: 1.1, width: 4 },
+      text: [repNum(a.meanA), repNum(a.meanB)], textposition: 'outside',
+      hoverinfo: 'text', hovertext: [a.metric + ' · A(' + a.labelA + ') = ' + repNum(a.meanA), a.metric + ' · B(' + a.labelB + ') = ' + repNum(a.meanB)],
+      showlegend: false
+    });
+  });
+  var L = repLayout({ title: '', showLegend: false });
+  L.height = 250 * rows + 90;
+  L.margin = { l: 60, r: 20, t: 40, b: 46 };
+  list.forEach(function (a, i) {
+    var col = i % cols, row = Math.floor(i / cols);
+    var xk = i === 0 ? 'xaxis' : 'xaxis' + (i + 1);
+    var yk = i === 0 ? 'yaxis' : 'yaxis' + (i + 1);
+    L[xk] = { domain: [col / cols + 0.03 / cols, (col + 1) / cols - 0.08 / cols], anchor: i === 0 ? 'y' : 'y' + (i + 1), type: 'category', showgrid: false, showline: true, linewidth: 1, linecolor: RC.INK, tickfont: { size: 11 } };
+    L[yk] = { domain: [1 - (row + 1) / rows + 0.08 / rows, 1 - row / rows - 0.04 / rows], anchor: i === 0 ? 'x' : 'x' + (i + 1), title: { text: repShort(a.metric, 18), font: { size: 11 } }, showgrid: true, gridcolor: RC.GRID, zeroline: true, zerolinecolor: RC.GRID, tickfont: { size: 10 } };
+  });
+  repPlot(id, data, L);
+  if (cap) cap.innerHTML = '<b>面板</b>：' + repEsc(list[0].labelA) + '（A，蓝）vs ' + repEsc(list[0].labelB) + '（B，红）；<b>误差棒</b>：均值 95% CI（t 分布，由原始指标观测值计算）。共 ' + rows * cols + ' 个面板，仅展示前 ' + list.length + ' 个指标。';
+}
 function renderRepTable() {
   if (!rep.result) return;
   rep.diffOnly = $('repDiffOnly') && $('repDiffOnly').checked;
@@ -923,5 +982,4 @@ function renderParallelChart(r) {
     '折线颜色按主指标归一化值着色（红低→绿高）。折线交叉只说明排序变化，不代表数值差距大小；缺失值不参与该轴绘制。' +
     '可沿轴拖动做区间刷选，或拖拽轴名调整顺序。';
 }
-
 
