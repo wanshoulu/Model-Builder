@@ -85,13 +85,15 @@ check('extraEnv 非法变量名/值被拒', function () {
   assert.ok(/extraEnv/.test(validateServerFields({ extraEnv: 'PYTHONPATH=D:/x;id' })));
   assert.ok(/extraEnv/.test(validateServerFields({ extraEnv: 'NOEQUALS' })));
 });
-const mEnv = src.match(/function lfEnvPrefix\(server\) \{[\s\S]*?\n\}/);
+const mEnv = src.match(/function lfEnvPrefix\(server(?:,\s*gpuIds)?\) \{[\s\S]*?\n\}/);
 assert.ok(mEnv, 'lfEnvPrefix 存在');
-const lfEnvPrefix = new Function('return ' + mEnv[0])();
+// gpuEnvPrefix 是模块内函数；测试单独提取 lfEnvPrefix 时注入等价桩（保持环境变量前缀语义）
+const lfEnvPrefix = new Function('gpuEnvPrefix', 'return ' + mEnv[0])(function (g) { return g ? 'CUDA_VISIBLE_DEVICES=' + g + ' ' : ''; });
 check('lfEnvPrefix 生成环境变量前缀', function () {
   assert.strictEqual(lfEnvPrefix({ extraEnv: 'PYTHONPATH=D:/libs\nHF_HOME=D:/hf' }), 'PYTHONIOENCODING=utf-8 PYTHONPATH=D:/libs HF_HOME=D:/hf ');
   assert.strictEqual(lfEnvPrefix({}), 'PYTHONIOENCODING=utf-8 ');
   assert.strictEqual(lfEnvPrefix({ extraEnv: 'badline' }), 'PYTHONIOENCODING=utf-8 ');
+  assert.strictEqual(lfEnvPrefix({}, '0,1'), 'PYTHONIOENCODING=utf-8 CUDA_VISIBLE_DEVICES=0,1 ');
 });
 check('port 非法被拒', function () {
   assert.ok(/port/.test(validateServerFields({ port: 99999 })));

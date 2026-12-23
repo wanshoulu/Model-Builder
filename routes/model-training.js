@@ -188,11 +188,13 @@ function resolvePyBin(server) {
  * 值限定为无空格/无引号/无 shell 元字符的安全字符（validateServerFields 已校验），
  * 因此可直接以 KEY=VALUE 形式拼在命令前，并能安全嵌入单引号嵌套的命令串。
  */
-function lfEnvPrefix(server) {
+function lfEnvPrefix(server, gpuIds) {
   const raw = server && server.extraEnv;
   // Windows 上 Python 管道输出默认走本地代码页（如 cp936），Node 按 UTF-8 解码会乱码；
   // 统一强制 UTF-8，保证对话/日志输出可读。
   const out = ['PYTHONIOENCODING=utf-8'];
+  const gpuEnv = gpuEnvPrefix(gpuIds);
+  if (gpuEnv) out.push(gpuEnv.trim());
   String(raw).split(/\r?\n/).forEach(function (line) {
     const s = line.trim();
     if (!s) return;
@@ -783,6 +785,9 @@ function saveJob(job) {
 /** 远端状态对账：从远端读进程/日志，更新本地任务状态 */
 async function refreshJobStatus(job, server) {
   const workdir = server.remoteWorkdir || '~/ai-harbor-training';
+  // 排队中的任务尚未启动（无 pid/日志/产物），无需对账；对账还会拿着旧快照把
+  // 刚被 drain 启动（已保存为 running）的任务覆盖回 queued，导致同一任务被重复启动。
+  if (job.status === 'queued') return job;
   try {
     // 1) 进程是否还活着（我们启动时写 pid 文件）
     const pidRes = await sshExec(server,
@@ -994,6 +999,12 @@ async function refreshJobStatus(job, server) {
       updated.error = timeoutError;
       updated.timedOut = true;
       updated.endedAt = Date.now();
+    }
+    // 并发保护：对账是异步的（SSH 往返），期间任务状态可能已被其他请求改变
+    // （如排队任务刚被启动、用户刚停止），不能用旧快照覆盖新状态。
+    const latest = getJob(job.id);
+    if (latest && latest.status !== job.status && latest.status !== status) {
+      return latest;
     }
     console.log('[refresh-debug]', job.id, '| final status=', status, '| hasFinalAdapter=', hasFinalAdapter, '| unreachable-was=', !!job.unreachable);
     saveJob(updated);
@@ -1563,7 +1574,7 @@ function createEvalIo(server, job, opts) {
         await sshWriteFile(server, winPath(yamlFile), predictYaml);
         // Windows SSH 远端：脱离会话跑评估（同步 SSH 等待在长推理下会超时判失败，
         // 而进程实际还在跑——2026-11-13 实测）。轮询产物文件出现即继续。
-        const evalEnv = lfEnvPrefix(server);
+        const evalEnv = lfEnvPrefix(server, job && job.config ? job.config.gpuIds : '');
         if (server.windowsShell) {
           // inner 形态对齐 LF 训练分支：bash -c '内层 shq(cliBin) 拼命令'（外层只包一次）
           const innerEval = 'bash -c ' + shq(evalEnv + shq(cliBin) + ' train ' + yamlFile +
@@ -1690,7 +1701,7 @@ function buildBenchmarkCommand(server, job, opts, outDir) {
   const workdir = server.remoteWorkdir || '~/ai-harbor-training';
   const bwd = toBashPath(workdir).replace(/\/$/, '');
   const pyBin = resolvePyBin(server);
-  const env = lfEnvPrefix(server);
+  const env = lfEnvPrefix(server, job && job.config ? job.config.gpuIds : '');
   const cfg = job.config || {};
   const isPeft = !/^(full|freeze)$/i.test(String(cfg.finetuningType || 'lora'));
   const adapter = 'saves/' + job.id;
@@ -2023,20 +2034,25 @@ async function submitTrainingJob(p) {
     const qOptErr = validateQueueOpts(p);
     if (qOptErr) return jobOut(400, { ok: false, error: qOptErr });
     const qOpts = parseQueueOpts(p);
+    // 多 GPU 分配校验：gpuIds 逗号分隔的 GPU 编号，空 = 不限制
+    const gpuErr = validateGpuIds(p);
+    if (gpuErr) return jobOut(400, { ok: false, error: gpuErr });
 
-    // GPU 并发锁：同一服务器已有 running 任务时，普通提交进入排队（status=queued），
-    // 服务器空闲后由 drainJobQueue 按优先级自动启动；扫描（__noQueue）与队列回放
-    // （__queued）维持 409 语义，由调用方处理。
-    const busyJob = listJobs().find(j => j.serverId === server.id && j.status === 'running');
+    // GPU 并发锁：同一服务器上已有与当前 gpuIds 冲突的 running 任务时，普通提交进入
+    // 排队（status=queued）；GPU 集合不相交（如任务 A 用 GPU 0、任务 B 用 GPU 1）时允许
+    // 并发执行。服务器空闲/GPU 释放后由 drainJobQueue 按优先级自动启动；扫描（__noQueue）
+    // 与队列回放（__queued）维持 409 语义，由调用方处理。
+    const busyJob = gpuConflictJob(server.id, p.gpuIds);
     if (busyJob) {
       if (p.__queued || p.__noQueue) {
-        return jobOut(409, { ok: false, error: '服务器「' + (server.name || server.id) + '」上任务 ' + busyJob.id + ' 正在运行，同一服务器不允许并发训练；请等待完成或先停止' });
+        return jobOut(409, { ok: false, error: '服务器「' + (server.name || server.id) + '」上任务 ' + busyJob.id + ' 正在运行，GPU 分配冲突（或未指定 GPU 编号占用全部 GPU）；请等待完成、更换 gpuIds 或先停止' });
       }
       const queuedId = newId('job');
       const workdirQ = server.remoteWorkdir || '~/ai-harbor-training';
       const cfgQ = Object.assign({}, stripInternal(p), {
         dataset: ds.name.replace(/\s+/g, '_'),
         outputDir: 'saves/' + queuedId,
+        gpuIds: normalizeGpuIds(p.gpuIds).join(','),
         isLocal: isLocal(server),
         serverIsWindows: !!server.windowsShell,
         seed: p.seed != null ? Number(p.seed) : 42,
@@ -2087,6 +2103,7 @@ async function submitTrainingJob(p) {
     const cfg = Object.assign({}, stripInternal(p), {
       dataset: ds.name.replace(/\s+/g, '_'),
       outputDir: 'saves/' + jobId,
+      gpuIds: normalizeGpuIds(p.gpuIds).join(','),
       isLocal: isLocal(server),   // Windows 本地训练时 dataloader_num_workers 强制 0
       serverIsWindows: !!server.windowsShell,  // Windows SSH 远端同样强制 0（pickle 崩溃）
       // codex 审核 P1：复现元数据固化——seed/解析后超参/环境/服务器标识
@@ -2103,7 +2120,7 @@ async function submitTrainingJob(p) {
       },
     });
     const yaml = buildYaml(cfg);
-
+    const gpuEnv = gpuEnvPrefix(cfg.gpuIds);
     try {
       // 1) 初始化远端目录结构
       await sshExec(server, `mkdir -p ${wq(workdir)}/data ${wq(workdir)}/jobs ${wq(workdir)}/logs ${wq(workdir)}/run ${wq(workdir)}/saves`, 20000);
@@ -2137,7 +2154,7 @@ async function submitTrainingJob(p) {
         let startCmd;
         if (server.windowsShell) {
           // Windows：bridge 同步跑完 → 独立进程跑训练（RunJob.ps1 + Start-Process cmd）
-          const innerRlcd = 'bash -c ' + shq('PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 ' + rlcdCmdLine +
+          const innerRlcd = 'bash -c ' + shq(gpuEnv + 'PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 ' + rlcdCmdLine +
             '; echo $? > logs/' + jobId + '.exit');
           const prelude = 'mkdir -p rlcd-data/' + jobId + ' && { ' + prepCmd + ' || exit 1; } && ';
           startCmd = await windowsDetachedStart(server, workdir, jobId, prelude + innerRlcd);
@@ -2146,7 +2163,7 @@ async function submitTrainingJob(p) {
           startCmd =
             `cd ${wq(workdir)} && mkdir -p rlcd-data/${jobId} && ` +
             `{ ${prepCmd} || exit 1; } && ` +
-            `{ nohup bash -c 'PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 ${rlcdCmdLine} > logs/${jobId}.log 2>&1; echo $? > logs/${jobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobId}.pid`;
+            `{ nohup bash -c '${gpuEnv}PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 ${rlcdCmdLine} > logs/${jobId}.log 2>&1; echo $? > logs/${jobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobId}.pid`;
           await sshExec(server, startCmd, 60000);
         }
         const job = {
@@ -2205,12 +2222,12 @@ async function submitTrainingJob(p) {
         let startCmd;
         if (server.windowsShell) {
           // Windows：独立进程跑 kev 训练（RunJob.ps1 + Start-Process cmd）
-          const innerKev = 'bash -c ' + shq('PYTHONUNBUFFERED=1 ' + kevCmdLine +
+          const innerKev = 'bash -c ' + shq(gpuEnv + 'PYTHONUNBUFFERED=1 ' + kevCmdLine +
             '; echo $? > logs/' + jobId + '.exit');
           startCmd = await windowsDetachedStart(server, workdir, jobId, innerKev);
         } else {
           startCmd =
-            `cd ${wq(workdir)} && { nohup bash -c 'PYTHONUNBUFFERED=1 ${kevCmdLine} > logs/${jobId}.log 2>&1; echo $? > logs/${jobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobId}.pid`;
+            `cd ${wq(workdir)} && { nohup bash -c '${gpuEnv}PYTHONUNBUFFERED=1 ${kevCmdLine} > logs/${jobId}.log 2>&1; echo $? > logs/${jobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobId}.pid`;
         }
         await sshExec(server, startCmd, 20000);
         const job = {
@@ -2262,7 +2279,7 @@ async function submitTrainingJob(p) {
       // 5) 启动训练（Windows 走 windowsDetachedStart 独立进程；Linux 走 nohup 链。
       //    Windows 三坑与最终形态的实测记录见 windowsDetachedStart 函数注释）
       const cliBin = server.cliPath || 'llamafactory-cli';
-      const lfEnv = lfEnvPrefix(server);
+      const lfEnv = lfEnvPrefix(server, cfg.gpuIds);
       let startCmd;
       if (server.windowsShell) {
         const innerLf = 'bash -c ' + shq(lfEnv + 'PYTHONUNBUFFERED=1 ' + shq(cliBin) + ' train jobs/' + jobId + '.yaml' +
@@ -2354,6 +2371,55 @@ function parseQueueOpts(p) {
   maxRetries = Math.min(10, maxRetries);
   return { priority: priority, maxRuntimeMin: maxRuntimeMin, maxRetries: maxRetries };
 }
+// ── 多 GPU 分配：任务可指定 GPU 编号（gpuIds，如 "0" / "0,1"），空 = 不限制（全部 GPU）──
+// 同一训练服务器上，两条 running 任务仅在 GPU 集合不相交时允许并发；任一任务未指定
+// （视为占用全部 GPU）则视为冲突。启动时用 CUDA_VISIBLE_DEVICES 把任务钉在指定卡上。
+function normalizeGpuIds(raw) {
+  if (raw == null) return [];
+  const seen = {};
+  const out = [];
+  const push = function (t) {
+    if (!/^\d+$/.test(t)) return;
+    const n = Number(t);
+    if (seen[n]) return;
+    seen[n] = 1;
+    out.push(n);
+  };
+  if (Array.isArray(raw)) { raw.forEach(function (x) { push(String(x).trim()); }); return out.sort(function (a, b) { return a - b; }); }
+  String(raw).split(',').forEach(function (part) { push(part.trim()); });
+  return out.sort(function (a, b) { return a - b; });
+}
+function validateGpuIds(p) {
+  const raw = p && p.gpuIds;
+  if (raw == null || raw === '') return '';
+  const s = String(raw).trim();
+  if (!s) return '';
+  if (!/^\d+(,\d+)*$/.test(s)) return 'gpuIds 必须是逗号分隔的非负整数（如 0 或 0,1）';
+  const parts = s.split(',').map(Number);
+  if (parts.some(function (n) { return !Number.isInteger(n) || n < 0 || n > 15; })) return 'GPU 编号必须在 0~15 内';
+  if (parts.length > 16) return 'gpuIds 最多指定 16 张 GPU';
+  return '';
+}
+function gpuEnvPrefix(gpuIds) {
+  const ids = normalizeGpuIds(gpuIds);
+  return ids.length ? 'CUDA_VISIBLE_DEVICES=' + ids.join(',') + ' ' : '';
+}
+function gpuSetsConflict(a, b) {
+  const A = normalizeGpuIds(a);
+  const B = normalizeGpuIds(b);
+  if (!A.length || !B.length) return true;   // 未指定 = 视为占用全部 GPU
+  return A.some(function (n) { return B.indexOf(n) >= 0; });
+}
+function jobGpuIds(job) {
+  return normalizeGpuIds(job && job.config ? job.config.gpuIds : '');
+}
+/** 找与给定 GPU 集合冲突的 running 任务（excludeJobId 用于续训排除自身） */
+function gpuConflictJob(serverId, gpuIds, excludeJobId) {
+  const mine = normalizeGpuIds(gpuIds);
+  return listJobs().find(function (j) {
+    return j.serverId === serverId && j.status === 'running' && j.id !== excludeJobId && gpuSetsConflict(jobGpuIds(j), mine);
+  }) || null;
+}
 function attachQueueMeta(job, p, qOpts, existingQueued) {
   job.priority = existingQueued ? (Number(existingQueued.priority) || 0) : qOpts.priority;
   job.maxRuntimeMin = existingQueued ? (Number(existingQueued.maxRuntimeMin) || 0) : qOpts.maxRuntimeMin;
@@ -2408,24 +2474,29 @@ function queueRetryIfNeeded(job) {
 }
 let _queueDrainBusy = false;
 function pickNextQueued(jobs, serverId) {
-  return jobs.filter(j => j.serverId === serverId && j.status === 'queued')
+  const running = jobs.filter(function (j) { return j.serverId === serverId && j.status === 'running'; });
+  const queued = jobs.filter(function (j) { return j.serverId === serverId && j.status === 'queued'; })
     .sort(function (a, b) {
       const pa = Number(a.priority) || 0, pb = Number(b.priority) || 0;
       if (pb !== pa) return pb - pa;
       return (a.queuedAt || a.createdAt || 0) - (b.queuedAt || b.createdAt || 0);
-    })[0] || null;
+    });
+  for (const c of queued) {
+    const conflict = running.some(function (r) { return gpuSetsConflict(jobGpuIds(r), jobGpuIds(c)); });
+    if (!conflict) return c;
+  }
+  return null;
 }
-/** 服务器空闲时按优先级启动下一个排队任务（同一时间只允许一个 drain 在跑） */
+/** GPU 可用时按优先级启动排队任务（同一时间只允许一个 drain 在跑；可并发占用不同 GPU） */
 async function drainJobQueue(serverId) {
   if (!serverId || _queueDrainBusy) return;
   const jobs0 = listJobs();
-  if (jobs0.some(j => j.serverId === serverId && j.status === 'running')) return;
   if (!pickNextQueued(jobs0, serverId)) return;
   _queueDrainBusy = true;
   try {
+    const blocked = {};   // 本轮已尝试但冲突/保持排队的任务，避免死循环
     while (true) {
-      const cur = listJobs();
-      if (cur.some(j => j.serverId === serverId && j.status === 'running')) break;
+      const cur = listJobs().filter(function (j) { return !blocked[j.id]; });
       const next = pickNextQueued(cur, serverId);
       if (!next) break;
       const server = findServer(serverId);
@@ -2451,10 +2522,10 @@ async function drainJobQueue(serverId) {
       try { out = await submitTrainingJob(p); }
       catch (e) { out = { ok: false, status: 500, error: String((e && e.message) || e) }; }
       if (out && out.ok && out.job) {
-        if (out.job.status === 'running') break;
+        if (out.job.status === 'running') continue;   // 继续尝试在剩余 GPU 上启动其他排队任务
         continue;
       }
-      if (out && out.status === 409) break;   // 服务器已被其他任务占用，保持排队等待下次触发
+      if (out && out.status === 409) { blocked[next.id] = 1; continue; }   // GPU 仍被占用，保持排队等待下次触发
       saveJob(Object.assign({}, next, {
         status: 'failed',
         error: String((out && out.error) || '排队任务启动失败').slice(0, 500),
@@ -4024,7 +4095,7 @@ async function handleModelTrainingRequest(req, res) {
           'for resp in chat.chat([{"role": "user", "content": ' + JSON.stringify(prompt) + '}], max_new_tokens=512):\n' +
           '    print(resp.response_text)\n';
         await sshWriteFile(server, workdir + '/jobs/' + jobId + '.chat.py', pyCode);
-        const chatCmd = `cd ${wq(workdir)} && ${lfEnvPrefix(server)}${shq(cliBinChat)} jobs/${jobId}.chat.py 2>&1 | tail -40`;
+        const chatCmd = `cd ${wq(workdir)} && ${lfEnvPrefix(server, cfg.gpuIds)}${shq(cliBinChat)} jobs/${jobId}.chat.py 2>&1 | tail -40`;
         const r = await sshExec(server, chatCmd, 320000);
         return sendJson(res, 200, { ok: true, output: (r.stdout || '') + (r.stderr ? '\n' + r.stderr : '') });
       } catch (e) {
@@ -4067,7 +4138,7 @@ async function handleModelTrainingRequest(req, res) {
         await sshWriteFile(server, workdir + '/jobs/' + jobId + '.export.yaml', exportYaml);
         return sendJson(res, 200, {
           ok: true,
-          command: `cd ${wq(workdir)} && ${lfEnvPrefix(server)}${shq(cliBinExport)} export jobs/${jobId}.export.yaml`,
+          command: `cd ${wq(workdir)} && ${lfEnvPrefix(server, cfg.gpuIds)}${shq(cliBinExport)} export jobs/${jobId}.export.yaml`,
           yaml: exportYaml,
           note: '合并 LoRA 权重导出为独立模型（注意：导出时不要包用量化的模型）',
         });
@@ -4153,8 +4224,8 @@ async function handleModelTrainingRequest(req, res) {
       if (!server) return sendJson(res, 400, { ok: false, error: missingServerError(job.serverId) });
       if (job.status === 'running') return sendJson(res, 400, { ok: false, error: '任务正在运行，不能续训' });
       // 并发锁：服务器上有其他 running 任务时不能并发续训
-      const busyOther = listJobs().find(j => j.serverId === server.id && j.status === 'running' && j.id !== job.id);
-      if (busyOther) return sendJson(res, 409, { ok: false, error: '服务器上有任务 ' + busyOther.id + ' 正在运行，不能并发续训' });
+      const busyOther = gpuConflictJob(server.id, jobGpuIds(job), job.id);
+      if (busyOther) return sendJson(res, 409, { ok: false, error: '服务器上有任务 ' + busyOther.id + ' 正在运行（GPU 分配冲突），不能并发续训' });
       const workdir = server.remoteWorkdir || '~/ai-harbor-training';
       const body = await parseRequestBody(req);
       const p = body.data || {};
@@ -4179,7 +4250,7 @@ async function handleModelTrainingRequest(req, res) {
         await sshWriteFile(server, workdir + '/jobs/' + newJobId + '.resume.yaml', resumeYaml);
         const cliBin2 = server.cliPath || 'llamafactory-cli';
         const startCmd =
-          `cd ${wq(workdir)} && { nohup bash -c '${lfEnvPrefix(server)}PYTHONUNBUFFERED=1 ${shq(cliBin2)} train jobs/${newJobId}.resume.yaml > logs/${newJobId}.log 2>&1; echo $? > logs/${newJobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${newJobId}.pid`;
+          `cd ${wq(workdir)} && { nohup bash -c '${lfEnvPrefix(server, job.config && job.config.gpuIds)}PYTHONUNBUFFERED=1 ${shq(cliBin2)} train jobs/${newJobId}.resume.yaml > logs/${newJobId}.log 2>&1; echo $? > logs/${newJobId}.exit' >/dev/null 2>&1 & }; echo $! > run/${newJobId}.pid`;
         await sshExec(server, startCmd, 20000);
         const updated = Object.assign({}, job, {
           status: 'running',
@@ -4207,7 +4278,8 @@ async function handleModelTrainingRequest(req, res) {
         if (!serverK) return sendJson(res, 400, { ok: false, error: missingServerError(job.serverId) });
         const dsK = listDatasets().find(function (d) { return d.id === job.datasetId; });
         if (!dsK) return sendJson(res, 400, { ok: false, error: '原决策数据集已删除，无法克隆' });
-        const busyK = listJobs().find(j => j.serverId === serverK.id && j.status === 'running');
+        const cloneKevGpu = (p.overrides || {}).gpuIds != null ? (p.overrides || {}).gpuIds : (job.config || {}).gpuIds;
+        const busyK = gpuConflictJob(serverK.id, cloneKevGpu);
         if (busyK) return sendJson(res, 409, { ok: false, error: '服务器上有任务 ' + busyK.id + ' 正在运行，不能并发克隆' });
         const jobIdK = newId('job');
         const wdK = serverK.remoteWorkdir || '~/ai-harbor-training';
@@ -4218,7 +4290,7 @@ async function handleModelTrainingRequest(req, res) {
           await sshExec(serverK, `mkdir -p ${wq(wdK)}/data ${wq(wdK)}/jobs ${wq(wdK)}/logs ${wq(wdK)}/run ${wq(wdK)}/saves`, 15000);
           await sshWriteFile(serverK, wdK + '/data/' + dsK.fileName,
             fs.readFileSync(path.join(DATASETS_DIR, dsK.fileName), 'utf8'));
-          const startK = `cd ${wq(wdK)} && { nohup bash -c 'PYTHONUNBUFFERED=1 ${cmdK} > logs/${jobIdK}.log 2>&1; echo $? > logs/${jobIdK}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobIdK}.pid`;
+          const startK = `cd ${wq(wdK)} && { nohup bash -c '${gpuEnvPrefix(cfgK.gpuIds)}PYTHONUNBUFFERED=1 ${cmdK} > logs/${jobIdK}.log 2>&1; echo $? > logs/${jobIdK}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobIdK}.pid`;
           await sshExec(serverK, startK, 20000);
           const newJobK = {
             id: jobIdK, name: p.name || job.name + ' (克隆)',
@@ -4238,7 +4310,8 @@ async function handleModelTrainingRequest(req, res) {
       const server = findServer(job.serverId);
       if (!server) return sendJson(res, 400, { ok: false, error: missingServerError(job.serverId) });
       // 并发锁：LF 克隆同样会在目标服务器上立即起训练进程
-      const busyC = listJobs().find(j => j.serverId === server.id && j.status === 'running');
+      const cloneGpu = (p.overrides || {}).gpuIds != null ? (p.overrides || {}).gpuIds : (job.config || {}).gpuIds;
+      const busyC = gpuConflictJob(server.id, cloneGpu);
       if (busyC) return sendJson(res, 409, { ok: false, error: '服务器上有任务 ' + busyC.id + ' 正在运行，不能并发克隆' });
       const workdir = server.remoteWorkdir || '~/ai-harbor-training';
       const jobIdNew = newId('job');
@@ -4288,7 +4361,7 @@ async function handleModelTrainingRequest(req, res) {
         await sshWriteFile(server, workdir + '/jobs/' + jobIdNew + '.yaml', yaml);
         const cliBin3 = server.cliPath || 'llamafactory-cli';
         const startCmd =
-          `cd ${wq(workdir)} && { nohup bash -c '${lfEnvPrefix(server)}PYTHONUNBUFFERED=1 ${shq(cliBin3)} train jobs/${jobIdNew}.yaml > logs/${jobIdNew}.log 2>&1; echo $? > logs/${jobIdNew}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobIdNew}.pid`;
+          `cd ${wq(workdir)} && { nohup bash -c '${lfEnvPrefix(server, cfg.gpuIds)}PYTHONUNBUFFERED=1 ${shq(cliBin3)} train jobs/${jobIdNew}.yaml > logs/${jobIdNew}.log 2>&1; echo $? > logs/${jobIdNew}.exit' >/dev/null 2>&1 & }; echo $! > run/${jobIdNew}.pid`;
         await sshExec(server, startCmd, 20000);
         const newJob = {
           id: jobIdNew,
@@ -4531,5 +4604,6 @@ module.exports = {
   parseDatasetFile, buildFieldStats, loadPreviewData, normalizeProvenance, inferProvenance,
   quotaError,
   validateQueueOpts, parseQueueOpts, queueRetryIfNeeded, drainJobQueue,
+  validateGpuIds, normalizeGpuIds, gpuSetsConflict, pickNextQueued,
   buildBenchmarkCommand,
 };

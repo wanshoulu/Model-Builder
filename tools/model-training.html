@@ -1658,8 +1658,13 @@ a.btn{text-decoration:none}
             <input id="cfgMaxRetries" type="number" value="0" min="0" max="10" step="1">
             <div class="hint">0 = 不重试；失败后自动创建排队重试任务</div>
           </div>
+          <div class="field">
+            <label>GPU 编号（多卡分配）</label>
+            <input id="cfgGpuIds" type="text" placeholder="留空 = 不限制（占用全部 GPU）" autocomplete="off">
+            <div class="hint">逗号分隔的 GPU 编号，如 0 或 0,1；同服务器上 GPU 集合不相交的任务可并发运行</div>
+          </div>
         </div>
-        <div class="note"><b>说明</b>：同一服务器同时只运行一个训练任务。服务器忙时新任务进入「排队中」，当前任务结束或取消后自动按优先级启动队首任务。</div>
+        <div class="note"><b>说明</b>：同一服务器上，GPU 集合不相交的训练任务可并发运行（通过 CUDA_VISIBLE_DEVICES 绑定）；GPU 冲突或未指定 GPU 编号（视为占用全部 GPU）的新任务进入「排队中」，当前任务结束或 GPU 释放后按优先级自动启动可并发的队首任务。</div>
       </div>
     </div>
 
@@ -4208,6 +4213,7 @@ function collectConfig() {
     priority: parseInt(($('cfgPriority') || {}).value, 10) || 0,
     maxRuntimeMin: parseFloat(($('cfgMaxRuntime') || {}).value) || 0,
     maxRetries: parseInt(($('cfgMaxRetries') || {}).value, 10) || 0,
+    gpuIds: (($('cfgGpuIds') || {}).value || '').trim(),
   };
   if ($('cfgAutoEval') && $('cfgAutoEval').checked) {
     cfg.evalConfig = {
@@ -4334,6 +4340,7 @@ function renderJobs() {
         (j.status === 'queued' ? '<span>' + ic('clock') + '排队中' + (j.queuedAt ? ' · ' + new Date(j.queuedAt).toLocaleString() : '') + '</span>' : '') +
         (Number(j.maxRuntimeMin) ? '<span>超时: ' + j.maxRuntimeMin + ' 分钟</span>' : '') +
         (Number(j.maxRetries) ? '<span>重试: ' + (j.retries || 0) + '/' + j.maxRetries + '</span>' : '') +
+        (j.config && j.config.gpuIds ? '<span>' + ic('cpu') + 'GPU ' + esc(String(j.config.gpuIds)) + '</span>' : '') +
       '</div>';
     // 耗时 / ETA（对标 job header 模式：elapsed + 剩余时间估计）
     if (j.status === 'running' || j.progress) {
@@ -4447,7 +4454,8 @@ async function renderDetail(id) {
     if (j.clonedFrom) rows.push(['克隆自', j.clonedFrom]);
     if (Number(j.priority)) rows.push(['队列优先级', String(j.priority)]);
     if (Number(j.maxRuntimeMin)) rows.push(['运行超时（分钟）', String(j.maxRuntimeMin)]);
-    if (Number(j.maxRetries)) rows.push(['重试次数', (j.retries || 0) + ' / ' + j.maxRetries]);
+        if (Number(j.maxRetries)) rows.push(['重试次数', (j.retries || 0) + ' / ' + j.maxRetries]);
+        if (j.config && j.config.gpuIds) rows.push(['GPU 编号', String(j.config.gpuIds)]);
     if (j.retryOf) rows.push(['重试自', j.retryOf]);
     if (j.queuedAt) rows.push(['入队时间', new Date(j.queuedAt).toLocaleString()]);
     var gpuHist = j.gpuHistory || [];
