@@ -48,8 +48,8 @@
 ### P2
 
 7. **多模态与量化训练**：VLM/音频数据布局与引擎透传（Axolotl/LLaMA-Factory）；QAT；继续扩展训练引擎适配器（Unsloth/Axolotl）。
-8. **调度与规模**：多 GPU 分配、任务队列/优先级、失败重试与超时策略。（任务队列/优先级/超时/失败自动重试已实现，见 v1.17；多 GPU 分配未做）
-9. **工程化**：前端组件化拆分、OpenAPI 文档、CI、i18n、插件/适配器接口。
+8. **调度与规模**：多 GPU 分配、任务队列/优先级、失败重试与超时策略。（任务队列/优先级/超时/失败自动重试已实现，见 v1.17；多 GPU 分配已实现，见 v1.19）
+9. **工程化**：前端组件化拆分、OpenAPI 文档、CI、i18n、插件/适配器接口。（OpenAPI 规格 + 离线 API 文档页 + GitHub Actions CI + Dockerfile 已实现，见 v1.20；前端组件化拆分与 i18n 未做）
 
 ## 4. 结论与建议
 
@@ -395,3 +395,12 @@
 - **前端**（`tools/model-training.html`）：训练表单分组 5 新增「GPU 编号」输入框 `#cfgGpuIds`（留空 = 不限制，占用全部 GPU），提示同服务器 GPU 集合不相交可并发；`collectConfig` 收集 `gpuIds`；任务卡片与详情概览显示 GPU 编号；队列说明文案更新为按 GPU 集合调度。
 - **测试**（`tests/multi-gpu.test.js`，新增 7 项）：模块 4 项（`validateGpuIds` 合法/非法、`normalizeGpuIds` 去重排序、`gpuSetsConflict` 不相交可并发/任一为空冲突、`pickNextQueued` 选不冲突且优先级最高）+ 真实服务 3 项（本地假 CLI 记录 `CUDA_VISIBLE_DEVICES` 与参数：GPU 0 与 GPU 1 两个任务并发运行，GPU 0 与未指定 GPU 的任务排队并随后依次启动且每个任务只启动一次、非法 gpuIds 400）。`tests/security-hardening.test.js` 的 `lfEnvPrefix` 提取适配新签名并新增 gpuIds 断言。本机全量 **532 passed, 0 failed（36 套件）**。
 - 剩余未做：VLM/音频多模态与 QAT；前端组件化拆分/OpenAPI/CI/i18n；SSO。
+
+### P2 工程化（补充 v1.20：OpenAPI 文档 + 离线 API 文档页 + CI + Dockerfile）
+- **OpenAPI 规格**（`routes/openapi.js`，纯函数）：零依赖 OpenAPI 3.0.3 生成器。`add(tag, method, path, summary, extra)` 登记 100+ 端点；`buildSpec()` 生成 info/tags/paths（path 参数、`operationId` 唯一、security、统一 `Error` 响应引用）/components（`cookieAuth`、`bearerAuth`、`tokenHeader` 三种 securitySchemes 与 `Error` schema）；`handleOpenApiRequest(req,res)` 仅允许 GET/HEAD（否则 405）。导出 `{ buildSpec, handleOpenApiRequest, ROUTES_COUNT, TAG_DESC }`。
+- **路由**（`server.js`）：`/api/openapi.json` 在鉴权网关之后分发到 `OPENAPI.handleOpenApiRequest`；未登录返回 401，主令牌/个人令牌/Cookie 会话均可访问。
+- **API 文档页**（`tools/api-docs.html`）：离线单页，fetch 规格并按标签分组渲染，支持搜索、method 徽标、参数/请求体/响应展开；401 提示登录；与工作台共用设计令牌。工作台顶栏新增「API」入口链接（`/tools/api-docs.html`）。
+- **CI**（`.github/workflows/ci.yml`）：push main / pull_request / workflow_dispatch；ubuntu-latest + Node 24，`npm ci --ignore-scripts` 后运行 `node tests/run-all.js`。
+- **容器化**（`Dockerfile`、`.dockerignore`）：FROM node:24-bookworm-slim，`npm ci --omit=dev --ignore-scripts`，复制 server.js/routes/tools/training/config；HOST=0.0.0.0 PORT=3011；数据卷 `/app/data`；HEALTHCHECK 探测 `/`；`.dockerignore` 排除 .git/node_modules/data/.env 等。
+- **测试**（`tests/openapi.test.js`，新增 12 项）：模块 6 项（规格结构/端点数量与 operationId 唯一/摘要标签响应齐全/路径参数与 $ref 可解析/核心端点收录/JSON 可序列化）+ 真实服务 6 项（未鉴权 401、主令牌 200 且与模块一致、POST 405、登录后文档页需登录、页面含 API 入口、文档页脚本可编译）。本机全量 **544 passed, 0 failed（37 套件）**。
+- 剩余未做：VLM/音频多模态与 QAT；前端组件化拆分与 i18n；SSO。

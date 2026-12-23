@@ -32,6 +32,7 @@ const { handleExperimentReportRequest } = require('./routes/experiment-report');
 const AUDIT = require('./routes/audit');
 const TOKENS = require('./routes/tokens');
 const USERS = require('./routes/users');
+const OPENAPI = require('./routes/openapi');
 
 const MIME = {
   '.html': 'text/html;charset=utf-8',
@@ -572,6 +573,12 @@ const server = http.createServer((req, res) => {
     if (!res.headersSent) sendJSON(res, 500, { ok: false, error: '服务器内部错误: ' + (e && e.message || String(e)) });
     else try { res.end(); } catch (_) { /* 已发送响应则仅结束 */ }
   });
+
+  // OpenAPI 规格（GET /api/openapi.json，需鉴权）
+  if (req.pathname === '/api/openapi.json') {
+    guard(OPENAPI.handleOpenApiRequest);
+    return;
+  }
 
   // 数据集工具
   if (req.pathname === '/api/dataset-tools' || req.pathname.startsWith('/api/dataset-tools/')) {

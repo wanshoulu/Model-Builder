@@ -1,0 +1,14 @@
+.git
+.github
+.gitignore
+.env
+.env.*
+node_modules
+data
+.memsearch
+.tmp-ssh
+.tmp-*
+docs
+tests
+*.log
+*.md

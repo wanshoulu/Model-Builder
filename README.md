@@ -49,6 +49,13 @@ npm install && npm start     # → http://127.0.0.1:3011
 
 打开浏览器就是工作台首页（任务列表 + 新建训练任务向导）。首次访问跳转登录页：默认用户名 `admin`，密码未设置时复用 `MT_TOKEN`（也未设置则启动时生成随机令牌打印在日志里）；生产部署请在 `.env` 里显式设置 `MT_USERNAME` / `MT_PASSWORD`。默认端口 `3011` 而非 `3000`：本机 `3000` 通常是 AI Harbor 主站的端口，独立部署用不同端口可避免 `EADDRINUSE`；需改端口时设置 `PORT`。训练执行需要一台 Python 训练环境（本机或 SSH 远端），全部环境变量见 `.env.example`。
 
+## API 文档、CI 与容器化
+
+- **API 文档**：登录后打开 `/tools/api-docs.html`（工作台顶栏「API」按钮），离线渲染 OpenAPI 规格；规格 JSON 在 `/api/openapi.json`（需登录会话、主令牌或个人令牌）。
+- **CI**：GitHub Actions（`.github/workflows/ci.yml`）在 Node 24 上执行 `npm ci --ignore-scripts` 与 `node tests/run-all.js`。
+- **Docker**：`docker build -t model-builder . && docker run -p 3011:3011 -v model-builder-data:/app/data model-builder`；数据目录 `/app/data` 需持久化。
+- **前端组件化拆分 / i18n / SSO** 仍为已知未做项，详见 `docs/feature-gap-analysis.md`。
+
 ## 训练环境准备（提交真实训练才需要）
 
 工作台本体是 Node 单进程，只做编排；真正跑 LoRA / GRPO 的是 `training/` 里的两个 Python 脚本（`train_rlcd.py`、`kev_rlcd_bridge.py`）。仓库已自带它们，第三方引擎、模型权重与 venv 需自行安装：
