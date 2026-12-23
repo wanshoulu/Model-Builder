@@ -184,6 +184,8 @@ const AEGIS_STR = '__ENGINE_OK__';
     'exit 0',
     '',
   ].join('\n'), 'utf8');
+  // Linux/macOS 需要可执行位（Windows 无此概念，忽略）
+  try { fs.chmodSync(fakePy, 0o755); } catch (e) {}
   const env = Object.assign({}, process.env, {
     PORT: String(port), HOST: '127.0.0.1',
     MT_TOKEN: TOKEN, MT_USERNAME: 'eadmin', MT_PASSWORD: 'e-pass-1234567890', MT_TRUST_PROXY: '0',
